@@ -1,7 +1,7 @@
-//! Open and classify a path from a directory descriptor, one component at a
-//! time. A path longer than `PATH_MAX` still names a real directory, file,
-//! or symlink. A component that cannot be classified is an error. It is
-//! never reported as absent.
+//! A path that fits in one system call is opened by that call. A longer
+//! path is opened from a directory descriptor, one component at a time, and
+//! still names a real directory, file, or symlink. A component that cannot
+//! be classified is an error. It is never reported as absent.
 const std = @import("std");
 const common = @import("zig_common");
 
@@ -121,16 +121,24 @@ fn unwrap(opened: OpenStop) sys.Error!sys.fd_t {
 }
 
 /// Open the directory `path`. `follow_last` follows a final symlink.
-/// Intermediate components are followed. The descriptor is new.
+/// A path that fits in one system call is opened by that call. A longer
+/// path is opened one component at a time. Intermediate components of a
+/// longer path are followed. The descriptor is new.
 pub fn openDir(path: []const u8, follow_last: bool) sys.Error!sys.fd_t {
-    if (follow_last) return unwrap(openFollow(path));
     if (path.len == 0 or std.mem.eql(u8, path, "/")) return startDir(path.len != 0 and path[0] == '/');
+    if (path.len < sys.path_max) return fsx.openDir(fsx.cwd, path, follow_last);
+    if (follow_last) return unwrap(openFollow(path));
     return unwrap(walk(path, .{}));
 }
 
-/// Open the file `path`. `follow` follows a final symlink. The parent
-/// directory is opened by components, then the file name.
+/// Open the file `path`. `follow` follows a final symlink. A path that fits
+/// in one system call is opened by that call. A longer path opens the parent
+/// by components, then the file name.
 pub fn openFile(path: []const u8, follow: bool) sys.Error!struct { fd: sys.fd_t, stat: fsx.Stat } {
+    if (path.len < sys.path_max) {
+        const opened = try fsx.openRegular(fsx.cwd, path, follow);
+        return .{ .fd = opened.fd, .stat = opened.stat };
+    }
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
     if (slash == null) {
         const opened = try fsx.openRegular(fsx.cwd, path, follow);

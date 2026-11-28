@@ -18,16 +18,18 @@
 //! EasyBuild's install lock is left when it is a directory or a regular
 //! file directly under software/.locks and the name ends with .lock. The
 //! refusal exits 2. Every component that cannot be classified is refused.
-//! A real `modules` directory is opened one component at a time.
+//! A real `modules` directory that fits in one system call is opened by
+//! that call. A longer one is opened one component at a time.
 //! A component of a recorded stage path, from the generation through the
 //! install directory, is refused when it is a symlink or a non-directory.
 //! A link inside any install is left. Resume of a complete run reports
 //! that the run is already complete before this judgment. A stage being
 //! rebuilt is removed without following links before eb, at every path
-//! length. A generation counts as complete only when its directory and
-//! its `.eb-staged-rebuild-complete` file can be classified. An absent
-//! path rebuilds only when its
-//! existing ancestors are real directories inside the generation. The
+//! length. A generation counts as complete only when its directory is
+//! classified as a directory and a classified `PAYLOAD` file, a classified
+//! `.eb-staged-rebuild-complete` file, or a classified `easybuild/*.eb`
+//! file is present. An absent path rebuilds only when its existing
+//! ancestors are real directories inside the generation. The
 //! judge keeps at most three directories open at a time and reports too many
 //! open files as a resource error. A swap
 //! exchange or a fallback rename
@@ -1485,39 +1487,25 @@ fn plan(r: *R) E!void {
     r.set("links_plan", .{ .list = link_items.items });
 }
 
-fn classified(a: Allocator, path: []const u8) pathwalk.Kind {
-    switch (pathwalk.classify(path)) {
-        .kind => |k| return k,
-        .failed => |f| main_mod.refuse("{s} cannot be classified: {s}", .{ f.here, main_mod.osError(a, f.err, f.here) }),
-    }
-}
-
 fn generationComplete(a: Allocator, path: []const u8) bool {
-    if (classified(a, path) != .dir) return false;
+    if (!isKind(path, "dir")) return false;
     for ([_][]const u8{ "PAYLOAD", ".eb-staged-rebuild-complete" }) |n| {
         const child = std.fs.path.join(a, &.{ path, n }) catch return false;
-        if (classified(a, child) == .file) return true;
+        if (isKind(child, "file")) return true;
     }
     return installCompleteMeta(a, path);
 }
 
 fn installCompleteMeta(a: Allocator, path: []const u8) bool {
     const meta = std.fs.path.join(a, &.{ path, "easybuild" }) catch return false;
-    if (classified(a, meta) != .dir) return false;
-    const fd = pathwalk.openDir(meta, false) catch |err| {
-        if (err == error.NotFound) return false;
-        main_mod.refuse("{s} cannot be classified: {s}", .{ meta, main_mod.osError(a, err, meta) });
-    };
+    if (!isKind(meta, "dir")) return false;
+    const fd = pathwalk.openDir(meta, false) catch return false;
     defer sys.close(fd);
     var it = fsx.DirIter.init(a, fd) catch return false;
     while (it.next() catch null) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
-        const st = fsx.statAt(fd, e.name, false) catch |err| {
-            if (err == error.NotFound) continue;
-            const child = std.fs.path.join(a, &.{ meta, e.name }) catch meta;
-            main_mod.refuse("{s} cannot be classified: {s}", .{ child, main_mod.osError(a, err, child) });
-        };
-        if (st.isReg()) return true;
+        const child = std.fs.path.join(a, &.{ meta, e.name }) catch continue;
+        if (isKind(child, "file")) return true;
     }
     return false;
 }
@@ -1525,9 +1513,9 @@ fn installCompleteMeta(a: Allocator, path: []const u8) bool {
 /// install_complete: PAYLOAD, or a readable easybuild/*.eb; the tool's own
 /// stamp is not build evidence.
 fn installComplete(a: Allocator, path: []const u8) bool {
-    if (classified(a, path) != .dir) return false;
+    if (!isKind(path, "dir")) return false;
     const payload = std.fs.path.join(a, &.{ path, "PAYLOAD" }) catch return false;
-    if (classified(a, payload) == .file) return true;
+    if (isKind(payload, "file")) return true;
     return installCompleteMeta(a, path);
 }
 
@@ -2078,7 +2066,10 @@ fn createLinks(r: *R, faults: atomic.Faults) E!void {
             continue;
         }
         const parent = std.fs.path.dirname(path) orelse "/";
-        const parent_place = judgeStaged(a, r.spec.modules, parent);
+        // Rollback records the live modules directory on the journal and
+        // leaves the spec's modules root empty.
+        const modules_root = if (r.spec.modules.len != 0) r.spec.modules else r.str("modules");
+        const parent_place = judgeStaged(a, modules_root, parent);
         if (parent_place.place == .limit) return r.refuse("{s}", .{parent_place.why});
         if (parent_place.place == .refuse) {
             if (std.mem.endsWith(u8, parent_place.why, "is a symlink")) return r.refuse("{s} is a symlink", .{parent_place.at});
@@ -2519,10 +2510,6 @@ fn publishRecorded(r: *R) E!Result {
 fn runLocked(r: *R, fresh_build: bool) E!Result {
     if (fresh_build) {
         const rc = try build(r);
-        recordStagedPaths(r) catch |err| switch (err) {
-            error.Refused => {},
-            else => |e| return e,
-        };
         if (rc != 0) return failRun(r, try r.a.print("eb exited {d}; live modules were not changed", .{rc}), rc);
         enforceManifest(r) catch |err| switch (err) {
             error.Refused => return failRun(r, r.why, 2),
@@ -2530,6 +2517,13 @@ fn runLocked(r: *R, fresh_build: bool) E!Result {
         };
         plan(r) catch |err| switch (err) {
             error.Refused => return failRun(r, r.why, 2),
+            else => |e| return e,
+        };
+        // After the module walk that refuses an unreadable tree. A scan
+        // error stays on the journal for resume, and this run has already
+        // named the modules it will publish.
+        recordStagedPaths(r) catch |err| switch (err) {
+            error.Refused => {},
             else => |e| return e,
         };
         r.set("state", Py.s("built"));
@@ -2812,6 +2806,8 @@ fn resumeLocked(r: *R, run_id: []const u8, verify: bool, force: bool) E!Result {
     r.journal = j;
     try stopIfLanded(r);
     const state_name = r.str("state");
+    const gated = pyfmt.truthy(r.get("verify_before_swap"));
+    if (force and !(verify or gated)) return r.refuse("--force needs --verify; run {s} does not check its stage before the swap", .{run_id});
     // Before any judgment of the generation. A complete run stays complete
     // when its module tree holds a file symlink.
     if (std.mem.eql(u8, state_name, "complete")) {
@@ -2828,8 +2824,6 @@ fn resumeLocked(r: *R, run_id: []const u8, verify: bool, force: bool) E!Result {
         return r.refuse("{s}", .{r.str("stage_scan_error")});
     // Before a journal save, a log line, or eb. Only an absent path may rebuild.
     try guardRecordedStage(r);
-    const gated = pyfmt.truthy(r.get("verify_before_swap"));
-    if (force and !(verify or gated)) return r.refuse("--force needs --verify; run {s} does not check its stage before the swap", .{run_id});
     if ((verify or gated) and (std.mem.eql(u8, state_name, "built") or std.mem.eql(u8, state_name, "publishing"))) admin.requireStageModules(env, j);
     if (verify and !gated) for ([_][]const u8{ "created", "building", "failed", "built" }) |unpublished| {
         if (!std.mem.eql(u8, state_name, unpublished)) continue;

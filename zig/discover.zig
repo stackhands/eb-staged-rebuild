@@ -36,6 +36,17 @@ fn readlinkAt(a: Allocator, dir: sys.fd_t, name: []const u8) []const u8 {
     return a.dupe(u8, buf[0..n]) catch "";
 }
 
+/// A directory that fits in one system call is opened by that call. Any
+/// error on that open refuses `report`. A longer directory is opened one
+/// component at a time: a symlink or a non-directory is refused, and a stat
+/// that cannot classify a component is refused.
+fn openWalkDir(a: Allocator, path: []const u8, report: []const u8, why: *[]const u8) Error!sys.fd_t {
+    if (path.len < sys.path_max) {
+        return fsx.openDir(fsx.cwd, path, false) catch return unreadableTree(a, report, why);
+    }
+    return openModulesRoot(a, path, why);
+}
+
 fn unreadableTree(a: Allocator, root: []const u8, why: *[]const u8) Error {
     why.* = a.print("module tree is unreadable: {s}", .{root}) catch "module tree is unreadable";
     return error.Refused;
@@ -131,19 +142,25 @@ fn walkOpened(
     sys.close(fd);
     for (subdirs.items) |name| {
         const child = try std.fs.path.join(a, &.{ dir_path, name });
-        const child_fd = try openModulesRoot(a, child, why);
+        const child_fd = try openWalkDir(a, child, modules_root, why);
         try walkOpened(a, modules_root, child, child_fd, files, links, why);
     }
 }
 
 /// walk_module_tree: the regular .lua and .tcl files (sorted), and every
 /// symbolic link as (relative path, link text); linked directories are not
-/// entered. The root is opened one component at a time. Each child is
-/// classified with `statAt` on the open parent descriptor. A stat that
-/// cannot classify the child is refused.
+/// entered. A directory that fits in one system call is opened by that
+/// call, and any error on that open refuses the tree. A longer directory is
+/// opened one component at a time. Each child is classified with `statAt`
+/// on the open parent descriptor. A stat that cannot classify the child is
+/// refused.
 pub fn walkModuleTree(a: Allocator, modules_root: []const u8, why: *[]const u8) Error!struct { files: []const []const u8, links: []const Link } {
     const root = admin.abspath(a, modules_root);
-    const fd = try openModulesRoot(a, root, why);
+    if (root.len < sys.path_max) {
+        const st = fsx.statAt(fsx.cwd, root, false) catch return refuseNotDir(a, root, why);
+        if (st.isLink() or !st.isDir()) return refuseNotDir(a, root, why);
+    }
+    const fd = try openWalkDir(a, root, root, why);
     var files: std.ArrayList([]const u8) = .empty;
     var links: std.ArrayList(Link) = .empty;
     try walkOpened(a, root, root, fd, &files, &links, why);

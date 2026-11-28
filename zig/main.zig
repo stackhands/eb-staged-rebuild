@@ -196,10 +196,19 @@ fn stateOpt(has_default: bool) argparse.OptionSpec {
 
 // ---- resolve -----------------------------------------------------------
 
-/// lstat_kind: missing, symlink, dir, file or other. A path of any length
-/// is classified from its parent descriptor. A component that cannot be
-/// classified is refused. It is never reported as missing.
+/// lstat_kind: missing, symlink, dir, file or other. A path that fits in
+/// one system call is classified by that call, and any error is missing.
+/// A longer path is classified from its parent descriptor. On that longer
+/// path, a component that cannot be classified is refused and is never
+/// reported as missing.
 pub fn lstatKind(path: []const u8) []const u8 {
+    if (path.len < sys.path_max) {
+        const st = fsx.statAt(fsx.cwd, path, false) catch return "missing";
+        if (st.isLink()) return "symlink";
+        if (st.isDir()) return "dir";
+        if (st.isReg()) return "file";
+        return "other";
+    }
     switch (pathwalk.classify(path)) {
         .kind => |k| return switch (k) {
             .missing => "missing",
@@ -212,8 +221,8 @@ pub fn lstatKind(path: []const u8) []const u8 {
     }
 }
 
-/// generation_complete: a real directory with PAYLOAD, the tool's stamp or
-/// an easybuild/*.eb file.
+/// generation_complete: a real directory with a `PAYLOAD` file, a
+/// `.eb-staged-rebuild-complete` file, or an easybuild/*.eb file.
 fn generationComplete(a: Allocator, path: []const u8) bool {
     if (!std.mem.eql(u8, lstatKind(path), "dir")) return false;
     for ([_][]const u8{ "PAYLOAD", ".eb-staged-rebuild-complete" }) |n| {
@@ -222,10 +231,7 @@ fn generationComplete(a: Allocator, path: []const u8) bool {
     }
     const meta = std.fs.path.join(a, &.{ path, "easybuild" }) catch return false;
     if (!std.mem.eql(u8, lstatKind(meta), "dir")) return false;
-    const fd = pathwalk.openDir(meta, false) catch |err| {
-        if (err == error.NotFound) return false;
-        refuse("{s} cannot be classified: {s}", .{ meta, osError(a, err, meta) });
-    };
+    const fd = pathwalk.openDir(meta, false) catch return false;
     defer sys.close(fd);
     var it = fsx.DirIter.init(a, fd) catch return false;
     while (it.next() catch return false) |e| {

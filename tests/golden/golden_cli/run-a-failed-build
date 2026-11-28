@@ -87,6 +87,9 @@ fake eb forced failure
   "schema": 2,
   "skip_live_check": true,
   "software": "@SITE@/software",
+  "staged_paths": [
+    "@SITE@/fstate/generations/f1/software/demo/1"
+  ],
   "state": "failed",
   "state_root": "@SITE@/fstate",
   "updated_at": TIME

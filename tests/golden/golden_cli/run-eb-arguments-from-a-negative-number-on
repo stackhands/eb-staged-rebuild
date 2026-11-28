@@ -127,6 +127,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/c1/modules",
   "stage_software": "@SITE@/state/generations/c1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/c1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -246,6 +249,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/c2/modules",
   "stage_software": "@SITE@/state/generations/c2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/c2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -363,6 +369,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d1/modules",
   "stage_software": "@SITE@/state/generations/d1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -480,6 +489,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d2/modules",
   "stage_software": "@SITE@/state/generations/d2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -597,6 +609,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d3/modules",
   "stage_software": "@SITE@/state/generations/d3/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d3/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -712,11 +727,14 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/f1/modules",
   "stage_software": "@SITE@/state/generations/f1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/f1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
 }
-{"backend": "installpath", "completed_at": TIME, "created_at": TIME, "eb_args": ["demo-1.eb"], "eb_command": ["@SITE@/eb", "--installpath-software=@SITE@/state/generations/g1/software", "--installpath-modules=@SITE@/state/generations/g1/modules", "demo-1.eb", "--rebuild"], "eb_executable": "@SITE@/eb", "eb_returncode": 0, "generation_removed_at": null, "generation_root": "@SITE@/state/generations/g1", "grace_hours": -5, "ledger_config": null, "ledger_policy": null, "links_plan": [{"created": false, "live_path": "@SITE@/modules/tools/demo/1.lua", "rel": "tools/demo/1.lua", "status": "present", "target": "@SITE@/modules/all/demo/1.lua"}], "manifests": {}, "message": "published", "module_rels": ["demo/1"], "modules": "@SITE@/modules", "modules_plan": [{"backup": "@SITE@/state/runs/g1/backups/all/demo/1.lua", "existed": true, "live_module": "@SITE@/modules/all/demo/1.lua", "live_software": "@SITE@/software/demo/1", "new_hash": "HASH", "old_hash": "HASH", "prepared": "@SITE@/state/runs/g1/prepared/all/demo/1.lua", "previous_root": "@SITE@/software/demo/1", "published_at": TIME, "rel": "all/demo/1.lua", "retired": "@SITE@/software/demo/.1.g1", "staged": "@SITE@/state/generations/g1/software/demo/1", "status": "published", "swap_method": "renameat2-exchange"}], "mount_points": [], "prepare_complete": false, "prepare_executable": null, "prepare_returncode": null, "probes": {"bwrap": HOST, "easybuild": {"bwrap_info_keys": null, "eb": "@SITE@/eb", "found": true, "framework_version": null, "keys_source": null, "legacy_layout_versions": ["5.3.0", "5.3.1"], "path": "@SITE@/eb", "reason": "eb --version exited 2", "stage_path_keys": null, "version_text": "missing installpath"}, "filesystem": {"device": "HOST", "fstype": "HOST", "mount": "HOST", "path": "@SITE@/software"}, "flock": {"cross_node": "unmeasured", "method": "flock", "scope": "one kernel, the host that runs this process"}, "rename_exchange": {"device": "HOST", "errno": null, "error": null, "flag": 2, "fstype": "HOST", "mount": "HOST", "ok": true, "path": "@SITE@/software"}, "user_namespaces": HOST, "userns_sandbox": HOST}, "publication": "directory-swap", "require_exchange": false, "retired_at": null, "run_id": "g1", "schema": 2, "skip_live_check": true, "software": "@SITE@/software", "stage_how": "installpath", "stage_modules": "@SITE@/state/generations/g1/modules", "stage_software": "@SITE@/state/generations/g1/software", "state": "complete", "state_root": "@SITE@/state", "updated_at": TIME}{
+{"backend": "installpath", "completed_at": TIME, "created_at": TIME, "eb_args": ["demo-1.eb"], "eb_command": ["@SITE@/eb", "--installpath-software=@SITE@/state/generations/g1/software", "--installpath-modules=@SITE@/state/generations/g1/modules", "demo-1.eb", "--rebuild"], "eb_executable": "@SITE@/eb", "eb_returncode": 0, "generation_removed_at": null, "generation_root": "@SITE@/state/generations/g1", "grace_hours": -5, "ledger_config": null, "ledger_policy": null, "links_plan": [{"created": false, "live_path": "@SITE@/modules/tools/demo/1.lua", "rel": "tools/demo/1.lua", "status": "present", "target": "@SITE@/modules/all/demo/1.lua"}], "manifests": {}, "message": "published", "module_rels": ["demo/1"], "modules": "@SITE@/modules", "modules_plan": [{"backup": "@SITE@/state/runs/g1/backups/all/demo/1.lua", "existed": true, "live_module": "@SITE@/modules/all/demo/1.lua", "live_software": "@SITE@/software/demo/1", "new_hash": "HASH", "old_hash": "HASH", "prepared": "@SITE@/state/runs/g1/prepared/all/demo/1.lua", "previous_root": "@SITE@/software/demo/1", "published_at": TIME, "rel": "all/demo/1.lua", "retired": "@SITE@/software/demo/.1.g1", "staged": "@SITE@/state/generations/g1/software/demo/1", "status": "published", "swap_method": "renameat2-exchange"}], "mount_points": [], "prepare_complete": false, "prepare_executable": null, "prepare_returncode": null, "probes": {"bwrap": HOST, "easybuild": {"bwrap_info_keys": null, "eb": "@SITE@/eb", "found": true, "framework_version": null, "keys_source": null, "legacy_layout_versions": ["5.3.0", "5.3.1"], "path": "@SITE@/eb", "reason": "eb --version exited 2", "stage_path_keys": null, "version_text": "missing installpath"}, "filesystem": {"device": "HOST", "fstype": "HOST", "mount": "HOST", "path": "@SITE@/software"}, "flock": {"cross_node": "unmeasured", "method": "flock", "scope": "one kernel, the host that runs this process"}, "rename_exchange": {"device": "HOST", "errno": null, "error": null, "flag": 2, "fstype": "HOST", "mount": "HOST", "ok": true, "path": "@SITE@/software"}, "user_namespaces": HOST, "userns_sandbox": HOST}, "publication": "directory-swap", "require_exchange": false, "retired_at": null, "run_id": "g1", "schema": 2, "skip_live_check": true, "software": "@SITE@/software", "stage_how": "installpath", "stage_modules": "@SITE@/state/generations/g1/modules", "stage_software": "@SITE@/state/generations/g1/software", "staged_paths": ["@SITE@/state/generations/g1/software/demo/1"], "state": "complete", "state_root": "@SITE@/state", "updated_at": TIME}{
   "backend": "installpath",
   "completed_at": TIME,
   "created_at": TIME,
@@ -827,6 +845,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/m1/modules",
   "stage_software": "@SITE@/state/generations/m1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/m1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -946,6 +967,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/m2/modules",
   "stage_software": "@SITE@/state/generations/m2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/m2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1061,6 +1085,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/o1/modules",
   "stage_software": "@SITE@/state/generations/o1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/o1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1176,6 +1203,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/o2/modules",
   "stage_software": "@SITE@/state/generations/o2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/o2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1291,6 +1321,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r-required/modules",
   "stage_software": "@SITE@/state/generations/r-required/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r-required/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1422,6 +1455,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r2/modules",
   "stage_software": "@SITE@/state/generations/r2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1547,6 +1583,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r4/modules",
   "stage_software": "@SITE@/state/generations/r4/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r4/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1674,6 +1713,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r5/modules",
   "stage_software": "@SITE@/state/generations/r5/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r5/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1790,6 +1832,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rel1/modules",
   "stage_software": "@SITE@/state/generations/rel1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rel1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1917,6 +1962,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rel2/modules",
   "stage_software": "@SITE@/state/generations/rel2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rel2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2088,6 +2136,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rp1/modules",
   "stage_software": "@SITE@/state/generations/rp1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rp1/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2203,6 +2254,9 @@ eb-staged-rebuild: command: eb --experimental --bwrap --bwrap-installpath=@SITE@
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/w1/modules",
   "stage_software": "@SITE@/state/generations/w1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/w1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
