@@ -1989,6 +1989,12 @@ fn rollbackSteps(r: *R) E!void {
         const rr = treeRunId(a, retired);
         const run_id = r.str("run_id");
         const done_already = !(lr != null and std.mem.eql(u8, lr.?, run_id)) and (rr != null and std.mem.eql(u8, rr.?, run_id));
+        // The status is durable before the directories move, and state stays
+        // complete. rollback --to saves rolling_back the same way.
+        if (!done_already) {
+            r.setItem("modules_plan", i, "status", Py.s("restoring"));
+            try r.save(try a.print("journal.restoring:{s}", .{rel}));
+        }
         const method = if (done_already)
             (if (s(pyfmt.get(m, "rollback_method")).len > 0) s(pyfmt.get(m, "rollback_method")) else "recovered")
         else
@@ -3296,4 +3302,375 @@ test "resume refuses to recover a fallback hold over a later run's tree" {
     try std.testing.expect(isKind(p.retired, "missing"));
     try std.testing.expect(isKind(hold, "dir"));
     try std.testing.expectEqualStrings("baseline\n", try fileText(a, try std.fs.path.join(a, &.{ hold, "PAYLOAD" })));
+}
+
+// A kill during rollbackSteps leaves state complete. These counters and
+// hooks belong to the test below: the first exchange or the first three
+// fallback renames succeed, and the undo that follows a failed flush does
+// not, so the names stay exchanged when the command exits.
+var kill_exchanges: usize = 0;
+var kill_renames: usize = 0;
+var kill_syncs: usize = 0;
+
+fn killExchangeOnce(first: [:0]const u8, second: [:0]const u8) linux.E {
+    kill_exchanges += 1;
+    if (kill_exchanges == 1) return linux.errno(linux.renameat2(linux.AT.FDCWD, first.ptr, linux.AT.FDCWD, second.ptr, .{ .EXCHANGE = true }));
+    return .PERM;
+}
+
+fn killDenySync(_: []const u8) sys.Error!void {
+    return error.Unexpected;
+}
+
+fn killRenameFailUndo(from: []const u8, to: []const u8) sys.Error!void {
+    kill_renames += 1;
+    if (kill_renames >= 4) return error.Unexpected;
+    return sys.renameat(fsx.cwd, from, fsx.cwd, to);
+}
+
+fn killSyncFailFirst(path: []const u8) sys.Error!void {
+    kill_syncs += 1;
+    if (kill_syncs == 1) return error.Unexpected;
+    return atomic.fsyncDir(path);
+}
+
+fn zEnv(a: Allocator, comptime fmt: []const u8, args: anytype) [*:0]const u8 {
+    const text = std.fmt.allocPrint(a, fmt, args) catch linux.exit_group(2);
+    const mem = a.allocSentinel(u8, text.len, 0) catch linux.exit_group(2);
+    @memcpy(mem[0..text.len], text);
+    return mem.ptr;
+}
+
+fn pauseMs(ms: u64) void {
+    var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn silenceStdout() void {
+    const sink = sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch linux.exit_group(2);
+    _ = linux.dup2(@intCast(sink), 1);
+    _ = linux.dup2(@intCast(sink), 2);
+    sys.close(sink);
+}
+
+const KillPoint = enum {
+    exchange_after,
+    journal_write,
+    journal_fsync,
+    journal_rename,
+    fallback_staged_to_live,
+    exchange_undo,
+    fallback_undo,
+
+    fn pauseAt(self: KillPoint) ?[]const u8 {
+        return switch (self) {
+            .exchange_after => "rollback.swap:all/demo/1.lua.exchange.after",
+            .journal_write => "journal.rollback-swap:all/demo/1.lua.write",
+            .journal_fsync => "journal.rollback-swap:all/demo/1.lua.fsync",
+            .journal_rename => "journal.rollback-swap:all/demo/1.lua.rename",
+            .fallback_staged_to_live => "rollback.swap:all/demo/1.lua.fallback.staged-to-live",
+            .exchange_undo, .fallback_undo => null,
+        };
+    }
+
+    fn usesFallback(self: KillPoint) bool {
+        return self == .fallback_staged_to_live or self == .fallback_undo;
+    }
+};
+
+fn childRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: []const u8) void {
+    _ = linux.setsid();
+    silenceStdout();
+    switch (point) {
+        .exchange_undo => {
+            kill_exchanges = 0;
+            swap.ops.exchange = killExchangeOnce;
+            swap.ops.sync_dir = killDenySync;
+        },
+        .fallback_undo => {
+            kill_renames = 0;
+            kill_syncs = 0;
+            swap.ops.rename = killRenameFailUndo;
+            swap.ops.sync_dir = killSyncFailFirst;
+        },
+        else => {},
+    }
+    var ctx: admin.Ctx = undefined;
+    if (point.pauseAt()) |step| {
+        const at = zEnv(a, "EB_STAGED_REBUILD_PAUSE_AT={s}", .{step});
+        const rd = zEnv(a, "EB_STAGED_REBUILD_PAUSE_READY={s}", .{ready});
+        const secs = zEnv(a, "EB_STAGED_REBUILD_PAUSE_SECONDS=60", .{});
+        var items = [_:null]?[*:0]const u8{ at, rd, secs };
+        const env: probe.Env = .{ .envp = &items };
+        ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+        linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null));
+    }
+    const env = testEnv();
+    ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null));
+}
+
+fn reap(child: linux.pid_t, status: *i32) !void {
+    var spins: usize = 0;
+    while (spins < 4000) : (spins += 1) {
+        const wr = linux.waitpid(child, status, linux.W.NOHANG);
+        if (wr == child) return;
+        if (wr != 0) return error.Wait;
+        pauseMs(10);
+    }
+    _ = linux.kill(child, linux.SIG.KILL);
+    _ = linux.waitpid(child, status, 0);
+    return error.ChildHung;
+}
+
+fn forkRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: []const u8) !void {
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.Fork;
+    if (pid_rc == 0) childRollback(a, state_root, point, ready);
+    const child: linux.pid_t = @intCast(pid_rc);
+    var status: i32 = 0;
+    if (point.pauseAt() != null) {
+        var spins: usize = 0;
+        const paused = while (spins < 4000) : (spins += 1) {
+            if (std.mem.eql(u8, kind(ready), "file")) break true;
+            const wr = linux.waitpid(child, &status, linux.W.NOHANG);
+            if (wr == child) break false;
+            if (wr != 0) return error.Wait;
+            pauseMs(10);
+        } else false;
+        if (!paused) {
+            _ = linux.kill(child, linux.SIG.KILL);
+            _ = linux.waitpid(child, &status, 0);
+            std.debug.print("{s}: rollback never paused\n", .{@tagName(point)});
+            return error.NeverPaused;
+        }
+        _ = linux.kill(child, linux.SIG.KILL);
+        if (linux.errno(linux.waitpid(child, &status, 0)) != .SUCCESS) return error.Wait;
+        const bits: u32 = @bitCast(status);
+        if (bits & 0x7f != @backingInt(linux.SIG.KILL)) return error.NotKilled;
+        return;
+    }
+    try reap(child, &status);
+    const bits: u32 = @bitCast(status);
+    if (bits & 0x7f != 0) return error.Signaled;
+    if ((bits >> 8) & 0xff != 2) {
+        std.debug.print("{s}: exit {d}\n", .{ @tagName(point), (bits >> 8) & 0xff });
+        return error.ExitCode;
+    }
+}
+
+fn expectKind(path: []const u8, want: []const u8) !void {
+    const got = kind(path);
+    if (std.mem.eql(u8, got, want)) return;
+    std.debug.print("{s}: expected {s}, found {s}\n", .{ path, want, got });
+    return error.Kind;
+}
+
+fn modulePlan(a: Allocator, rel: []const u8, live_module: []const u8, staged: []const u8, live: []const u8, retired: []const u8, hash: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"rel":"{s}","live_module":"{s}","prepared":"{s}","staged":"{s}","live_software":"{s}","retired":"{s}","status":"published","existed":false,"new_hash":"{s}","published_at":1}}
+    , .{ rel, live_module, live_module, staged, live, retired, hash });
+}
+
+/// `swapped_demo` plants the directories a crash after the exchange leaves:
+/// this run's tree is already at demo's retired path and the journal still
+/// says published.
+fn plantRun(a: Allocator, root: []const u8, exchange_ok: bool, swapped_demo: bool) !struct { state: []const u8, demo_live: []const u8, demo_retired: []const u8, lib_retired: []const u8, hold: []const u8, generation: []const u8 } {
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo_live = try std.fs.path.join(a, &.{ software, "demo/1" });
+    const demo_retired = try std.fs.path.join(a, &.{ software, "demo/.1.r1" });
+    const lib_live = try std.fs.path.join(a, &.{ software, "lib/1" });
+    const lib_retired = try std.fs.path.join(a, &.{ software, "lib/.1.r1" });
+    const generation = try std.fs.path.join(a, &.{ state_root, "generations/r1" });
+    const hold = try std.fmt.allocPrint(a, "{s}.fallback-old", .{demo_retired});
+    try atomic.makedirs(demo_live);
+    try atomic.makedirs(demo_retired);
+    try atomic.makedirs(lib_live);
+    try atomic.makedirs(lib_retired);
+    try atomic.makedirs(generation);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "all/demo" }));
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "all/lib" }));
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs/r1" }));
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "staged" }));
+    const demo_ours = if (swapped_demo) demo_retired else demo_live;
+    const demo_prev = if (swapped_demo) demo_live else demo_retired;
+    try writeBytes(try std.fs.path.join(a, &.{ demo_ours, "PAYLOAD" }), "ours\n");
+    try writeBytes(try std.fs.path.join(a, &.{ demo_ours, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ demo_prev, "PAYLOAD" }), "prev\n");
+    // swapped_demo is the stamp test: both trees already sit at the retired
+    // names. The run id is on those directories only, so a gc that read the
+    // live path would not keep them.
+    const lib_ours = if (swapped_demo) lib_retired else lib_live;
+    const lib_prev = if (swapped_demo) lib_live else lib_retired;
+    try writeBytes(try std.fs.path.join(a, &.{ lib_ours, "PAYLOAD" }), "ours\n");
+    try writeBytes(try std.fs.path.join(a, &.{ lib_ours, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ lib_prev, "PAYLOAD" }), "prev\n");
+    const demo_mod = try std.fs.path.join(a, &.{ modules, "all/demo/1.lua" });
+    const lib_mod = try std.fs.path.join(a, &.{ modules, "all/lib/1.lua" });
+    // The module root stays a directory the swap does not rename, so gc can
+    // decide the hidden trees when a fallback rename has taken the live name.
+    const demo_text = try std.fmt.allocPrint(a, "local root = \"{s}\"\n", .{software});
+    const lib_text = try std.fmt.allocPrint(a, "local root = \"{s}\"\n", .{software});
+    try writeBytes(demo_mod, demo_text);
+    try writeBytes(lib_mod, lib_text);
+    var draw: [32]u8 = undefined;
+    var lraw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(demo_text, &draw, .{});
+    std.crypto.hash.sha2.Sha256.hash(lib_text, &lraw, .{});
+    const dhash = std.fmt.bytesToHex(draw, .lower);
+    const lhash = std.fmt.bytesToHex(lraw, .lower);
+    const demo_staged = try std.fs.path.join(a, &.{ state_root, "staged/demo" });
+    const lib_staged = try std.fs.path.join(a, &.{ state_root, "staged/lib" });
+    const demo = try modulePlan(a, "all/demo/1.lua", demo_mod, demo_staged, demo_live, demo_retired, &dhash);
+    const lib = try modulePlan(a, "all/lib/1.lua", lib_mod, lib_staged, lib_live, lib_retired, &lhash);
+    const body = try std.fmt.allocPrint(a,
+        \\{{"schema":2,"publication":"directory-swap","run_id":"r1","state":"complete","state_root":"{s}","software":"{s}","modules":"{s}","generation_root":"{s}","backend":"installpath","grace_hours":144,"probes":{{"rename_exchange":{{"ok":{s}}}}},"links_plan":[],"modules_plan":[{s},{s}]}}
+        \\
+    , .{ state_root, software, modules, generation, if (exchange_ok) "true" else "false", lib, demo });
+    try writeBytes(try std.fs.path.join(a, &.{ state_root, "runs/r1/journal.json" }), body);
+    return .{ .state = state_root, .demo_live = demo_live, .demo_retired = demo_retired, .lib_retired = lib_retired, .hold = hold, .generation = generation };
+}
+
+fn quiet(command: *const fn (*admin.Ctx) u8, ctx: *admin.Ctx) !u8 {
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    const saved = linux.dup(1);
+    try std.testing.expect(linux.errno(saved) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(sink), 1)) == .SUCCESS);
+    defer {
+        _ = linux.dup2(@intCast(saved), 1);
+        _ = linux.close(@intCast(saved));
+        sys.close(sink);
+    }
+    return command(ctx);
+}
+
+fn runGc(ctx: *admin.Ctx) u8 {
+    return admin.gc(ctx, gc_state, 0, false, false, null, false, null, "eb-keep-logs", null, false, null, false);
+}
+
+fn runRollback(ctx: *admin.Ctx) u8 {
+    return admin.rollback(ctx, gc_state, "r1", null, false, null);
+}
+
+var gc_state: []const u8 = "";
+
+fn gcKeeps(a: Allocator, point: KillPoint) !void {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-gc-kill-{s}-{d}", .{ @tagName(point), linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const site = try plantRun(a, root, !point.usesFallback(), false);
+    const ready = try std.fs.path.join(a, &.{ root, "ready" });
+    try forkRollback(a, site.state, point, ready);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    gc_state = site.state;
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runGc, &ctx));
+    try expectKind(site.demo_retired, "dir");
+    try expectKind(site.lib_retired, "dir");
+    try expectKind(site.generation, "dir");
+    if (point == .fallback_staged_to_live) {
+        try std.testing.expectEqualStrings("prev\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+        try expectKind(site.hold, "dir");
+        try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.hold, "PAYLOAD" })));
+    } else {
+        try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+    }
+    try std.testing.expectEqualStrings("prev\n", try fileText(a, try std.fs.path.join(a, &.{ site.lib_retired, "PAYLOAD" })));
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runRollback, &ctx));
+    const loaded = admin.loadRunJournal(a, site.state, "r1");
+    try std.testing.expect(admin.eqlStr(pyfmt.get(loaded.journal, "state"), "rolled_back"));
+    try expectKind(site.generation, "dir");
+    try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+}
+
+test "gc keeps the hidden trees when rollback is killed before it records rolled_back" {
+    const points = [_]KillPoint{
+        .exchange_after,
+        .journal_write,
+        .journal_fsync,
+        .journal_rename,
+        .fallback_staged_to_live,
+        .exchange_undo,
+        .fallback_undo,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for (points) |point| {
+        gcKeeps(a, point) catch |err| {
+            std.debug.print("FAIL {s}: {s}\n", .{ @tagName(point), @errorName(err) });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// A retired stamp that does not name this run expires at grace 0, including
+/// when the live tree's stamp does. `linked` makes the stamp a symlink to a
+/// file that names this run.
+fn gcDropsStamp(a: Allocator, label: []const u8, stamp: []const u8, linked: bool) !void {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-gc-bad-{s}-{d}", .{ label, linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/demo/.1.r1" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const generation = try std.fs.path.join(a, &.{ state_root, "generations/r1" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try atomic.makedirs(generation);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs/r1" }));
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "live\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "prev\n");
+    const stamp_path = try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" });
+    if (linked) {
+        const target = try std.fs.path.join(a, &.{ root, "stamp-target" });
+        try writeBytes(target, "{\"run_id\":\"r1\"}\n");
+        try linkTo(target, stamp_path);
+    } else try writeBytes(stamp_path, stamp);
+    const body = try std.fmt.allocPrint(a,
+        \\{{"schema":2,"run_id":"r1","state":"complete","modules_plan":[{{"rel":"demo/1","live_software":"{s}","retired":"{s}","status":"published","published_at":1}}]}}
+        \\
+    , .{ live, retired });
+    try writeBytes(try std.fs.path.join(a, &.{ state_root, "runs/r1/journal.json" }), body);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    gc_state = state_root;
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runGc, &ctx));
+    try expectKind(retired, "missing");
+    try expectKind(generation, "missing");
+    try expectKind(live, "dir");
+    try std.testing.expectEqualStrings("live\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+}
+
+test "gc keeps every hidden tree when a retired completion stamp names the run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try gcDropsStamp(a, "foreign", "{\"run_id\":\"other\"}\n", false);
+    try gcDropsStamp(a, "corrupt", "not-json\n", false);
+    try gcDropsStamp(a, "empty", "", false);
+    try gcDropsStamp(a, "blank", "   \n", false);
+    try gcDropsStamp(a, "symlink", "", true);
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-gc-stamp-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const site = try plantRun(a, root, true, true);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    gc_state = site.state;
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runGc, &ctx));
+    try expectKind(site.demo_retired, "dir");
+    try expectKind(site.lib_retired, "dir");
+    try expectKind(site.generation, "dir");
+    try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runRollback, &ctx));
+    const loaded = admin.loadRunJournal(a, site.state, "r1");
+    try std.testing.expect(admin.eqlStr(pyfmt.get(loaded.journal, "state"), "rolled_back"));
+    try expectKind(site.generation, "dir");
+    try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.lib_retired, "PAYLOAD" })));
 }
