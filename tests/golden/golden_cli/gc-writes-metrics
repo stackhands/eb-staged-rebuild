@@ -131,6 +131,9 @@ keep: @SITE@/software/kept/.3.0001 (a live module resolves inside it)
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r2/modules",
   "stage_software": "@SITE@/state/generations/r2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME

@@ -115,6 +115,9 @@ eb-staged-rebuild: run r5 rolled back; replacement kept at its retired path
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r-required/modules",
   "stage_software": "@SITE@/state/generations/r-required/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r-required/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -246,6 +249,9 @@ eb-staged-rebuild: run r5 rolled back; replacement kept at its retired path
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r2/modules",
   "stage_software": "@SITE@/state/generations/r2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -371,6 +377,9 @@ eb-staged-rebuild: run r5 rolled back; replacement kept at its retired path
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r4/modules",
   "stage_software": "@SITE@/state/generations/r4/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r4/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -498,6 +507,9 @@ eb-staged-rebuild: run r5 rolled back; replacement kept at its retired path
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r5/modules",
   "stage_software": "@SITE@/state/generations/r5/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r5/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -670,6 +682,9 @@ eb-staged-rebuild: run r5 rolled back; replacement kept at its retired path
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rp1/modules",
   "stage_software": "@SITE@/state/generations/rp1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rp1/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME

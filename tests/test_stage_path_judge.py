@@ -1516,6 +1516,7 @@ raise SystemExit(0)
         return software, modules_live, state, outside, env, eb, log_path, link
 
     def test_long_software_root_symlink_is_refused_before_eb(self) -> None:
+        """Regression test."""
         for dry in (False, True):
             for backend in ("installpath", "userns", "auto", "bwrap"):
                 with self.subTest(dry=dry, backend=backend):
@@ -1550,6 +1551,7 @@ raise SystemExit(0)
                     self._assert_kind_refused(done, outside, log_path, state, link, "is a symlink")
 
     def test_long_modules_directory_is_accepted(self) -> None:
+        """Regression test."""
         for backend in ("installpath", "userns", "auto", "bwrap"):
             with self.subTest(backend=backend):
                 software, modules, state, _outside, env, eb, log_path, _link = self._long_stage(

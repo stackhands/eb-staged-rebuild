@@ -121,6 +121,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/c1/modules",
   "stage_software": "@SITE@/state/generations/c1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/c1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -240,6 +243,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/c2/modules",
   "stage_software": "@SITE@/state/generations/c2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/c2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -357,6 +363,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d1/modules",
   "stage_software": "@SITE@/state/generations/d1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -474,6 +483,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d2/modules",
   "stage_software": "@SITE@/state/generations/d2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -591,6 +603,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d3/modules",
   "stage_software": "@SITE@/state/generations/d3/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d3/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -706,6 +721,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/f1/modules",
   "stage_software": "@SITE@/state/generations/f1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/f1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -821,6 +839,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/g1/modules",
   "stage_software": "@SITE@/state/generations/g1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/g1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -936,6 +957,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/g2/modules",
   "stage_software": "@SITE@/state/generations/g2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/g2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1051,6 +1075,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/m1/modules",
   "stage_software": "@SITE@/state/generations/m1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/m1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1170,6 +1197,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/m2/modules",
   "stage_software": "@SITE@/state/generations/m2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/m2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1285,6 +1315,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/o1/modules",
   "stage_software": "@SITE@/state/generations/o1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/o1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1400,6 +1433,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/o2/modules",
   "stage_software": "@SITE@/state/generations/o2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/o2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1515,6 +1551,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r-required/modules",
   "stage_software": "@SITE@/state/generations/r-required/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r-required/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1646,6 +1685,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r2/modules",
   "stage_software": "@SITE@/state/generations/r2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1771,6 +1813,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r4/modules",
   "stage_software": "@SITE@/state/generations/r4/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r4/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1898,6 +1943,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r5/modules",
   "stage_software": "@SITE@/state/generations/r5/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r5/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2014,6 +2062,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rel1/modules",
   "stage_software": "@SITE@/state/generations/rel1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rel1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2141,6 +2192,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rel2/modules",
   "stage_software": "@SITE@/state/generations/rel2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rel2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2312,6 +2366,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rp1/modules",
   "stage_software": "@SITE@/state/generations/rp1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rp1/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2427,6 +2484,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/s1/modules",
   "stage_software": "@SITE@/state/generations/s1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/s1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2542,6 +2602,9 @@ eb-staged-rebuild retire: error: the following arguments are required: --module-
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/w1/modules",
   "stage_software": "@SITE@/state/generations/w1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/w1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME

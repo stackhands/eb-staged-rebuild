@@ -48,23 +48,26 @@ class PrefixPunchEioTests(unittest.TestCase):
             text = f"prefix={generation}/software/demo/1\n".encode()
             pad = 4096 - (len(text) % 4096)
             blob = text + b"\0" * pad + b"\0" * 8192
-            kept_back = os.path.join(back, "generations", "r1", "software", "demo", "1", "kept.txt")
-            with open(kept_back, "wb") as handle:
+            # The rebuilt stage directory is removed before eb, so the file
+            # that must be punched is written by eb, from a blob outside it.
+            blob_path = os.path.join(work, "kept.blob")
+            with open(blob_path, "wb") as handle:
                 handle.write(blob)
             eb = os.path.join(work, "fake-eb")
             with open(eb, "w", encoding="utf-8") as handle:
                 handle.write(
                     textwrap.dedent(
-                        """\
+                        f"""\
                         #!/bin/sh
                         for arg in "$@"; do
                           case "$arg" in
-                            --installpath-software=*) sw="${arg#*=}" ;;
-                            --installpath-modules=*) mods="${arg#*=}" ;;
+                            --installpath-software=*) sw="${{arg#*=}}" ;;
+                            --installpath-modules=*) mods="${{arg#*=}}" ;;
                           esac
                         done
                         mkdir -p "$sw/demo/1" "$mods/all/demo"
                         printf 'new\\n' > "$sw/demo/1/PAYLOAD"
+                        cp {blob_path} "$sw/demo/1/kept.txt"
                         printf 'local root = "%s/demo/1"\\n' "$sw" > "$mods/all/demo/1.lua"
                         """
                     )
