@@ -45,6 +45,9 @@
   "journal.complete.rename"
  ],
  "one module: rollback": [
+  "journal.restoring:all/demo/1.lua.write",
+  "journal.restoring:all/demo/1.lua.fsync",
+  "journal.restoring:all/demo/1.lua.rename",
   "rollback.swap:all/demo/1.lua.exchange.before",
   "rollback.swap:all/demo/1.lua.exchange.after",
   "journal.rollback-swap:all/demo/1.lua.write",
@@ -129,11 +132,17 @@
   "journal.complete.rename"
  ],
  "two modules: rollback": [
+  "journal.restoring:all/lib/1.lua.write",
+  "journal.restoring:all/lib/1.lua.fsync",
+  "journal.restoring:all/lib/1.lua.rename",
   "rollback.swap:all/lib/1.lua.exchange.before",
   "rollback.swap:all/lib/1.lua.exchange.after",
   "journal.rollback-swap:all/lib/1.lua.write",
   "journal.rollback-swap:all/lib/1.lua.fsync",
   "journal.rollback-swap:all/lib/1.lua.rename",
+  "journal.restoring:all/app/1.lua.write",
+  "journal.restoring:all/app/1.lua.fsync",
+  "journal.restoring:all/app/1.lua.rename",
   "rollback.swap:all/app/1.lua.exchange.before",
   "rollback.swap:all/app/1.lua.exchange.after",
   "journal.rollback-swap:all/app/1.lua.write",
@@ -207,6 +216,9 @@
   "journal.complete.rename"
  ],
  "prepare: rollback": [
+  "journal.restoring:all/demo/1.lua.write",
+  "journal.restoring:all/demo/1.lua.fsync",
+  "journal.restoring:all/demo/1.lua.rename",
   "rollback.swap:all/demo/1.lua.exchange.before",
   "rollback.swap:all/demo/1.lua.exchange.after",
   "journal.rollback-swap:all/demo/1.lua.write",
@@ -269,6 +281,9 @@
   "journal.complete.rename"
  ],
  "sealed: rollback": [
+  "journal.restoring:all/demo/1.lua.write",
+  "journal.restoring:all/demo/1.lua.fsync",
+  "journal.restoring:all/demo/1.lua.rename",
   "rollback.swap:all/demo/1.lua.exchange.before",
   "rollback.swap:all/demo/1.lua.exchange.after",
   "journal.rollback-swap:all/demo/1.lua.write",
@@ -337,6 +352,9 @@
   "journal.complete.rename"
  ],
  "verify: rollback": [
+  "journal.restoring:all/demo/1.lua.write",
+  "journal.restoring:all/demo/1.lua.fsync",
+  "journal.restoring:all/demo/1.lua.rename",
   "rollback.swap:all/demo/1.lua.exchange.before",
   "rollback.swap:all/demo/1.lua.exchange.after",
   "journal.rollback-swap:all/demo/1.lua.write",
