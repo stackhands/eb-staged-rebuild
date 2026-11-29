@@ -1034,6 +1034,42 @@ fn writeMetrics(c: *Ctx, path: []const u8, state_root: []const u8, journals: []c
         if (err == error.Refused) refuse("{s}", .{why.msg}) else refuse("{s}", .{main_mod.osError(c.a, err, path)});
 }
 
+/// The run id in `.eb-staged-rebuild-complete` of an open retired directory.
+/// The descriptor is `O_DIRECTORY|O_NOFOLLOW`. The stamp is read in that
+/// directory and a symbolic link is not followed.
+fn stampInDirectory(c: *Ctx, dir: sys.fd_t) ?[]const u8 {
+    const info = fsx.statAt(dir, ".eb-staged-rebuild-complete", false) catch return null;
+    if (!info.isReg()) return null;
+    const f = fsx.openRegular(dir, ".eb-staged-rebuild-complete", false) catch return null;
+    defer sys.close(f.fd);
+    const raw = fsx.readAll(c.a, f.fd, 1 << 20) catch return null;
+    const value = json.toPy(c.a, json.parse(c.a, raw) catch return null) catch return null;
+    return str(pyfmt.get(value, "run_id"));
+}
+
+/// A rollback saves `restoring` before it swaps, and `restored` before it
+/// records `rolled_back`. State stays `complete`. Garbage collection keeps
+/// the hidden trees and does not run a grace clock. A journal written before
+/// that save can already hold this run's tree at a retired path; the
+/// completion stamp names the run. The path counts only when it is a
+/// directory. The hidden siblings are what rollback has to finish with.
+fn rollbackUnfinished(c: *Ctx, j: Py) bool {
+    const entries = pyfmt.get(j, "modules_plan") orelse return false;
+    if (entries != .list) return false;
+    for (entries.list) |m| if (eqlStr(pyfmt.get(m, "status"), "restoring") or eqlStr(pyfmt.get(m, "status"), "restored")) return true;
+    const run_id = str(pyfmt.get(j, "run_id")) orelse return false;
+    for (entries.list) |m| {
+        if (pyfmt.truthy(pyfmt.get(m, "retired_removed_at"))) continue;
+        const retired = safeRetiredPath(c, m);
+        if (!std.mem.eql(u8, main_mod.lstatKind(retired), "dir")) continue;
+        const fd = fsx.openDir(fsx.cwd, retired, false) catch continue;
+        defer sys.close(fd);
+        const stamped = stampInDirectory(c, fd) orelse continue;
+        if (std.mem.eql(u8, stamped, run_id)) return true;
+    }
+    return false;
+}
+
 /// gc: remove each hidden tree whose grace period is over and, with
 /// `include_failed`, the staged tree of a failed run that published
 /// nothing; with `dry_run`, only list them. `grace_hours` applies to every
@@ -1042,7 +1078,12 @@ fn writeMetrics(c: *Ctx, path: []const u8, state_root: []const u8, journals: []c
 /// of each install path that a rollback can return to are kept, and with
 /// `check_in_use`, a tree a process or mount on this node uses. A run's
 /// generation directory goes once every hidden tree of the run is settled,
-/// unless `check_in_use` finds this node using it. Returns the exit status.
+/// unless `check_in_use` finds this node using it. A run that has not
+/// recorded `rolled_back` keeps its hidden trees and its generation when
+/// it has saved `restoring` or `restored`, or when a retired directory's
+/// completion stamp names the run. A symbolic link is not that directory.
+/// The generation stays while the rollback is unfinished, including when
+/// every module already records `retired_removed_at`. Returns the exit status.
 pub fn gc(
     c: *Ctx,
     state_root_in: []const u8,
@@ -1078,6 +1119,7 @@ pub fn gc(
         const plan_v = pyfmt.get(j, "modules_plan");
         var p: Planned = .{ .journal = ji, .mods = a.dupe(Py, if (pyfmt.truthy(plan_v)) plan_v.?.list else &.{}) catch oom(), .actions = .empty, .removals = .empty, .generation = null };
         // A failed build records no plan; the run's own clock decides.
+        const unfinished = eqlStr(pyfmt.get(j, "state"), "complete") and rollbackUnfinished(c, j);
         var settled = p.mods.len > 0 or blk: {
             if (!include_failed or !eqlStr(pyfmt.get(j, "state"), "failed")) break :blk false;
             const w = num(if (pyfmt.truthy(pyfmt.get(j, "updated_at"))) pyfmt.get(j, "updated_at") else pyfmt.get(j, "created_at")) orelse break :blk false;
@@ -1090,8 +1132,18 @@ pub fn gc(
             var when: ?f64 = null;
             var why: []const u8 = "";
             if (st != null and std.mem.eql(u8, st.?, "complete")) {
-                when = num(pyfmt.get(m, "published_at"));
-                why = "previous live tree";
+                // rollbackSteps saves restoring before the swap, and restored
+                // before rolled_back. An unfinished rollback has no grace
+                // clock. A retired directory whose completion stamp names this
+                // run is that unfinished rollback, including a journal that
+                // predates the saving of restoring.
+                if (unfinished) {
+                    when = null;
+                    why = "interrupted rollback is kept";
+                } else {
+                    when = num(pyfmt.get(m, "published_at"));
+                    why = "previous live tree";
+                }
             } else if (st != null and std.mem.eql(u8, st.?, "rolled_back")) {
                 when = num(pyfmt.get(j, "rolled_back_at"));
                 why = "rolled-back candidate";
@@ -1103,6 +1155,7 @@ pub fn gc(
                 pyfmt.str(&b, a, pyfmt.get(j, "state")) catch oom();
                 why = a.print("state {s} is kept", .{b.items}) catch "";
             }
+            // A symbolic link is not a retired tree.
             if (!std.mem.eql(u8, main_mod.lstatKind(retired), "dir")) {
                 if (when == null or now - when.? < tree_grace) settled = false;
                 continue;
@@ -1144,6 +1197,10 @@ pub fn gc(
             p.actions.append(a, .{ .path = retired, .action = "remove", .reason = reason }) catch oom();
             p.removals.append(a, .{ .mod = mi, .action = p.actions.items.len - 1 }) catch oom();
         }
+        // Decide the generation only after the run is known to be unfinished.
+        // A module that already records retired_removed_at is skipped above,
+        // so that loop never unsettles the run on its own.
+        if (unfinished) settled = false;
         if (settled) p.generation = generationAction(c, state_root, j, roots, include_failed, usage_log, eb_keep_logs);
         planned.append(a, p) catch oom();
     }
@@ -1362,6 +1419,198 @@ test "gc records its completion time after its starting time" {
     try std.testing.expectEqual(@as(u8, 0), gc(&c, root, 0, false, false, null, false, null, "eb-keep-logs", metrics, false, null, false));
     try std.testing.expectEqual(@as(usize, 2), Clock.calls);
     try std.testing.expect(std.mem.indexOf(u8, readFile(&c, metrics), "eb_staged_rebuild_last_gc_timestamp_seconds 2000\n") != null);
+}
+
+// rollbackSteps records `restoring` or `restored` while state is still
+// complete. Garbage collection keeps the trees and does not run a grace clock.
+test "gc keeps the hidden trees of an interrupted rollback past the publish grace" {
+    const Clock = struct {
+        fn now() f64 {
+            return 1_000_000;
+        }
+    };
+    const io = struct {
+        fn file(path: []const u8, data: []const u8) !void {
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            defer sys.close(fd);
+            try sys.writeAll(fd, data);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try a.print("/tmp/esr-gc-rollback-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const Tree = struct { run: []const u8, name: []const u8 };
+    const trees = [_]Tree{
+        .{ .run = "open", .name = "a" },
+        .{ .run = "open", .name = "b" },
+        .{ .run = "mid", .name = "m" },
+        .{ .run = "done", .name = "d" },
+    };
+    for (trees) |t| try atomic.makedirs(try a.print("{s}/software/{s}/.1.{s}", .{ root, t.name, t.run }));
+    for ([_][]const u8{ "open", "mid", "done" }) |run| {
+        try atomic.makedirs(try a.print("{s}/generations/{s}", .{ root, run }));
+        try atomic.makedirs(try a.print("{s}/runs/{s}", .{ root, run }));
+    }
+    const open_a = try a.print("{{\"rel\":\"a/1\",\"live_software\":\"{s}/software/a/1\",\"retired\":\"{s}/software/a/.1.open\",\"published_at\":1,\"status\":\"restoring\"}}", .{ root, root });
+    const open_b = try a.print("{{\"rel\":\"b/1\",\"live_software\":\"{s}/software/b/1\",\"retired\":\"{s}/software/b/.1.open\",\"published_at\":1,\"status\":\"published\"}}", .{ root, root });
+    const mid_m = try a.print("{{\"rel\":\"m/1\",\"live_software\":\"{s}/software/m/1\",\"retired\":\"{s}/software/m/.1.mid\",\"published_at\":1,\"status\":\"restored\"}}", .{ root, root });
+    const done_d = try a.print("{{\"rel\":\"d/1\",\"live_software\":\"{s}/software/d/1\",\"retired\":\"{s}/software/d/.1.done\",\"published_at\":1,\"status\":\"published\"}}", .{ root, root });
+    const open_body = try a.print("{{\"schema\":2,\"publication\":\"directory-swap\",\"run_id\":\"open\",\"state\":\"complete\",\"grace_hours\":144,\"modules_plan\":[{s},{s}]}}\n", .{ open_b, open_a });
+    const mid_body = try a.print("{{\"schema\":2,\"publication\":\"directory-swap\",\"run_id\":\"mid\",\"state\":\"complete\",\"grace_hours\":144,\"modules_plan\":[{s}]}}\n", .{mid_m});
+    const done_body = try a.print("{{\"schema\":2,\"publication\":\"directory-swap\",\"run_id\":\"done\",\"state\":\"complete\",\"grace_hours\":144,\"modules_plan\":[{s}]}}\n", .{done_d});
+    try io.file(try a.print("{s}/runs/open/journal.json", .{root}), open_body);
+    try io.file(try a.print("{s}/runs/mid/journal.json", .{root}), mid_body);
+    try io.file(try a.print("{s}/runs/done/journal.json", .{root}), done_body);
+    const parent: common.proc.Envp = &[_:null]?[*:0]const u8{};
+    const env: probe.Env = .{ .envp = parent };
+    var c: Ctx = .{ .a = a, .env = env, .pause = .{ .env = env }, .now_fn = Clock.now };
+    // gc writes its plan on fd 1, which is the test runner's channel.
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    const saved = linux.dup(1);
+    try std.testing.expect(linux.errno(saved) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(sink), 1)) == .SUCCESS);
+    defer {
+        _ = linux.dup2(@intCast(saved), 1);
+        _ = linux.close(@intCast(saved));
+        sys.close(sink);
+    }
+    try std.testing.expectEqual(@as(u8, 0), gc(&c, root, 1, false, false, null, false, null, "eb-keep-logs", null, false, null, false));
+    const drop = [_][]const u8{
+        try a.print("{s}/software/d/.1.done", .{root}),
+        try a.print("{s}/generations/done", .{root}),
+    };
+    const keep = [_][]const u8{
+        try a.print("{s}/software/a/.1.open", .{root}),
+        try a.print("{s}/software/b/.1.open", .{root}),
+        try a.print("{s}/software/m/.1.mid", .{root}),
+        try a.print("{s}/generations/open", .{root}),
+        try a.print("{s}/generations/mid", .{root}),
+    };
+    for (drop) |path| try std.testing.expectEqualStrings("missing", main_mod.lstatKind(path));
+    for (keep) |path| try std.testing.expectEqualStrings("dir", main_mod.lstatKind(path));
+}
+
+// State stays complete, rolled_back is unrecorded, and the module is
+// restoring or restored with retired_removed_at already set. Grace 0 and
+// --keep 0 must leave the generation and the hidden tree in place.
+test "gc keeps the generation of an unfinished rollback when retired_removed_at is set" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try a.print("/tmp/esr-gc-removed-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const live = try a.print("{s}/software/demo/1", .{root});
+    const retired = try a.print("{s}/software/demo/.1.held", .{root});
+    const generation = try a.print("{s}/generations/held", .{root});
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try atomic.makedirs(generation);
+    try atomic.makedirs(try a.print("{s}/runs/held", .{root}));
+    try writeText(try a.print("{s}/PAYLOAD", .{retired}), "hidden\n");
+    try writeText(try a.print("{s}/PAYLOAD", .{live}), "live\n");
+    const body = try a.print(
+        \\{{"schema":2,"run_id":"held","state":"complete","software":"{s}/software","modules_plan":[{{"rel":"demo/1","live_software":"{s}","retired":"{s}","published_at":1,"status":"restoring","retired_removed_at":2}}]}}
+        \\
+    , .{ root, live, retired });
+    try writeText(try a.print("{s}/runs/held/journal.json", .{root}), body);
+    const parent: common.proc.Envp = &[_:null]?[*:0]const u8{};
+    const env: probe.Env = .{ .envp = parent };
+    var c: Ctx = .{ .a = a, .env = env, .pause = .{ .env = env }, .now_fn = aliasNow };
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    const saved = linux.dup(1);
+    try std.testing.expect(linux.errno(saved) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(sink), 1)) == .SUCCESS);
+    defer {
+        _ = linux.dup2(@intCast(saved), 1);
+        _ = linux.close(@intCast(saved));
+        sys.close(sink);
+    }
+    const keep_none: Keep = .{ .value = 0, .text = "0" };
+    try std.testing.expectEqual(@as(u8, 0), gc(&c, root, 0, false, false, null, false, null, "eb-keep-logs", null, false, keep_none, false));
+    try std.testing.expectEqualStrings("dir", main_mod.lstatKind(generation));
+    try std.testing.expectEqualStrings("dir", main_mod.lstatKind(retired));
+    try std.testing.expectEqualStrings("hidden\n", try readText(a, try a.print("{s}/PAYLOAD", .{retired})));
+}
+
+fn aliasNow() f64 {
+    return 1_000_000;
+}
+
+fn writeText(path: []const u8, data: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, data);
+}
+
+fn readText(a: Allocator, path: []const u8) ![]const u8 {
+    const f = try fsx.openRegular(fsx.cwd, path, false);
+    defer sys.close(f.fd);
+    return fsx.readAll(a, f.fd, 64);
+}
+
+/// A complete run whose retired path is a symbolic link to the live tree.
+/// The sibling is a real hidden directory with no stamp. Grace 0 must
+/// remove the sibling and the generation.
+fn plantAlias(a: Allocator, root: []const u8, run: []const u8) !struct { live: []const u8, retired: []const u8, sibling: []const u8, generation: []const u8 } {
+    const live = try a.print("{s}/software/a/1", .{root});
+    const retired = try a.print("{s}/software/a/.1.{s}", .{ root, run });
+    const sibling_live = try a.print("{s}/software/b/1", .{root});
+    const sibling = try a.print("{s}/software/b/.1.{s}", .{ root, run });
+    const generation = try a.print("{s}/generations/{s}", .{ root, run });
+    try atomic.makedirs(live);
+    try atomic.makedirs(sibling);
+    try atomic.makedirs(generation);
+    try atomic.makedirs(try a.print("{s}/runs/{s}", .{ root, run }));
+    try writeText(try a.print("{s}/PAYLOAD", .{live}), "live\n");
+    try writeText(try a.print("{s}/.eb-staged-rebuild-complete", .{live}), try a.print("{{\"run_id\":\"{s}\"}}\n", .{run}));
+    try writeText(try a.print("{s}/PAYLOAD", .{sibling}), "old\n");
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zl: [sys.path_max:0]u8 = undefined;
+    const rc = linux.symlinkat((try sys.z(&zt, "1")).ptr, linux.AT.FDCWD, (try sys.z(&zl, retired)).ptr);
+    if (linux.errno(rc) != .SUCCESS) return error.Symlink;
+    const own = try a.print("{{\"rel\":\"a/1\",\"live_software\":\"{s}\",\"retired\":\"{s}\",\"published_at\":1,\"status\":\"published\"}}", .{ live, retired });
+    const other = try a.print("{{\"rel\":\"b/1\",\"live_software\":\"{s}\",\"retired\":\"{s}\",\"published_at\":1,\"status\":\"published\"}}", .{ sibling_live, sibling });
+    const body = try a.print("{{\"schema\":2,\"run_id\":\"{s}\",\"state\":\"complete\",\"modules_plan\":[{s},{s}]}}\n", .{ run, other, own });
+    try writeText(try a.print("{s}/runs/{s}/journal.json", .{ root, run }), body);
+    return .{ .live = live, .retired = retired, .sibling = sibling, .generation = generation };
+}
+
+fn quietGc(c: *Ctx, root: []const u8) !u8 {
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    const saved = linux.dup(1);
+    if (linux.errno(saved) != .SUCCESS) return error.Dup;
+    if (linux.errno(linux.dup2(@intCast(sink), 1)) != .SUCCESS) return error.Dup;
+    defer {
+        _ = linux.dup2(@intCast(saved), 1);
+        _ = linux.close(@intCast(saved));
+        sys.close(sink);
+    }
+    return gc(c, root, 0, false, false, null, false, null, "eb-keep-logs", null, false, null, false);
+}
+
+fn expectAliasExpired(a: Allocator, live: []const u8, sibling: []const u8, generation: []const u8) !void {
+    try std.testing.expectEqualStrings("missing", main_mod.lstatKind(sibling));
+    try std.testing.expectEqualStrings("missing", main_mod.lstatKind(generation));
+    try std.testing.expectEqualStrings("dir", main_mod.lstatKind(live));
+    try std.testing.expectEqualStrings("live\n", try readText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+}
+
+test "gc does not keep hidden trees when the retired path is a symlink to the live tree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try a.print("/tmp/esr-gc-link-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const site = try plantAlias(a, root, "link");
+    const parent: common.proc.Envp = &[_:null]?[*:0]const u8{};
+    const env: probe.Env = .{ .envp = parent };
+    var c: Ctx = .{ .a = a, .env = env, .pause = .{ .env = env }, .now_fn = aliasNow };
+    try std.testing.expectEqualStrings("symlink", main_mod.lstatKind(site.retired));
+    try std.testing.expectEqual(@as(u8, 0), try quietGc(&c, root));
+    try expectAliasExpired(a, site.live, site.sibling, site.generation);
+    try std.testing.expectEqualStrings("symlink", main_mod.lstatKind(site.retired));
 }
 
 test "abspath delegates to fsx.absPath for relative and normalized paths" {
