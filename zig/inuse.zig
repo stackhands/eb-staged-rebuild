@@ -706,17 +706,35 @@ test "a truncated path to an open file marks that tree and leaves another unused
 }
 
 /// Private tmpfs on argv[1], then an open file longer than one page. cwd is `/`.
+/// A refused user or mount namespace exits 77 before "ready": EPERM or EACCES
+/// from unshare, setgroups, uid_map, gid_map, or mount, and ENOSPC from
+/// unshare of a user namespace when that limit is zero. Any other setup
+/// error keeps its own status.
 const xdev_script =
     \\import ctypes, errno, os, sys, time
     \\c = ctypes.CDLL(None, use_errno=True)
     \\u, g, m = sys.argv[2], sys.argv[3], sys.argv[1]
-    \\if c.unshare(0x10000000): sys.exit(2)
-    \\open("/proc/self/setgroups", "w").write("deny")
-    \\open("/proc/self/uid_map", "w").write("0 %s 1\n" % u)
-    \\open("/proc/self/gid_map", "w").write("0 %s 1\n" % g)
-    \\if c.unshare(0x20000): sys.exit(3)
-    \\if c.mount(b"none", b"/", None, 16384 | (1 << 18), None): sys.exit(4)
-    \\if c.mount(b"tmpfs", m.encode(), b"tmpfs", 0, None): sys.exit(5)
+    \\def denied(err):
+    \\    return err in (errno.EPERM, errno.EACCES)
+    \\def give_up(code):
+    \\    err = ctypes.get_errno()
+    \\    if denied(err) or (code == 2 and err == errno.ENOSPC):
+    \\        sys.exit(77)
+    \\    sys.exit(code)
+    \\def write_id(path, text):
+    \\    try:
+    \\        f = open(path, "w")
+    \\        f.write(text)
+    \\        f.close()
+    \\    except OSError as err:
+    \\        sys.exit(77 if denied(err.errno) else 8)
+    \\if c.unshare(0x10000000): give_up(2)
+    \\write_id("/proc/self/setgroups", "deny")
+    \\write_id("/proc/self/uid_map", "0 %s 1\n" % u)
+    \\write_id("/proc/self/gid_map", "0 %s 1\n" % g)
+    \\if c.unshare(0x20000): give_up(3)
+    \\if c.mount(b"none", b"/", None, 16384 | (1 << 18), None): give_up(4)
+    \\if c.mount(b"tmpfs", m.encode(), b"tmpfs", 0, None): give_up(5)
     \\os.chdir(m)
     \\n = "d" * 180
     \\for _ in range(25):
@@ -729,6 +747,21 @@ const xdev_script =
     \\else: sys.exit(6)
     \\sys.stdout.write("ready\n"); sys.stdout.flush(); time.sleep(60)
 ;
+
+/// Helper status when namespace setup was refused. Every other status fails.
+const xdev_refused: u8 = 77;
+
+fn exitedCode(pid: linux.pid_t) !?u8 {
+    var st: i32 = 0;
+    while (true) {
+        const wr = linux.waitpid(pid, &st, 0);
+        if (linux.errno(wr) == .INTR) continue;
+        if (linux.errno(wr) != .SUCCESS) return error.TestUnexpectedResult;
+        const bits: u32 = @bitCast(st);
+        if (!linux.W.IFEXITED(bits)) return null;
+        return linux.W.EXITSTATUS(bits);
+    }
+}
 
 fn holdXdev(mnt: [*:0]const u8, uid: [*:0]const u8, gid: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
     _ = linux.dup2(wr, 1);
@@ -781,7 +814,12 @@ test "an overlong open file on a different device keeps the tree" {
     var n: usize = 0;
     while (n < got.len) {
         const k = try sys.read(ends[0], got[n..]);
-        if (k == 0) return error.TestUnexpectedResult;
+        if (k == 0) {
+            const code = exitedCode(child) catch return error.TestUnexpectedResult;
+            child = 0;
+            if (code == xdev_refused) return error.SkipZigTest;
+            return error.TestUnexpectedResult;
+        }
         n += k;
     }
     try std.testing.expectEqualStrings("ready\n", &got);
