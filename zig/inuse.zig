@@ -174,11 +174,69 @@ fn insideDir(id: Id, dir_fd: linux.fd_t) sys.Error!bool {
 /// caller closes it. `openat` of ".." fails with ENOTDIR when the
 /// descriptor is a file, so the directory that holds the file is found by
 /// listing `root`. The listing is a readable descriptor: getdents rejects
-/// O_PATH. Symbolic links are not followed, and a directory on another
-/// device is not entered.
+/// O_PATH. Symbolic links are not followed. With `AT_NO_AUTOMOUNT`, statx
+/// on an automount point returns the autofs node and triggers no mount.
+/// A directory on another device is not entered. A malformed record is an error.
 fn holding(root: []const u8, dev: u64, ino: u64) sys.Error!?linux.fd_t {
     const start = try sys.openat(fsx.cwd, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
     return holdingAt(start, dev, ino, 0);
+}
+
+/// One getdents64 record. `name` points into the buffer passed to `direntAt`.
+const Dirent = struct {
+    name: []const u8,
+    ino: u64,
+    type: u8,
+    next: usize,
+};
+
+/// The record at `off` in the first `n` bytes of `buf`. The name is the
+/// bytes from the name field up to the first NUL, and it stays inside the
+/// record. A header that does not fit, a filled length past the allocation,
+/// a zero length, a length past the filled bytes, a length with no byte
+/// past the header, or a name with no NUL inside the record is
+/// `error.Unexpected`.
+fn direntAt(buf: []const u8, off: usize, n: usize) sys.Error!Dirent {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    if (n > buf.len or off > n or n - off < name_at) return error.Unexpected;
+    const ent: *align(1) const linux.dirent64 = @ptrCast(buf[off..].ptr);
+    const reclen: usize = ent.reclen;
+    if (reclen == 0 or reclen > n - off or reclen < name_at + 1) return error.Unexpected;
+    const bytes = buf[off + name_at .. off + reclen];
+    const nul = std.mem.findScalar(u8, bytes, 0) orelse return error.Unexpected;
+    return .{
+        .name = bytes[0..nul],
+        .ino = ent.ino,
+        .type = ent.type,
+        .next = off + reclen,
+    };
+}
+
+/// Device, inode, and whether `statx` saw a directory or a symbolic link.
+const HeldStat = struct {
+    dev: u64,
+    ino: u64,
+    directory: bool,
+    link: bool,
+};
+
+/// statx of `name` relative to `dir`. A symbolic link is not followed.
+/// With `AT_NO_AUTOMOUNT`, statx on an automount point returns the autofs
+/// node and triggers no mount. A mask that leaves out the type or the
+/// inode is `error.Unexpected`.
+fn statNoAutomount(dir: linux.fd_t, name: []const u8) sys.Error!HeldStat {
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    var x: linux.Statx = undefined;
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
+    _ = try sys.call(linux.statx, .{ dir, (try sys.z(&zbuf, name)).ptr, flags, linux.STATX{ .TYPE = true, .INO = true }, &x });
+    if (!x.mask.TYPE or !x.mask.INO) return error.Unexpected;
+    const mode: u32 = x.mode;
+    return .{
+        .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
+        .ino = x.ino,
+        .directory = mode & fsx.S.IFMT == fsx.S.IFDIR,
+        .link = mode & fsx.S.IFMT == fsx.S.IFLNK,
+    };
 }
 
 fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux.fd_t {
@@ -199,29 +257,29 @@ fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux
         if (n == 0) break;
         var off: usize = 0;
         while (off < n) {
-            const ent: *align(1) const linux.dirent64 = @ptrCast(buf[off..].ptr);
-            const reclen: usize = ent.reclen;
-            if (reclen == 0 or off + reclen > n) break;
-            const name_ptr: [*:0]const u8 = @ptrCast(buf[off + @offsetOf(linux.dirent64, "name") ..].ptr);
-            const name = std.mem.span(name_ptr);
-            off += reclen;
+            const rec = direntAt(buf, off, n) catch |err| {
+                sys.close(dir);
+                return err;
+            };
+            off = rec.next;
+            const name = rec.name;
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            if (ent.ino == ino) {
-                if (fsx.statAt(dir, name, false)) |st| {
-                    if (st.dev == dev and st.ino == ino and !st.isDir()) return dir;
+            if (rec.ino == ino) {
+                if (statNoAutomount(dir, name)) |st| {
+                    if (st.dev == dev and st.ino == ino and !st.directory) return dir;
                 } else |err| if (!missing(err)) {
                     sys.close(dir);
                     return err;
                 }
             }
-            const kind = ent.type;
+            const kind = rec.type;
             if (kind != linux.DT.DIR and kind != linux.DT.UNKNOWN) continue;
-            const st = fsx.statAt(dir, name, false) catch |err| {
+            const st = statNoAutomount(dir, name) catch |err| {
                 if (missing(err)) continue;
                 sys.close(dir);
                 return err;
             };
-            if (!st.isDir() or st.isLink() or st.dev != dev) continue;
+            if (!st.directory or st.link or st.dev != dev) continue;
             const child = sys.openat(dir, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
                 if (missing(err)) continue;
                 sys.close(dir);
@@ -436,6 +494,222 @@ fn usersLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit
         while (lines.next()) |line| scan.uses(pid, mapped(line), "maps a file in it");
     }
     return found;
+}
+
+const dirent_name_at = @offsetOf(linux.dirent64, "name");
+
+fn putDirent(buf: []u8, at: usize, ino: u64, kind: u8, name: []const u8) usize {
+    const reclen = dirent_name_at + name.len + 1;
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[at..].ptr);
+    ent.ino = ino;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = kind;
+    const start = at + dirent_name_at;
+    @memcpy(buf[start..][0..name.len], name);
+    buf[start + name.len] = 0;
+    return at + reclen;
+}
+
+test "two directory records yield the name inside each one" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const second = putDirent(&buf, 0, 11, linux.DT.DIR, "ab");
+    const end = putDirent(&buf, second, 22, linux.DT.REG, "cdef");
+    const first = try direntAt(&buf, 0, end);
+    try std.testing.expectEqualStrings("ab", first.name);
+    try std.testing.expectEqual(@as(u64, 11), first.ino);
+    try std.testing.expectEqual(@as(u8, linux.DT.DIR), first.type);
+    try std.testing.expectEqual(second, first.next);
+    const next = try direntAt(&buf, first.next, end);
+    try std.testing.expectEqualStrings("cdef", next.name);
+    try std.testing.expectEqual(@as(u64, 22), next.ino);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), next.type);
+    try std.testing.expectEqual(end, next.next);
+}
+
+test "a directory name stops at the first NUL inside its record" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const end = putDirent(&buf, 0, 5, linux.DT.REG, "ab");
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    const reclen = end + 2;
+    ent.reclen = @intCast(reclen);
+    buf[end] = 'Z';
+    buf[end + 1] = 'Z';
+    buf[reclen] = 'Q';
+    buf[reclen + 1] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("ab", rec.name);
+    try std.testing.expect(@intFromPtr(rec.name.ptr) + rec.name.len <= @intFromPtr(&buf) + reclen);
+}
+
+test "a directory name with no NUL before the end of its record is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 'x');
+    const reclen: usize = dirent_name_at + 4;
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    ent.ino = 9;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = linux.DT.REG;
+    @memcpy(buf[dirent_name_at..][0..4], "abcd");
+    buf[reclen] = 'e';
+    buf[reclen + 1] = 'f';
+    buf[reclen + 2] = 0;
+    const name_ptr: [*:0]const u8 = @ptrCast(buf[dirent_name_at..].ptr);
+    const spanned = std.mem.span(name_ptr);
+    try std.testing.expect(spanned.len > 4);
+    try std.testing.expect(dirent_name_at + spanned.len > reclen);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, reclen));
+}
+
+test "a zero length on the second directory record is an error" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const next = putDirent(&buf, 0, 1, linux.DT.REG, "a");
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[next..].ptr);
+    ent.ino = 2;
+    ent.off = 0;
+    ent.reclen = 0;
+    ent.type = linux.DT.DIR;
+    const n = next + dirent_name_at;
+    const first = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("a", first.name);
+    try std.testing.expectEqual(next, first.next);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, next, n));
+}
+
+test "a directory record whose length runs past the buffer is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const reclen = putDirent(&buf, 0, 4, linux.DT.DIR, "ab");
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, reclen - 1));
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, 4));
+}
+
+test "a directory record with no room for a NUL is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    ent.ino = 1;
+    ent.off = 0;
+    ent.reclen = @intCast(dirent_name_at);
+    ent.type = linux.DT.REG;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, buf.len));
+}
+
+fn putU64(buf: []u8, at: usize, v: u64) void {
+    var x = v;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        buf[at + i] = @truncate(x);
+        x >>= 8;
+    }
+}
+
+fn putU16(buf: []u8, at: usize, v: u16) void {
+    buf[at] = @truncate(v);
+    buf[at + 1] = @truncate(v >> 8);
+}
+
+fn putHeader(buf: []u8, at: usize, ino: u64, reclen: u16, typ: u8) void {
+    putU64(buf, at, ino);
+    putU64(buf, at + 8, 0);
+    putU16(buf, at + 16, reclen);
+    buf[at + 18] = typ;
+}
+
+test "a getdents64 record that ends on the last buffer byte keeps its name" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0xff);
+    const n: usize = 32;
+    putHeader(&buf, 0, 9, @intCast(n), linux.DT.REG);
+    buf[19] = 'f';
+    buf[20] = 'i';
+    buf[21] = 't';
+    buf[22] = 0;
+    const got = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("fit", got.name);
+    try std.testing.expectEqual(n, got.next);
+    try std.testing.expectEqual(@as(u64, 9), got.ino);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), got.type);
+}
+
+test "a getdents64 record shorter than its name field is an error" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0x22);
+    buf[buf.len - 1] = 0;
+    const n: usize = 40;
+    putHeader(&buf, 0, 11, 8, linux.DT.REG);
+    buf[19] = 'O';
+    buf[20] = 'U';
+    buf[21] = 'T';
+    buf[22] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory header that does not fit in the remaining bytes is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0);
+    putHeader(&buf, 0, 3, 24, linux.DT.REG);
+    buf[19] = 'h';
+    buf[20] = 'i';
+    buf[21] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, 4));
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, 18));
+}
+
+test "a later directory record whose length runs past the filled bytes is an error" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const off = putDirent(&buf, 0, 1, linux.DT.DIR, "ab");
+    const remain: usize = 24;
+    const n = off + remain;
+    const reclen: u16 = 40;
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[off..].ptr);
+    ent.ino = 2;
+    ent.off = 0;
+    ent.reclen = reclen;
+    ent.type = linux.DT.REG;
+    buf[off + dirent_name_at] = 'z';
+    buf[off + dirent_name_at + 1] = 0;
+    try std.testing.expect(off > 0);
+    try std.testing.expect(remain >= dirent_name_at);
+    try std.testing.expect(reclen > remain);
+    try std.testing.expect(reclen <= n);
+    const first = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("ab", first.name);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, off, n));
+}
+
+test "a directory record with no NUL inside it is an error when a NUL follows the record" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 'x');
+    const reclen: usize = dirent_name_at + 4;
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    ent.ino = 9;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = linux.DT.REG;
+    @memcpy(buf[dirent_name_at..][0..4], "abcd");
+    buf[reclen] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, reclen + 1));
+}
+
+test "a filled length past the allocation is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    _ = putDirent(&buf, 0, 1, linux.DT.REG, "ok");
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, buf.len + 8));
+}
+
+test "a directory tail shorter than the header at the end of the allocation is an error" {
+    var buf: [34]u8 align(8) = undefined;
+    @memset(&buf, 0xaa);
+    const end = putDirent(&buf, 0, 3, linux.DT.REG, "abcd");
+    try std.testing.expect(buf.len - end < dirent_name_at);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, end, buf.len));
 }
 
 test "mountinfo fields are unescaped and a tree's path on its device follows the mount that holds it" {
