@@ -222,13 +222,18 @@ const HeldStat = struct {
 
 /// statx of `name` relative to `dir`. A symbolic link is not followed.
 /// With `AT_NO_AUTOMOUNT`, statx on an automount point returns the autofs
-/// node and triggers no mount. A mask that leaves out the type or the
-/// inode is `error.Unexpected`.
+/// node and triggers no mount.
 fn statNoAutomount(dir: linux.fd_t, name: []const u8) sys.Error!HeldStat {
     var zbuf: [sys.path_max:0]u8 = undefined;
     var x: linux.Statx = undefined;
     const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
     _ = try sys.call(linux.statx, .{ dir, (try sys.z(&zbuf, name)).ptr, flags, linux.STATX{ .TYPE = true, .INO = true }, &x });
+    return heldStat(x);
+}
+
+/// The `HeldStat` of a statx result. A mask that leaves out the type or
+/// the inode is `error.Unexpected`.
+fn heldStat(x: linux.Statx) sys.Error!HeldStat {
     if (!x.mask.TYPE or !x.mask.INO) return error.Unexpected;
     const mode: u32 = x.mode;
     return .{
@@ -704,12 +709,50 @@ test "a filled length past the allocation is an error" {
     try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, buf.len + 8));
 }
 
-test "a directory tail shorter than the header at the end of the allocation is an error" {
-    var buf: [34]u8 align(8) = undefined;
-    @memset(&buf, 0xaa);
-    const end = putDirent(&buf, 0, 3, linux.DT.REG, "abcd");
-    try std.testing.expect(buf.len - end < dirent_name_at);
-    try std.testing.expectError(error.Unexpected, direntAt(&buf, end, buf.len));
+test "a record offset past the filled bytes is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 40, 10));
+}
+
+test "a directory tail shorter than the header at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(null, 2 * page_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    // Read through a volatile pointer: with a known tail length, ReleaseSafe
+    // folds the length checks and drops the load that should hit the guard page.
+    var tail_len: usize = 10;
+    const tail = page.len - @as(*volatile usize, &tail_len).*;
+    const start = tail - (dirent_name_at + 5);
+    try std.testing.expectEqual(tail, putDirent(page, start, 3, linux.DT.REG, "abcd"));
+    const rec = try direntAt(page, start, page.len);
+    try std.testing.expectEqualStrings("abcd", rec.name);
+    try std.testing.expectEqual(tail, rec.next);
+    try std.testing.expectError(error.Unexpected, direntAt(page, tail, page.len));
+}
+
+fn statxOf(mask: linux.STATX, mode: u16) linux.Statx {
+    var x = std.mem.zeroes(linux.Statx);
+    x.mask = mask;
+    x.mode = mode;
+    x.ino = 7;
+    x.dev_major = 8;
+    x.dev_minor = 3;
+    return x;
+}
+
+test "a statx mask without the type or the inode is an error" {
+    const mode: u16 = @intCast(fsx.S.IFDIR | 0o755);
+    try std.testing.expectError(error.Unexpected, heldStat(statxOf(.{ .INO = true, .MODE = true, .SIZE = true }, mode)));
+    try std.testing.expectError(error.Unexpected, heldStat(statxOf(.{ .TYPE = true, .MODE = true, .SIZE = true }, mode)));
+    const st = try heldStat(statxOf(.{ .TYPE = true, .INO = true, .MODE = true, .SIZE = true, .MNT_ID = true }, mode));
+    try std.testing.expectEqual(@as(u64, 8) << 32 | 3, st.dev);
+    try std.testing.expectEqual(@as(u64, 7), st.ino);
+    try std.testing.expect(st.directory);
+    try std.testing.expect(!st.link);
 }
 
 test "mountinfo fields are unescaped and a tree's path on its device follows the mount that holds it" {
