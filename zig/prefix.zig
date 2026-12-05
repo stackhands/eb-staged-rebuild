@@ -5,12 +5,15 @@
 //! keeps an ELF string table's following entries where they are. The bytes
 //! are published by renaming a finished temporary file, so a crash does not
 //! tear the original, a symbolic link is not followed, and a file that is
-//! not owner-writable is not chmod'd. A later rewrite finishes a replacement
+//! not owner-writable is not chmod'd. A directory that is not owner-writable
+//! is made so for the rewrite, and its access list is written back after the
+//! mode. A later rewrite finishes a replacement
 //! left in `.<inode>.ebsr-ready` and drops `.ebsr-link` and `.ebsr-symlink`
 //! temporaries, so a killed hard-link publish can be repeated. The completion
 //! stamp is left alone.
 const std = @import("std");
 const pathwalk = @import("pathwalk.zig");
+const dirseal = @import("dirseal.zig");
 const linux = std.os.linux;
 const common = @import("zig_common");
 const main_mod = @import("main.zig");
@@ -126,33 +129,63 @@ const max_bytes: usize = 1 << 30;
 
 const Window = struct {
     fd: fsx.fd_t,
-    mode: u32,
-    sealed: bool,
+    parent: sys.fd_t = -1,
+    ticket: ?dirseal.Ticket = null,
+    a: Allocator,
 
-    fn close(self: Window) void {
-        if (self.sealed) _ = atomic.ops.fchmod(self.fd, self.mode);
-        sys.close(self.fd);
+    fn abandon(self: *Window) void {
+        if (self.ticket) |*t| t.deinit();
+        self.ticket = null;
+        if (self.fd >= 0) sys.close(self.fd);
+        self.fd = -1;
+        if (self.parent >= 0) sys.close(self.parent);
+        self.parent = -1;
+    }
+
+    /// Restore a sealed directory's mode and access list, flush it, and
+    /// close it. An unsealed directory is only closed.
+    fn finish(self: *Window, directory: []const u8, why: *[]const u8) Error!void {
+        if (self.ticket) |*t| {
+            dirseal.commit(self.a, self.fd, self.parent, t, directory, why) catch |err| {
+                self.abandon();
+                return err;
+            };
+            self.ticket = null;
+        }
+        self.abandon();
     }
 };
 
+fn openParent(directory: []const u8) !struct { fd: sys.fd_t, name: []const u8 } {
+    if (directory.len == 0 or std.mem.eql(u8, directory, "/")) return error.InvalidArgument;
+    const slash = std.mem.lastIndexOfScalar(u8, directory, '/') orelse return error.InvalidArgument;
+    const parent = if (slash == 0) "/" else directory[0..slash];
+    const name = directory[slash + 1 ..];
+    if (name.len == 0) return error.InvalidArgument;
+    return .{ .fd = try pathwalk.openDir(parent, false), .name = name };
+}
+
 fn openWritable(a: Allocator, anchor: Anchor, directory: []const u8, why: *[]const u8) Error!Window {
     const fd = openAnchored(anchor, directory, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return fail(a, why, err, directory);
-    const info = fsx.fstat(fd) catch |err| {
+    const parent = openParent(directory) catch |err| {
         sys.close(fd);
         return fail(a, why, err, directory);
     };
-    const mode = info.perm();
-    const sealed = mode & 0o200 == 0;
-    if (sealed) {
-        const rc = atomic.ops.fchmod(fd, mode | 0o300);
-        const failed = linux.errno(rc);
-        if (failed != .SUCCESS) {
-            sys.close(fd);
-            why.* = main_mod.errnoPath(a, failed, directory);
-            return error.Refused;
-        }
+    const ticket = dirseal.arm(a, fd, parent.fd, parent.name, directory, why) catch |err| {
+        sys.close(fd);
+        sys.close(parent.fd);
+        return err;
+    };
+    if (ticket == null) {
+        sys.close(parent.fd);
+        return .{ .fd = fd, .a = a };
     }
-    return .{ .fd = fd, .mode = mode, .sealed = sealed };
+    return .{ .fd = fd, .parent = parent.fd, .ticket = ticket, .a = a };
+}
+
+fn heldDirectory(defer_dir: ?[]const u8, parent: []const u8) bool {
+    const held = defer_dir orelse return false;
+    return std.mem.eql(u8, held, parent);
 }
 
 fn fail(a: Allocator, why: *[]const u8, err: anyerror, path: []const u8) Error {
@@ -333,11 +366,11 @@ fn injectedReadyUnlink() bool {
     return false;
 }
 
-fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: []const u8, why: *[]const u8) Error!void {
+fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: []const u8, defer_dir: ?[]const u8, why: *[]const u8) Error!void {
     if (names.len == 1) {
         const parent = std.fs.path.dirname(names[0]) orelse "/";
         renameAnchored(anchor, ready, names[0]) catch |err| return fail(a, why, err, names[0]);
-        fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
+        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
         return;
     }
     for (names) |name| {
@@ -348,12 +381,12 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
             unlinkAnchored(anchor, temporary, 0) catch {};
             return fail(a, why, err, name);
         };
-        fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
+        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
     }
     const ready_parent = std.fs.path.dirname(ready) orelse "/";
     if (injectedReadyUnlink()) return fail(a, why, error.AccessDenied, ready);
     unlinkAnchored(anchor, ready, 0) catch |err| return fail(a, why, err, ready);
-    fsyncAnchored(anchor, ready_parent) catch |err| return fail(a, why, err, ready_parent);
+    if (!heldDirectory(defer_dir, ready_parent)) fsyncAnchored(anchor, ready_parent) catch |err| return fail(a, why, err, ready_parent);
 }
 
 fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []const u8, why: *[]const u8) Error!void {
@@ -369,9 +402,13 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
         why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
         return error.Refused;
     };
-    const window = try openWritable(a, anchor, parent, why);
-    defer window.close();
-    const fd = openAnchored(anchor, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| return fail(a, why, err, partial);
+    var window = try openWritable(a, anchor, parent, why);
+    const sealing = window.ticket != null;
+    const defer_dir: ?[]const u8 = if (sealing) parent else null;
+    const fd = openAnchored(anchor, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| {
+        window.finish(parent, why) catch {};
+        return fail(a, why, err, partial);
+    };
     var failed = true;
     defer if (failed) {
         sys.close(fd);
@@ -384,14 +421,24 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
     sys.fsync(fd) catch |err| return fail(a, why, err, partial);
     sys.close(fd);
     failed = false;
-    renameAnchored(anchor, partial, ready) catch |err| return fail(a, why, err, ready);
+    renameAnchored(anchor, partial, ready) catch |err| {
+        window.finish(parent, why) catch {};
+        return fail(a, why, err, ready);
+    };
     // The directory entry for the finished file has to be durable before
-    // the published name starts pointing at it. Python flushes here.
-    fsyncAnchored(anchor, parent) catch |err| {
+    // the published name starts pointing at it. Python flushes here. A
+    // sealed directory is still owner-writable, so that flush waits until
+    // the mode and access list are restored.
+    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
         unlinkAnchored(anchor, ready, 0) catch {};
+        window.finish(parent, why) catch {};
         return fail(a, why, err, parent);
     };
-    try commitNames(a, anchor, names, ready, why);
+    commitNames(a, anchor, names, ready, defer_dir, why) catch |err| {
+        window.finish(parent, why) catch {};
+        return err;
+    };
+    return window.finish(parent, why);
 }
 
 fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
@@ -400,17 +447,23 @@ fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u
     if (updated.count == 0) return;
     const parent = std.fs.path.dirname(path) orelse ".";
     const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-symlink", .{ parent, std.fs.path.basename(path), linux.getpid() });
-    const window = try openWritable(a, anchor, parent, why);
-    defer window.close();
+    var window = try openWritable(a, anchor, parent, why);
+    const sealing = window.ticket != null;
     symlinkAnchored(anchor, updated.bytes, temporary) catch {
+        window.finish(parent, why) catch {};
         why.* = try a.print("cannot replace symbolic link {s}", .{path});
         return error.Refused;
     };
     renameAnchored(anchor, temporary, path) catch |err| {
         unlinkAnchored(anchor, temporary, 0) catch {};
+        window.finish(parent, why) catch {};
         return fail(a, why, err, path);
     };
-    fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
+    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+        window.finish(parent, why) catch {};
+        return fail(a, why, err, parent);
+    };
+    return window.finish(parent, why);
 }
 
 const private_suffixes = [_][]const u8{
@@ -422,6 +475,8 @@ const private_suffixes = [_][]const u8{
 
 fn ours(name: []const u8) bool {
     if (std.mem.eql(u8, name, skip_name)) return true;
+    // The seal journal sits beside the directory. It is not a file to rewrite.
+    if (std.mem.endsWith(u8, name, ".ebsr-seal")) return true;
     for (private_suffixes) |suffix| {
         if (std.mem.endsWith(u8, name, suffix)) return true;
     }
@@ -664,14 +719,28 @@ fn recoverTree(a: Allocator, anchor: Anchor, why: *[]const u8) Error!void {
     try sweepReady(a, anchor, anchor.path, &readies, true, why);
     for (readies.items) |ready| {
         const inode = readyInode(ready) orelse continue;
+        const parent = std.fs.path.dirname(ready) orelse ".";
+        var window = try openWritable(a, anchor, parent, why);
+        const defer_dir: ?[]const u8 = if (window.ticket != null) parent else null;
         var names: std.ArrayList([]const u8) = .empty;
-        try namesOnInode(a, anchor, anchor.path, inode, ready, &names, why);
+        namesOnInode(a, anchor, anchor.path, inode, ready, &names, why) catch |err| {
+            window.finish(parent, why) catch {};
+            return err;
+        };
         if (names.items.len == 0) {
-            try discardPath(a, anchor, ready, why);
+            discardPath(a, anchor, ready, why) catch |err| {
+                window.finish(parent, why) catch {};
+                return err;
+            };
+            try window.finish(parent, why);
             continue;
         }
         std.mem.sort([]const u8, names.items, {}, pathLess);
-        try commitNames(a, anchor, names.items, ready, why);
+        commitNames(a, anchor, names.items, ready, defer_dir, why) catch |err| {
+            window.finish(parent, why) catch {};
+            return err;
+        };
+        try window.finish(parent, why);
     }
     var gone: std.ArrayList([]const u8) = .empty;
     try sweepReady(a, anchor, anchor.path, &gone, false, why);
@@ -748,6 +817,10 @@ fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, inode: u64, read
 }
 
 fn rewriteAnchored(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+    // A leftover journal is the original mode and access list. Restore it
+    // before a publish flushes the directory, including when the bytes
+    // themselves no longer need a rewrite.
+    try dirseal.finishTree(a, anchor.path, why);
     if (std.mem.eql(u8, old, new)) return;
     try recoverTree(a, anchor, why);
     var groups: std.ArrayList(Group) = .empty;
@@ -1078,4 +1151,530 @@ test "collect crosses a deep tree under a tight descriptor limit" {
         full.shrinkRetainingCapacity(full.items.len - 2);
     }
     _ = try sys.unlinkat(fsx.cwd, try sys.z(&fz, base), linux.AT.REMOVEDIR);
+}
+
+// The tests below emulate a filesystem that replaces an access list when
+// the mode changes. The hooks are installed only in a replaceable build.
+
+const seal_forms = 3;
+const SealSlot = struct {
+    ino: u64 = 0,
+    live: bool = false,
+    bytes: [seal_forms][160]u8 = undefined,
+    len: [seal_forms]usize = .{ 0, 0, 0 },
+    has: [seal_forms]bool = .{ false, false, false },
+};
+
+var seal_slots: [16]SealSlot = undefined;
+var seal_native: usize = 1;
+var seal_views: bool = false;
+var seal_trace: [320]u8 = undefined;
+var seal_trace_len: usize = 0;
+var seal_watch: [2]u64 = .{ 0, 0 };
+var seal_fail_set: usize = 0;
+var seal_sets: usize = 0;
+var seal_fail_sync: bool = false;
+var seal_real: atomic.Ops = .{};
+
+fn sealErrno(e: linux.E) usize {
+    return @as(usize, @bitCast(@as(isize, -@as(isize, @backingInt(e)))));
+}
+
+fn sealIno(fd: sys.fd_t) ?u64 {
+    const st = fsx.fstat(fd) catch return null;
+    return st.ino;
+}
+
+fn sealSlot(fd: sys.fd_t) ?*SealSlot {
+    const ino = sealIno(fd) orelse return null;
+    for (&seal_slots) |*s| if (s.live and s.ino == ino) return s;
+    for (&seal_slots) |*s| if (!s.live) {
+        s.* = .{ .ino = ino, .live = true };
+        return s;
+    };
+    return null;
+}
+
+fn sealFind(fd: sys.fd_t) ?*SealSlot {
+    const ino = sealIno(fd) orelse return null;
+    for (&seal_slots) |*s| if (s.live and s.ino == ino) return s;
+    return null;
+}
+
+fn sealStore(s: *SealSlot, i: usize, value: []const u8) void {
+    const n = @min(value.len, s.bytes[i].len);
+    @memcpy(s.bytes[i][0..n], value[0..n]);
+    s.len[i] = n;
+    s.has[i] = true;
+}
+
+fn sealViews(s: *SealSlot) void {
+    if (!seal_views or seal_native != 0) return;
+    var buf: [160]u8 = undefined;
+    const native = s.bytes[0][0..s.len[0]];
+    const g = std.fmt.bufPrint(&buf, "generic:{s}", .{native}) catch return;
+    sealStore(s, 1, g);
+    const p = std.fmt.bufPrint(&buf, "posix-projection:{s}", .{native}) catch return;
+    sealStore(s, 2, p);
+}
+
+fn sealNote(ino: u64, mark: u8) void {
+    for (seal_watch, 0..) |w, i| {
+        if (w == 0 or w != ino) continue;
+        if (seal_trace_len + 2 >= seal_trace.len) return;
+        seal_trace[seal_trace_len] = if (i == 0) 'o' else 'i';
+        seal_trace[seal_trace_len + 1] = mark;
+        seal_trace_len += 2;
+    }
+}
+
+fn sealIndex(name: [:0]const u8) ?usize {
+    for (atomic.acl_attributes, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    return null;
+}
+
+fn sealList(fd: sys.fd_t, buf: []u8) usize {
+    const s = sealFind(fd) orelse return 0;
+    var n: usize = 0;
+    for (atomic.acl_attributes, 0..) |name, i| if (s.has[i]) {
+        if (n + name.len + 1 > buf.len) return sealErrno(.RANGE);
+        @memcpy(buf[n .. n + name.len], name);
+        buf[n + name.len] = 0;
+        n += name.len + 1;
+    };
+    return n;
+}
+
+fn sealGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
+    const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
+    const s = sealFind(fd) orelse return sealErrno(.NODATA);
+    if (!s.has[i]) return sealErrno(.NODATA);
+    if (s.len[i] > buf.len) return sealErrno(.RANGE);
+    @memcpy(buf[0..s.len[i]], s.bytes[i][0..s.len[i]]);
+    return s.len[i];
+}
+
+fn sealSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+    const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
+    const ino = sealIno(fd) orelse return sealErrno(.IO);
+    if (seal_fail_set != 0 and seal_watch[0] == ino and i == seal_native) {
+        seal_sets += 1;
+        if (seal_sets == seal_fail_set) return sealErrno(.IO);
+    }
+    const s = sealSlot(fd) orelse return sealErrno(.NOMEM);
+    sealStore(s, i, value);
+    if (i == seal_native) sealViews(s);
+    sealNote(ino, 'A');
+    return 0;
+}
+
+fn sealRemove(fd: sys.fd_t, name: [:0]const u8) usize {
+    const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
+    const s = sealFind(fd) orelse return sealErrno(.NODATA);
+    if (!s.has[i]) return sealErrno(.NODATA);
+    s.has[i] = false;
+    s.len[i] = 0;
+    return 0;
+}
+
+fn sealChmod(fd: sys.fd_t, mode: u32) usize {
+    const rc = linux.fchmod(fd, @intCast(mode));
+    if (linux.errno(rc) != .SUCCESS) return rc;
+    const ino = sealIno(fd) orelse return rc;
+    if (sealFind(fd)) |s| if (s.has[seal_native]) {
+        var buf: [160]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "chmod-regenerated:{o}", .{mode & 0o777}) catch return sealErrno(.NOMEM);
+        sealStore(s, seal_native, text);
+        sealViews(s);
+    };
+    if (mode & 0o200 != 0) sealNote(ino, 'W') else sealNote(ino, 'M');
+    return rc;
+}
+
+fn sealSync(fd: sys.fd_t) usize {
+    const ino = sealIno(fd) orelse 0;
+    if (seal_fail_sync and seal_watch[0] != 0 and ino == seal_watch[0]) return sealErrno(.IO);
+    const rc = seal_real.fsync(fd);
+    if (sealFind(fd)) |s| if (s.has[seal_native]) {
+        const cur = s.bytes[seal_native][0..s.len[seal_native]];
+        if (std.mem.startsWith(u8, cur, "chmod-regenerated:")) {
+            sealNote(ino, 'B');
+            return rc;
+        }
+    };
+    const st = fsx.fstat(fd) catch return rc;
+    if (st.perm() & 0o200 == 0) sealNote(ino, 'F') else sealNote(ino, 'X');
+    return rc;
+}
+
+fn sealInstall() void {
+    if (comptime !atomic.replaceable) return;
+    seal_real = atomic.ops.*;
+    atomic.ops.flistxattr = sealList;
+    atomic.ops.fgetxattr = sealGet;
+    atomic.ops.fsetxattr = sealSet;
+    atomic.ops.fremovexattr = sealRemove;
+    atomic.ops.fchmod = sealChmod;
+    atomic.ops.fsync = sealSync;
+}
+
+fn sealReset(native: usize, views: bool) void {
+    for (&seal_slots) |*s| s.* = .{};
+    seal_native = native;
+    seal_views = views;
+    seal_trace_len = 0;
+    seal_watch = .{ 0, 0 };
+    seal_fail_set = 0;
+    seal_sets = 0;
+    seal_fail_sync = false;
+    sealInstall();
+}
+
+fn sealTrace() []const u8 {
+    return seal_trace[0..seal_trace_len];
+}
+
+fn sealPut(path: []const u8, body: []const u8, mode: u32) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o644);
+    try sys.writeAll(fd, body);
+    try std.testing.expect(linux.errno(atomic.ops.fchmod(fd, mode)) == .SUCCESS);
+    sys.close(fd);
+}
+
+fn sealAcl(path: []const u8, value: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[seal_native], value)) == .SUCCESS);
+}
+
+fn sealReadAcl(a: Allocator, path: []const u8) ![]u8 {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var buf: [160]u8 = undefined;
+    const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[seal_native], &buf);
+    try std.testing.expect(linux.errno(n) == .SUCCESS);
+    return a.dupe(u8, buf[0..n]);
+}
+
+fn sealMode(path: []const u8) !u32 {
+    return (try fsx.statAt(fsx.cwd, path, false)).perm();
+}
+
+fn sealJournal(a: Allocator, path: []const u8) ![]u8 {
+    const parent = std.fs.path.dirname(path) orelse "/";
+    const base = std.fs.path.basename(path);
+    return std.fmt.allocPrint(a, "{s}/.{s}.ebsr-seal", .{ parent, base });
+}
+
+fn sealMkdir(path: []const u8) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.mkdirat(fsx.cwd, (try sys.z(&zb, path)).ptr, 0o755)) == .SUCCESS);
+}
+
+fn sealChmodPath(path: []const u8, mode: u32) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, path)).ptr, mode)) == .SUCCESS);
+}
+
+fn sealWipe(a: Allocator, root: []const u8) void {
+    sealChmodPath(root, 0o755) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const journal = sealJournal(a, root) catch return;
+    defer a.free(journal);
+    sys.unlinkat(fsx.cwd, journal, 0) catch {};
+}
+
+test "a sealed directory is flushed after its access list is restored" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-seal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{root});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealChmodPath(root, 0o555);
+    // The mode change above used linux.fchmodat, so the list is still the
+    // one just written. Watch the directory from here.
+    seal_trace_len = 0;
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    var why: []const u8 = "";
+    rewriteTree(a, root, old, "/stable", &why) catch |err| {
+        std.debug.print("seal rewrite {s}: {s} trace {s}\n", .{ @errorName(err), why, sealTrace() });
+        return err;
+    };
+    const trace = sealTrace();
+    if (std.mem.indexOf(u8, trace, "oWoAoMoAoF") == null or std.mem.indexOf(u8, trace, "oB") != null) {
+        std.debug.print("trace {s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    const got = try sealReadAcl(a, root);
+    try std.testing.expectEqualStrings("site-nfs4-acl", got);
+    const fd = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const text = try fsx.readAll(a, fd, 256);
+    try std.testing.expectEqualStrings("prefix /stable end", text);
+    const journal = try sealJournal(a, root);
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a failed flush of a sealed directory refuses the rewrite" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-sealfail-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{root});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealChmodPath(root, 0o555);
+    seal_trace_len = 0;
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    seal_fail_sync = true;
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, old, "/stable", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "Input/output error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, root) != null);
+    try std.testing.expect(std.mem.indexOf(u8, sealTrace(), "oB") == null);
+    const journal = try sealJournal(a, root);
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "file"));
+    seal_fail_sync = false;
+    seal_trace_len = 0;
+    try rewriteTree(a, root, old, "/stable", &why);
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a killed list restore retries from the original journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-sealretry-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{root});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealChmodPath(root, 0o555);
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    seal_sets = 0;
+    seal_fail_set = 2;
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, old, "/stable", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "Input/output error") != null);
+    const during = try sealReadAcl(a, root);
+    try std.testing.expect(std.mem.startsWith(u8, during, "chmod-regenerated:"));
+    const journal = try sealJournal(a, root);
+    const jfd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const jtext = try fsx.readAll(a, jfd, 4096);
+    sys.close(jfd);
+    try std.testing.expect(std.mem.indexOf(u8, jtext, "736974652d6e6673342d61636c") != null);
+    seal_fail_set = 0;
+    try rewriteTree(a, root, old, "/stable", &why);
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a sealed parent is flushed only after its access list is restored" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-nest-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    const inner = try std.fmt.allocPrint(a, "{s}/inner", .{root});
+    try sealMkdir(inner);
+    defer sealWipe(a, inner);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{inner});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealAcl(inner, "site-nfs4-acl");
+    try sealChmodPath(inner, 0o555);
+    try sealChmodPath(root, 0o555);
+    seal_trace_len = 0;
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    seal_watch[1] = (try fsx.statAt(fsx.cwd, inner, false)).ino;
+    var why: []const u8 = "";
+    rewriteTree(a, root, old, "/stable", &why) catch |err| {
+        std.debug.print("nest {s}: {s} trace {s}\n", .{ @errorName(err), why, sealTrace() });
+        return err;
+    };
+    const trace = sealTrace();
+    const parent_flush = std.mem.indexOf(u8, trace, "oF") orelse {
+        std.debug.print("trace {s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    };
+    const child_write = std.mem.indexOf(u8, trace, "iW") orelse {
+        std.debug.print("trace {s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect(parent_flush < child_write);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "oB") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "iB") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "oWoAoMoAoF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "iWiAiMiAiF") != null);
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, inner));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(inner));
+}
+
+test "a sealed directory journal with a missing value token is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-badseal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const journal = try sealJournal(a, root);
+    const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "ebsr-seal 1\nmode 365\n0 -\n1\n2 -\n");
+    sys.close(fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, "/state/generations/run1", "/stable", &why));
+    try std.testing.expectEqualStrings("a sealed directory journal is unreadable", why);
+}
+
+test "a sealed directory journal with an empty value is an empty list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-emptyseal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    try sealAcl(root, "site-nfs4-acl");
+    const journal = try sealJournal(a, root);
+    const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "ebsr-seal 1\nmode 365\n0 -\n1 \n2 -\n");
+    sys.close(fd);
+    var why: []const u8 = "";
+    try rewriteTree(a, root, "/state/generations/run1", "/stable", &why);
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expectEqual(@as(usize, 0), (try sealReadAcl(a, root)).len);
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a seal named ....ebsr-seal is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-dotseal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    const bad = try std.fmt.allocPrint(a, "{s}/....ebsr-seal", .{root});
+    const fd = try sys.openat(fsx.cwd, bad, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "x");
+    sys.close(fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, "/state/generations/run1", "/stable", &why));
+    try std.testing.expectEqualStrings("a seal name escapes its directory", why);
+}
+
+test "a symbolic link in place of the directory is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const real = try std.fmt.bufPrint(&pb, "/tmp/prefix-reallink-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, real) catch {};
+    try sealMkdir(real);
+    const marker = try std.fmt.allocPrint(a, "{s}/tool", .{real});
+    {
+        const fd = try sys.openat(fsx.cwd, marker, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+        try sys.writeAll(fd, "prefix /state/generations/run1 end");
+        sys.close(fd);
+    }
+    var lb: [72]u8 = undefined;
+    const link = try std.fmt.bufPrint(&lb, "/tmp/prefix-linkdir-{d}", .{linux.getpid()});
+    var zb: [sys.path_max:0]u8 = undefined;
+    var zt: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.symlinkat((try sys.z(&zt, real)).ptr, fsx.cwd, (try sys.z(&zb, link)).ptr)) == .SUCCESS);
+    defer sys.unlinkat(fsx.cwd, link, 0) catch {};
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, link, "/state/generations/run1", "/stable", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, link) != null);
+    const fd = try sys.openat(fsx.cwd, marker, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const text = try fsx.readAll(a, fd, 64);
+    try std.testing.expectEqualStrings("prefix /state/generations/run1 end", text);
+}
+
+test "a sealed restamp keeps the original access lists" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-restamp-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(0, true);
+    const file = try std.fmt.allocPrint(a, "{s}/.eb-staged-rebuild-complete", .{root});
+    try sealPut(file, "old\n", 0o644);
+    try sealAcl(file, "keep-native");
+    try sealAcl(root, "keep-dir");
+    try sealChmodPath(root, 0o555);
+    var why: []const u8 = "";
+    var held = (dirseal.holdDirectory(a, root, &why) catch |err| {
+        std.debug.print("hold {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    }) orelse return error.TestUnexpectedResult;
+    dirseal.writeHeld(a, held.fd, file, "new\n", "stamp:demo", .{}, &why) catch |err| {
+        held.abandon();
+        std.debug.print("write {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    held.finish(root, &why) catch |err| {
+        std.debug.print("finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expectEqualStrings("keep-dir", try sealReadAcl(a, root));
+    try std.testing.expectEqualStrings("keep-native", try sealReadAcl(a, file));
+    const fd = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const text = try fsx.readAll(a, fd, 16);
+    try std.testing.expectEqualStrings("new\n", text);
 }
