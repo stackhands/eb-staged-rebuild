@@ -103,7 +103,12 @@ The first =N= are kept however old they are, and every other tree is decided as 
 
 With =--check-in-use=, before it removes a tree or a generation, and before a =--dry-run= says that it would, =gc= looks in =/proc= of the machine it runs on for a use of it.
 Without it, =gc= reads nothing in =/proc=.
-It reads links and text only, and never opens or stats a file that it finds there, so it does not touch the filesystems those files are on.
+It normally reads links and text in =/proc=, and it stats each tree once.
+When =readlink= returns =ENAMETOOLONG=, it opens that link with =O_PATH= and calls =fstat=.
+It walks a directory through parent directories opened with =O_PATH=.
+It finds a file by listing directories inside the tree with =getdents64= and =statx=.
+That =statx= passes =AT_SYMLINK_NOFOLLOW= and =AT_NO_AUTOMOUNT=, so a listed name is not followed and that stat does not trigger an automount.
+It does not open a found file for reading or writing.
 It prints the first use that it finds: the mounts of its own mount namespace first, then each process by its pid.
 
 | =USE=                                                | Found in                                                                            |
