@@ -2,8 +2,14 @@
 //! /proc in the order inuse.py finds it: the mounts of this mount
 //! namespace, then each process by pid, with the mounts of its namespace
 //! when no earlier process shared them, its executable, working directory,
-//! root directory, open files and mapped files. Only links and text are
-//! read, so the files found are never touched.
+//! root directory, open files and mapped files. The scan normally reads
+//! links and text in /proc, and it stats each tree once. When readlink
+//! returns ENAMETOOLONG, it opens that link with O_PATH and calls fstat.
+//! A directory is walked through parent directories opened with O_PATH.
+//! A file is found by listing directories inside the tree. No found file
+//! is opened for reading or writing. statx on a listed name passes
+//! AT_SYMLINK_NOFOLLOW and AT_NO_AUTOMOUNT, so that stat follows no link
+//! and triggers no automount.
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("zig_common");
