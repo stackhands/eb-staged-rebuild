@@ -1764,6 +1764,13 @@ fn closeFd(fd: sys.fd_t) sys.Error!void {
 }
 
 fn fsyncClose(r: *R, fd: sys.fd_t, path: []const u8) E!void {
+    if (comptime atomic.replaceable) {
+        if (test_fsync_close_fail.len != 0 and std.mem.eql(u8, path, test_fsync_close_fail)) {
+            sys.close(fd);
+            sys.last_errno = .IO;
+            return r.refuse("{s}", .{main_mod.osError(r.a, error.Unexpected, path)});
+        }
+    }
     prefix_mod.fsyncCloseFd(fd) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, path)});
 }
 
@@ -1820,13 +1827,15 @@ fn moveSealed(r: *R, parent: StageParent, source: []const u8, destination: []con
 
 /// Test-only: force the same-file check to fail, fail the mode restore,
 /// fail the reverse rename, and fail the Nth flush of the undo (1 is the
-/// directory, then each pinned parent).
+/// directory, then each pinned parent). `test_fsync_close_fail` is a
+/// directory path whose fsyncClose fails after closing the descriptor.
 var test_mismatch: bool = false;
 var test_restore_mode_fail: bool = false;
 var test_restore_list_fail: bool = false;
 var test_reverse_rename_fail: bool = false;
 var undo_flush_fail_at: usize = 0;
 var undo_flush_count: usize = 0;
+var test_fsync_close_fail: []const u8 = "";
 
 fn mismatchInjected() bool {
     if (comptime !atomic.replaceable) return false;
@@ -5648,4 +5657,2239 @@ test "a symlink ancestor of the software prefix is followed" {
     try std.testing.expectEqualStrings("new\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
     try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ retired, "PAYLOAD" })));
     try std.testing.expect(isKind(try std.fs.path.join(a, &.{ root, "link" }), "symlink"));
+}
+
+const seal_journal_text = "ebsr-seal 1\nmode 365\n0 -\n1 -\n2 -\n";
+
+const SealedPaths = struct {
+    root: []const u8,
+    gen: []const u8,
+    staged: []const u8,
+    dest: []const u8,
+};
+
+fn sealedPaths(a: Allocator, label: []const u8) !SealedPaths {
+    const root = try a.print("/tmp/esr-{s}-{d}", .{ label, linux.getpid() });
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    try atomic.makedirs(staged);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    return .{ .root = root, .gen = gen, .staged = staged, .dest = dest };
+}
+
+fn releaseSealed(a: Allocator, tree: SealedPaths) void {
+    chmod(tree.staged, 0o755) catch {};
+    chmod(tree.dest, 0o755) catch {};
+    fsx.deleteTree(a, fsx.cwd, tree.root) catch {};
+}
+
+fn journalBeside(a: Allocator, path: []const u8) ![]u8 {
+    const parent = std.fs.path.dirname(path) orelse "/";
+    const base = std.fs.path.basename(path);
+    return std.fmt.allocPrint(a, "{s}/.{s}.ebsr-seal", .{ parent, base });
+}
+
+fn freshRun(a: Allocator, ctx: *admin.Ctx, journal: Py) R {
+    return testRun(a, ctx, testEnv(), journal);
+}
+
+var acl_saved: atomic.Ops = .{};
+var acl_installed: bool = false;
+var acl_watch: u64 = 0;
+var acl_saw_writable: bool = false;
+var acl_saw_restored: bool = false;
+var acl_fail_sync: bool = false;
+var acl_sync_ino: [16]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+var acl_sync_len: usize = 0;
+var acl_sample_ino: u64 = 0;
+var acl_sample_path: []const u8 = "";
+var acl_sample_writable: ?bool = null;
+
+fn sealErrno(e: linux.E) usize {
+    return @as(usize, @bitCast(@as(isize, -@as(isize, @backingInt(e)))));
+}
+
+fn aclNote(fd: sys.fd_t) void {
+    if (acl_watch == 0) return;
+    const st = fsx.fstat(fd) catch return;
+    if (st.ino != acl_watch) return;
+    if (st.perm() & 0o200 != 0) acl_saw_writable = true else if (acl_saw_writable) acl_saw_restored = true;
+}
+
+fn aclGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
+    aclNote(fd);
+    return acl_saved.fgetxattr(fd, name, buf);
+}
+
+fn aclSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+    aclNote(fd);
+    return acl_saved.fsetxattr(fd, name, value);
+}
+
+fn noteSync(fd: sys.fd_t) void {
+    const st = fsx.fstat(fd) catch return;
+    if (acl_sync_len < acl_sync_ino.len) {
+        acl_sync_ino[acl_sync_len] = st.ino;
+        acl_sync_len += 1;
+    }
+    if (acl_sample_writable != null or acl_sample_ino == 0 or st.ino != acl_sample_ino or acl_sample_path.len == 0) return;
+    const child = fsx.statAt(fsx.cwd, acl_sample_path, false) catch return;
+    acl_sample_writable = child.perm() & 0o200 != 0;
+}
+
+fn aclSync(fd: sys.fd_t) usize {
+    noteSync(fd);
+    if (acl_fail_sync and acl_watch != 0) {
+        if (fsx.fstat(fd)) |st| {
+            if (st.ino == acl_watch and st.perm() & 0o200 == 0) return sealErrno(.IO);
+        } else |_| {}
+    }
+    return acl_saved.fsync(fd);
+}
+
+fn sawSync(ino: u64) bool {
+    for (acl_sync_ino[0..acl_sync_len]) |got| if (got == ino) return true;
+    return false;
+}
+
+fn installSealWatch() void {
+    if (comptime !atomic.replaceable) return;
+    if (acl_installed) return;
+    acl_saved = atomic.ops.*;
+    atomic.ops.fgetxattr = aclGet;
+    atomic.ops.fsetxattr = aclSet;
+    atomic.ops.fsync = aclSync;
+    acl_installed = true;
+}
+
+fn endSealWatch() void {
+    test_mismatch = false;
+    test_restore_mode_fail = false;
+    test_reverse_rename_fail = false;
+    undo_flush_fail_at = 0;
+    undo_flush_count = 0;
+    test_fsync_close_fail = "";
+    acl_watch = 0;
+    acl_saw_writable = false;
+    acl_saw_restored = false;
+    acl_fail_sync = false;
+    test_restore_list_fail = false;
+    acl_sync_len = 0;
+    acl_sample_ino = 0;
+    acl_sample_path = "";
+    acl_sample_writable = null;
+    if (comptime !atomic.replaceable) return;
+    if (!acl_installed) return;
+    atomic.ops.* = acl_saved;
+    acl_installed = false;
+}
+
+test "an undone sealed rename writes the access list before and after the mode restore" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "acl-phases");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    acl_watch = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    installSealWatch();
+    test_mismatch = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expect(isKind(tree.dest, "missing"));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.staged, false)).perm());
+    if (!acl_saw_writable or !acl_saw_restored) {
+        std.debug.print("access-list phases writable={} restored={}\n", .{ acl_saw_writable, acl_saw_restored });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed source-parent flush of an undone sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "keep-journal");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    test_mismatch = true;
+    undo_flush_fail_at = 2;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expect(isKind(tree.dest, "missing"));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.staged, false)).perm());
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed mode restore of an undone sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "mode-keeps-journal");
+    defer releaseSealed(a, tree);
+    defer {
+        test_mismatch = false;
+        test_restore_mode_fail = false;
+    }
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    test_mismatch = true;
+    test_restore_mode_fail = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqual(@as(u32, 0o755), (try fsx.statAt(fsx.cwd, tree.staged, false)).perm());
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed after a failed mode restore {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed list restore of an undone sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "list-keeps-journal");
+    defer releaseSealed(a, tree);
+    defer {
+        test_mismatch = false;
+        test_restore_list_fail = false;
+    }
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    test_mismatch = true;
+    test_restore_list_fail = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed after a failed list restore {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed directory flush of a failed sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "rename-sync-keeps");
+    defer releaseSealed(a, tree);
+    defer {
+        acl_fail_sync = false;
+        acl_watch = 0;
+    }
+    try chmod(tree.staged, 0o555);
+    try atomic.makedirs(tree.dest);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.dest, "busy" }), "x\n");
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    const ino = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    installSealWatch();
+    acl_watch = ino;
+    acl_fail_sync = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed after a failed rename flush {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed flush after a sealed rename is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "sync-refused");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    acl_watch = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    acl_fail_sync = true;
+    installSealWatch();
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, tree.dest);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+}
+
+test "a resume restores a sealed directory from its journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "resume-mode");
+    defer releaseSealed(a, tree);
+    // Move the staged directory to the retired name. It stays owner-writable.
+    // The journal left in the staged parent records mode 0555.
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" })) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    prepareSwapSource(&r, item, "r1") catch |err| {
+        std.debug.print("resume {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+}
+
+test "a sealed rename drops the journal only after the destination parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "drop-after-dest");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try chmod(tree.staged, 0o555);
+    const live = try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" });
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    test_fsync_close_fail = std.fs.path.dirname(tree.dest).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed before dest flush {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "an undone sealed rename flushes the source parent before the destination parent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "undo-parent-order");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_fail_at = 2;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+    try expectFlush(r.why, tree.staged);
+    if (std.mem.indexOf(u8, r.why, tree.dest) != null) {
+        std.debug.print("destination flushed before the source parent: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sealed rename flushes the destination parent before the source parent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "dest-before-source");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try chmod(tree.staged, 0o555);
+    const live = try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" });
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    const dir_ino = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    installSealWatch();
+    test_fsync_close_fail = std.fs.path.dirname(tree.staged).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+    if (!sawSync(dir_ino)) {
+        std.debug.print("directory inode {d} was not flushed before the source parent\n", .{dir_ino});
+        return error.TestUnexpectedResult;
+    }
+    if (isKind(journal, "file")) {
+        std.debug.print("source parent flushed before the destination parent {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resumed seal flushes the journal parent before the write bit returns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "arm-parent-sync");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const fd = try fsx.openDir(held.fd, held.name, false);
+    defer sys.close(fd);
+    const parent_ino = (try fsx.fstat(held.fd)).ino;
+    acl_sample_ino = parent_ino;
+    acl_sample_path = tree.staged;
+    installSealWatch();
+    var why: []const u8 = "";
+    var ticket = dirseal.arm(a, fd, held.fd, held.name, tree.staged, &why) catch |err| {
+        std.debug.print("arm {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    defer if (ticket) |*t| t.deinit();
+    try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 != 0);
+    const sampled = acl_sample_writable orelse {
+        std.debug.print("journal parent {d} was not flushed, syncs {d}\n", .{ parent_ino, acl_sync_len });
+        return error.TestUnexpectedResult;
+    };
+    if (sampled) {
+        std.debug.print("journal parent flushed after the write bit returned\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a new seal flushes the journal parent before the write bit returns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "new-seal-parent-sync");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const fd = try fsx.openDir(held.fd, held.name, false);
+    defer sys.close(fd);
+    const parent_ino = (try fsx.fstat(held.fd)).ino;
+    acl_sample_ino = parent_ino;
+    acl_sample_path = tree.staged;
+    installSealWatch();
+    var why: []const u8 = "";
+    var ticket = dirseal.arm(a, fd, held.fd, held.name, tree.staged, &why) catch |err| {
+        std.debug.print("arm {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    defer if (ticket) |*t| t.deinit();
+    try std.testing.expect(ticket != null);
+    try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 != 0);
+    const sampled = acl_sample_writable orelse {
+        std.debug.print("journal parent {d} was not flushed, syncs {d}\n", .{ parent_ino, acl_sync_len });
+        return error.TestUnexpectedResult;
+    };
+    if (sampled) {
+        std.debug.print("journal parent flushed after the write bit returned\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resume restores the sealed directory before the destination parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "resume-before-flush");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try chmod(tree.staged, 0o755);
+    sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" })) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    const dir_ino = (try fsx.statAt(fsx.cwd, tree.dest, false)).ino;
+    installSealWatch();
+    test_fsync_close_fail = std.fs.path.dirname(tree.dest).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    if (!isKind(journal, "file")) {
+        std.debug.print("resume dropped the journal early {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+    if (!sawSync(dir_ino)) {
+        std.debug.print("directory inode {d} was not flushed before the destination parent, syncs {d}: {s}\n", .{ dir_ino, acl_sync_len, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resume drops the journal only after the destination parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "resume-drop");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" })) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    test_fsync_close_fail = std.fs.path.dirname(tree.dest).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    if (!isKind(journal, "file")) {
+        std.debug.print("resume dropped the journal early {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sealed rename does not follow a final symlink" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const root = try a.print("/tmp/esr-nofollow-rename-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const victim = try std.fs.path.join(a, &.{ gen, "software", "demo", "victim" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    defer {
+        chmod(victim, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        endSealWatch();
+    }
+    try atomic.makedirs(victim);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    try chmod(victim, 0o555);
+    try linkTo("victim", staged);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, staged);
+    undo_flush_fail_at = 1;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, staged, dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, victim, false)).perm());
+    if (isKind(journal, "file")) {
+        std.debug.print("symlink rename wrote a journal {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sealed completion stamp keeps the directory mode" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-stamp-mode-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const modules = try std.fs.path.join(a, &.{ gen, "modules" });
+    const live_root = try std.fs.path.join(a, &.{ root, "software" });
+    const live = try std.fs.path.join(a, &.{ live_root, "demo", "1" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const spec_modules = try std.fs.path.join(a, &.{ root, "modules" });
+    defer {
+        chmod(staged, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(staged);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "demo" }));
+    try atomic.makedirs(live);
+    try atomic.makedirs(state_root);
+    try atomic.makedirs(spec_modules);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs", "r1", "prepared", "demo" }));
+    try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "x\n");
+    const lua = try a.print("local root = \"{s}\"\n", .{staged});
+    try writeBytes(try std.fs.path.join(a, &.{ modules, "demo", "1.lua" }), lua);
+    try chmod(staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    r.spec.software = live_root;
+    r.spec.modules = spec_modules;
+    r.spec.state_root = state_root;
+    plan(&r) catch |err| {
+        std.debug.print("plan {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged, false)).perm());
+    try std.testing.expect(isKind(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "file"));
+}
+
+test "a sealed completion stamp flushes the directory only after its mode returns" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // The first flush of the sealed directory succeeds. A flush before the
+    // mode returns consumes that allowance, and the flush after the restore
+    // is then refused.
+    var fused = try faultmount.mountSkipping(a, "stamp-order", "/gen/software/demo/1", 1);
+    defer fused.stop();
+    const root = fused.mnt;
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const modules = try std.fs.path.join(a, &.{ gen, "modules" });
+    const live_root = try std.fs.path.join(a, &.{ root, "software" });
+    const live = try std.fs.path.join(a, &.{ live_root, "demo", "1" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const spec_modules = try std.fs.path.join(a, &.{ root, "modules" });
+    defer chmod(staged, 0o755) catch {};
+    try atomic.makedirs(staged);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "demo" }));
+    try atomic.makedirs(live);
+    try atomic.makedirs(state_root);
+    try atomic.makedirs(spec_modules);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs", "r1", "prepared", "demo" }));
+    try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "x\n");
+    const lua = try a.print("local root = \"{s}\"\n", .{staged});
+    try writeBytes(try std.fs.path.join(a, &.{ modules, "demo", "1.lua" }), lua);
+    try chmod(staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    r.spec.software = live_root;
+    r.spec.modules = spec_modules;
+    r.spec.state_root = state_root;
+    plan(&r) catch |err| {
+        std.debug.print("plan {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged, false)).perm());
+    try std.testing.expect(isKind(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "file"));
+}
+
+const parent_journal_text = "ebsr-seal 1\nmode 493\n0 -\n1 736974652d6e6673342d61636c\n2 -\n";
+
+const ParentFlush = struct {
+    var real: *const fn (sys.fd_t) usize = undefined;
+    var dest_dev: u64 = 0;
+    var dest_ino: u64 = 0;
+    var source_dev: u64 = 0;
+    var source_ino: u64 = 0;
+    var bad: bool = false;
+
+    fn arm(dest: fsx.Stat, source: fsx.Stat) void {
+        dest_dev = dest.dev;
+        dest_ino = dest.ino;
+        source_dev = source.dev;
+        source_ino = source.ino;
+        bad = false;
+        real = atomic.ops.fsync;
+        atomic.ops.fsync = on;
+    }
+
+    fn on(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            const watched = st.isDir() and ((st.dev == dest_dev and st.ino == dest_ino) or (st.dev == source_dev and st.ino == source_ino));
+            if (watched) {
+                var buf: [80]u8 = undefined;
+                const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+                const restored = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+                if (!restored) bad = true;
+            }
+        } else |_| {}
+        return real(fd);
+    }
+};
+
+fn installNfs4(store: []const u8) void {
+    const Env = struct {
+        store: []const u8,
+        pub fn get(self: @This(), name: []const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "EB_STAGED_REBUILD_ACL_MODEL")) return "nfs4-generic";
+            if (std.mem.eql(u8, name, "EB_STAGED_REBUILD_ACL_STORE")) return self.store;
+            return null;
+        }
+    };
+    @import("aclmodel.zig").installFromEnv(Env{ .store = store });
+}
+
+fn plantParentJournal(dir: []const u8, journal_path: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, dir, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[1], "site-nfs4-acl")) == .SUCCESS);
+    try std.testing.expect(linux.errno(atomic.ops.fchmod(fd, 0o755)) == .SUCCESS);
+    var buf: [80]u8 = undefined;
+    const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+    try std.testing.expect(linux.errno(n) == .SUCCESS);
+    try std.testing.expect(!std.mem.eql(u8, buf[0..n], "site-nfs4-acl"));
+    try writeBytes(journal_path, parent_journal_text);
+}
+
+fn parentAcl(dir: []const u8, buf: *[80]u8) ![]const u8 {
+    const fd = try sys.openat(fsx.cwd, dir, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], buf);
+    try std.testing.expect(linux.errno(n) == .SUCCESS);
+    return buf[0..n];
+}
+
+const ParentCase = enum { rename, retry_gone, retry_open, retry_sealed, rename_flush_fail };
+
+/// `retry_gone` is the retry with the child journal already removed.
+/// `retry_open` keeps that journal and leaves the directory owner-writable.
+/// `retry_sealed` keeps it and clears the owner write bit, so the resume
+/// flushes the source parent before it rewrites the directory.
+fn parentJournals(a: Allocator, label: []const u8, case: ParentCase) !void {
+    var pb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/esr-parents-{s}-{d}", .{ label, linux.getpid() });
+    const staged = try std.fs.path.join(a, &.{ root, "generations/r1/software/demo/1" });
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/.1.retired" });
+    const source = std.fs.path.dirname(staged).?;
+    const dest = std.fs.path.dirname(retired).?;
+    const source_seal = try std.fs.path.join(a, &.{ std.fs.path.dirname(source).?, ".demo.ebsr-seal" });
+    const dest_seal = try std.fs.path.join(a, &.{ root, ".software.ebsr-seal" });
+    var store_buf: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buf, "/tmp/esr-parents-{s}-store-{d}", .{ label, linux.getpid() });
+    defer {
+        chmod(dest, 0o755) catch {};
+        chmod(source, 0o755) catch {};
+        chmod(retired, 0o755) catch {};
+        chmod(staged, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
+        test_fsync_close_fail = "";
+    }
+    if (case == .rename or case == .rename_flush_fail) {
+        try atomic.makedirs(staged);
+        try atomic.makedirs(dest);
+        try writeBytes(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+        try chmod(staged, 0o555);
+    } else {
+        try atomic.makedirs(source);
+        try atomic.makedirs(retired);
+        try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+        if (case != .retry_gone) try writeBytes(try journalBeside(a, staged), seal_journal_text);
+        if (case == .retry_sealed) try chmod(retired, 0o555);
+    }
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(source, source_seal);
+    try plantParentJournal(dest, dest_seal);
+    ParentFlush.arm(try fsx.statAt(fsx.cwd, dest, false), try fsx.statAt(fsx.cwd, source, false));
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    r.set("generation_root", Py.s(try std.fs.path.join(a, &.{ root, "generations/r1" })));
+    if (case == .rename_flush_fail) test_fsync_close_fail = dest;
+    const prepared = prepareSwapSource(&r, try swapItem(a, "demo/1", staged, retired, live), "r1");
+    if (case == .rename_flush_fail) {
+        test_fsync_close_fail = "";
+        try std.testing.expectError(error.Refused, prepared);
+        if (!isKind(dest_seal, "file")) {
+            std.debug.print("parent journal dropped before the destination flush {s}: {s}\n", .{ dest_seal, r.why });
+            return error.TestUnexpectedResult;
+        }
+        return;
+    }
+    prepared catch |err| {
+        std.debug.print("parent journals {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    var dest_buf: [80]u8 = undefined;
+    var source_buf: [80]u8 = undefined;
+    const dest_acl = try parentAcl(dest, &dest_buf);
+    const source_acl = try parentAcl(source, &source_buf);
+    if (!std.mem.eql(u8, dest_acl, "site-nfs4-acl") or !std.mem.eql(u8, source_acl, "site-nfs4-acl") or ParentFlush.bad or !isKind(source_seal, "missing") or !isKind(dest_seal, "missing")) {
+        std.debug.print("dest {s} source {s} seals {s} {s} bad {}\n", .{ dest_acl, source_acl, kind(source_seal), kind(dest_seal), ParentFlush.bad });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn swapItem(a: Allocator, rel: []const u8, staged: []const u8, retired: []const u8, live: []const u8) !Py {
+    return .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s(rel) },
+        .{ .key = "staged", .value = Py.s(staged) },
+        .{ .key = "retired", .value = Py.s(retired) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+}
+
+test "a rename restores journals held by the destination and source parents" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "rename", .rename);
+}
+
+test "a retry restores parent journals when the child journal is already gone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "gone", .retry_gone);
+}
+
+test "a retry restores parent journals while the child journal remains" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "open", .retry_open);
+}
+
+test "a sealed resume restores parent journals before the source parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "seal", .retry_sealed);
+}
+
+test "a failed flush of a restored parent keeps that parent's journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "flush", .rename_flush_fail);
+}
+
+const OwnCase = enum { drop, rearm, flush, undo };
+
+const OwnFlush = struct {
+    var real: *const fn (sys.fd_t) usize = undefined;
+    var dev: u64 = 0;
+    var ino: u64 = 0;
+    var journal: []const u8 = "";
+    var bad_list: bool = false;
+    var bad_drop: bool = false;
+    var saw: bool = false;
+
+    fn arm(st: fsx.Stat, journal_path: []const u8) void {
+        dev = st.dev;
+        ino = st.ino;
+        journal = journal_path;
+        bad_list = false;
+        bad_drop = false;
+        saw = false;
+        real = atomic.ops.fsync;
+        atomic.ops.fsync = on;
+    }
+
+    fn on(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            if (st.isDir() and st.dev == dev and st.ino == ino) {
+                saw = true;
+                var buf: [80]u8 = undefined;
+                const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+                const restored = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+                if (!restored) bad_list = true;
+                if (!isKind(journal, "file")) bad_drop = true;
+            }
+        } else |_| {}
+        return real(fd);
+    }
+};
+
+fn ownJournalCase(a: Allocator, label: []const u8, case: OwnCase) !void {
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-own-{s}-{d}", .{ label, linux.getpid() });
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-own-{s}-store-{d}", .{ label, linux.getpid() });
+    const parent = try std.fs.path.join(a, &.{ root, if (case == .undo) "dest" else "parent" });
+    const child = switch (case) {
+        .undo => try std.fs.path.join(a, &.{ root, "gen/software/demo/1" }),
+        else => try std.fs.path.join(a, &.{ parent, "child" }),
+    };
+    const dest = try std.fs.path.join(a, &.{ root, "dest/moved" });
+    const seal = try journalBeside(a, parent);
+    defer {
+        test_mismatch = false;
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    if (case == .undo) try atomic.makedirs(std.fs.path.dirname(dest).?);
+    if (case != .drop) try chmod(child, 0o555);
+    if (case != .undo) try writeBytes(try journalBeside(a, child), seal_journal_text);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(parent, seal);
+    OwnFlush.arm(try fsx.statAt(fsx.cwd, parent, false), seal);
+    switch (case) {
+        .drop => {
+            var why: []const u8 = "";
+            dirseal.finishPath(a, child, &why) catch |err| {
+                std.debug.print("finishPath {s}: {s}\n", .{ @errorName(err), why });
+                return err;
+            };
+        },
+        .rearm => {
+            const pfd = try sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            defer sys.close(pfd);
+            const fd = try sys.openat(fsx.cwd, child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            defer sys.close(fd);
+            var why: []const u8 = "";
+            var ticket = dirseal.arm(a, fd, pfd, std.fs.path.basename(child), child, &why) catch |err| {
+                std.debug.print("arm {s}: {s}\n", .{ @errorName(err), why });
+                return err;
+            };
+            defer if (ticket) |*t| t.deinit();
+            try std.testing.expect(ticket != null);
+            try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 != 0);
+        },
+        .flush => {
+            const fd = try sys.openat(fsx.cwd, child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            defer sys.close(fd);
+            var why: []const u8 = "";
+            dirseal.flushRestored(a, fd, child, &why) catch |err| {
+                std.debug.print("flushRestored {s}: {s}\n", .{ @errorName(err), why });
+                return err;
+            };
+        },
+        .undo => {
+            var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+            var r = freshRun(a, &ctx, .{ .dict = &.{} });
+            const gen = try std.fs.path.join(a, &.{ root, "gen" });
+            const held = try pinStageParent(gen, child);
+            defer sys.close(held.fd);
+            test_mismatch = true;
+            const opened = moveSealed(&r, held, child, dest);
+            if (opened) |fd| {
+                sys.close(fd);
+                std.debug.print("undo did not refuse: {s}\n", .{r.why});
+                return error.TestUnexpectedResult;
+            } else |err| if (err != error.Refused) {
+                std.debug.print("undo {s}: {s}\n", .{ @errorName(err), r.why });
+                return err;
+            }
+            try std.testing.expect(isKind(dest, "missing"));
+            try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, child, false)).perm());
+        },
+    }
+    if (!OwnFlush.saw or OwnFlush.bad_list or OwnFlush.bad_drop or !isKind(seal, "file")) {
+        std.debug.print("own journal {s} saw {} list {} drop {} seal {s}\n", .{ label, OwnFlush.saw, OwnFlush.bad_list, OwnFlush.bad_drop, kind(seal) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "dropping a child journal flushes the parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "drop", .drop);
+}
+
+test "re-arming a seal flushes the parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "rearm", .rearm);
+}
+
+test "flushing a restored seal flushes the parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "flush", .flush);
+}
+
+test "an undone sealed rename flushes a parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "undo", .undo);
+}
+
+const parent_journal_0555 = "ebsr-seal 1\nmode 365\n0 -\n1 736974652d6e6673342d61636c\n2 -\n";
+
+const EarlySeal = struct {
+    var real: *const fn (sys.fd_t) usize = undefined;
+    var dev: u64 = 0;
+    var ino: u64 = 0;
+    var child_journal: []const u8 = "";
+    var saw: bool = false;
+    var list_back: bool = false;
+    var writable_at_flush: bool = false;
+    var sealed_while_journal: bool = false;
+
+    fn arm(st: fsx.Stat, journal: []const u8) void {
+        dev = st.dev;
+        ino = st.ino;
+        child_journal = journal;
+        saw = false;
+        list_back = false;
+        writable_at_flush = false;
+        sealed_while_journal = false;
+        real = atomic.ops.fsync;
+        atomic.ops.fsync = on;
+    }
+
+    fn on(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            if (st.isDir() and st.dev == dev and st.ino == ino) {
+                saw = true;
+                const writable = st.perm() & 0o200 != 0;
+                if (writable) writable_at_flush = true;
+                var buf: [80]u8 = undefined;
+                const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+                if (linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl")) list_back = true;
+                if (!writable and isKind(child_journal, "file")) sealed_while_journal = true;
+            }
+        } else |_| {}
+        return real(fd);
+    }
+};
+
+fn directoryMode(path: []const u8) !u32 {
+    return (try fsx.statAt(fsx.cwd, path, false)).perm();
+}
+
+/// Parent live mode is 0755. Its journal records mode 0555 and the access
+/// list chmod removed. `child` is mode 0555 and, when `rearm` is set, already
+/// has a seal journal, so `arm` takes the re-arm path.
+fn plant0555Parent(a: Allocator, parent: []const u8, child: []const u8, rearm: bool) ![]const u8 {
+    const seal = try journalBeside(a, parent);
+    try plantParentJournal(parent, seal);
+    try writeBytes(seal, parent_journal_0555);
+    try chmod(child, 0o555);
+    if (rearm) try writeBytes(try journalBeside(a, child), seal_journal_text);
+    return seal;
+}
+
+test "a re-armed sealed rename keeps the parent writable when its journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-mv-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-mv-store-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const parent = try std.fs.path.join(a, &.{ gen, "software", "demo" });
+    const child = try std.fs.path.join(a, &.{ parent, "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    const child_journal = try journalBeside(a, child);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    const seal = try plant0555Parent(a, parent, child, true);
+    defer sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, parent, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    const opened = moveSealed(&r, held, child, dest);
+    const parent_mode = directoryMode(parent) catch 0;
+    std.debug.print("moveSealed rearm mode0555 err={s} why={s} parent={o} dest={s} pseal={s} cseal={s} flush={} writable={} list={} early={}\n", .{
+        if (opened) |_| "ok" else |_| "err",
+        r.why,
+        parent_mode,
+        kind(dest),
+        kind(seal),
+        kind(child_journal),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+        EarlySeal.sealed_while_journal,
+    });
+    const fd = opened catch |err| return err;
+    sys.close(fd);
+    try std.testing.expect(parent_mode & 0o200 != 0);
+    try std.testing.expect(isKind(seal, "file"));
+    try std.testing.expect(isKind(dest, "dir"));
+    try std.testing.expectEqual(@as(u32, 0o555), try directoryMode(dest));
+    try std.testing.expect(isKind(child_journal, "file"));
+    try std.testing.expect(EarlySeal.saw);
+    try std.testing.expect(EarlySeal.writable_at_flush);
+    try std.testing.expect(EarlySeal.list_back);
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+    // The directory is already at the destination and the child journal is
+    // still in the source parent. The resumed run has to unlink that journal
+    // without losing the write bit the parent journal still accounts for.
+    // The moved directory is back at mode 0555. The stamp is written, then
+    // that mode returns, so the resumed run still sees a sealed directory.
+    try chmod(dest, 0o755);
+    try writeBytes(try std.fs.path.join(a, &.{ dest, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try chmod(dest, 0o555);
+    r.set("generation_root", Py.s(gen));
+    const live = try std.fs.path.join(a, &.{ root, "software", "demo", "1" });
+    prepareSwapSource(&r, try swapItem(a, "demo/1", child, dest, live), "r1") catch |err| {
+        std.debug.print("resume after rearm {s}: {s} parent={o} cseal={s} pseal={s}\n", .{ @errorName(err), r.why, directoryMode(parent) catch 0, kind(child_journal), kind(seal) });
+        return err;
+    };
+    std.debug.print("resume after rearm ok parent={o} cseal={s} pseal={s} early={}\n", .{ directoryMode(parent) catch 0, kind(child_journal), kind(seal), EarlySeal.sealed_while_journal });
+    try std.testing.expect(isKind(child_journal, "missing"));
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+}
+
+test "a sealed parent returns to its mode after its access list is written back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-nw-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-nw-store-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const parent = try std.fs.path.join(a, &.{ gen, "software", "demo" });
+    const child = try std.fs.path.join(a, &.{ parent, "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    const child_journal = try journalBeside(a, child);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    const seal = try plant0555Parent(a, parent, child, true);
+    defer sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    // The live parent has no owner write. The temporary write bit used to
+    // store the list has to be gone again before the parent is flushed.
+    try chmod(parent, 0o555);
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, parent, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    const opened = moveSealed(&r, held, child, dest);
+    std.debug.print("sealed parent mode restore err={s} why={s} parent={o} dest={s} flush={} writable={} list={}\n", .{
+        if (opened) |_| "ok" else |_| "err",
+        r.why,
+        directoryMode(parent) catch 0,
+        kind(dest),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+    });
+    try std.testing.expectError(error.Refused, opened);
+    try std.testing.expect(EarlySeal.saw);
+    try std.testing.expect(!EarlySeal.writable_at_flush);
+    try std.testing.expect(EarlySeal.list_back);
+    try std.testing.expect((try directoryMode(parent)) & 0o200 == 0);
+    try std.testing.expect(isKind(dest, "missing"));
+    try std.testing.expect(isKind(child, "dir"));
+}
+
+test "a resumed sealed rename unlinks the journal when the parent journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-rs-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-rs-store-{d}", .{linux.getpid()});
+    const staged = try std.fs.path.join(a, &.{ root, "generations/r1/software/demo/1" });
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/.1.retired" });
+    const source = std.fs.path.dirname(staged).?;
+    const source_seal = try journalBeside(a, source);
+    const child_journal = try journalBeside(a, staged);
+    defer {
+        chmod(source, 0o755) catch {};
+        chmod(retired, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+    }
+    try atomic.makedirs(source);
+    try atomic.makedirs(retired);
+    try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(child_journal, seal_journal_text);
+    try chmod(retired, 0o555);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(source, source_seal);
+    try writeBytes(source_seal, parent_journal_0555);
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, source, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    r.set("generation_root", Py.s(try std.fs.path.join(a, &.{ root, "generations/r1" })));
+    prepareSwapSource(&r, try swapItem(a, "demo/1", staged, retired, live), "r1") catch |err| {
+        std.debug.print("resume mode0555 {s}: {s} parent={o} cseal={s} pseal={s} flush={} writable={} list={} early={}\n", .{
+            @errorName(err),
+            r.why,
+            directoryMode(source) catch 0,
+            kind(child_journal),
+            kind(source_seal),
+            EarlySeal.saw,
+            EarlySeal.writable_at_flush,
+            EarlySeal.list_back,
+            EarlySeal.sealed_while_journal,
+        });
+        return err;
+    };
+    std.debug.print("resume mode0555 ok parent={o} cseal={s} pseal={s} flush={} writable={} list={} early={}\n", .{
+        directoryMode(source) catch 0,
+        kind(child_journal),
+        kind(source_seal),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+        EarlySeal.sealed_while_journal,
+    });
+    try std.testing.expect(isKind(child_journal, "missing"));
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+}
+
+test "a new child seal keeps the parent writable when the parent journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-new-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-new-store-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const parent = try std.fs.path.join(a, &.{ gen, "software", "demo" });
+    const child = try std.fs.path.join(a, &.{ parent, "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    const child_journal = try journalBeside(a, child);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    const seal = try plant0555Parent(a, parent, child, false);
+    defer sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, parent, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    const opened = moveSealed(&r, held, child, dest);
+    std.debug.print("moveSealed first-seal mode0555 err={s} why={s} parent={o} dest={s} pseal={s} cseal={s} flush={} writable={} list={} early={}\n", .{
+        if (opened) |_| "ok" else |_| "err",
+        r.why,
+        directoryMode(parent) catch 0,
+        kind(dest),
+        kind(seal),
+        kind(child_journal),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+        EarlySeal.sealed_while_journal,
+    });
+    const fd = opened catch |err| return err;
+    sys.close(fd);
+    try std.testing.expect((try directoryMode(parent)) & 0o200 != 0);
+    try std.testing.expect(isKind(seal, "file"));
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+}
+
+test "an undone sealed rename writes the source parent list back before that parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-undo-src-{d}", .{linux.getpid()});
+    var sb: [112]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-undo-src-store-{d}", .{linux.getpid()});
+    const child = try std.fs.path.join(a, &.{ root, "gen/software/demo/1" });
+    const source = std.fs.path.dirname(child).?;
+    const dest = try std.fs.path.join(a, &.{ root, "dest/moved" });
+    const seal = try journalBeside(a, source);
+    defer {
+        test_mismatch = false;
+        chmod(source, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(source, seal);
+    OwnFlush.arm(try fsx.statAt(fsx.cwd, source, false), seal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const opened = moveSealed(&r, held, child, dest);
+    if (opened) |fd| {
+        sys.close(fd);
+        std.debug.print("undo did not refuse: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    } else |err| if (err != error.Refused) {
+        std.debug.print("undo {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    }
+    try std.testing.expect(isKind(dest, "missing"));
+    var acl_buf: [80]u8 = undefined;
+    const acl = parentAcl(source, &acl_buf) catch "unreadable";
+    if (!OwnFlush.saw or OwnFlush.bad_list or OwnFlush.bad_drop or !isKind(seal, "file") or !std.mem.eql(u8, acl, "site-nfs4-acl")) {
+        std.debug.print("source parent saw {} list {} drop {} seal {s} acl {s}\n", .{ OwnFlush.saw, OwnFlush.bad_list, OwnFlush.bad_drop, kind(seal), acl });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const UndoWatch = enum { both, source, dest };
+
+// `both` watches the source parent and the destination parent.
+// `source` watches the source parent. `dest` is the case already locked above.
+fn undoneParentJournals(a: Allocator, label: []const u8, which: UndoWatch) !void {
+    const tree = try sealedPaths(a, label);
+    const source = std.fs.path.dirname(tree.staged).?;
+    const dest = std.fs.path.dirname(tree.dest).?;
+    const source_seal = try journalBeside(a, source);
+    const dest_seal = try journalBeside(a, dest);
+    var store_buf: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buf, "/tmp/esr-{s}-store-{d}", .{ label, linux.getpid() });
+    defer {
+        test_mismatch = false;
+        undo_flush_count = 0;
+        chmod(source, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        chmod(tree.staged, 0o755) catch {};
+        releaseSealed(a, tree);
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
+    }
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    if (which != .dest) try plantParentJournal(source, source_seal);
+    if (which != .source) try plantParentJournal(dest, dest_seal);
+    const dest_stat = try fsx.statAt(fsx.cwd, dest, false);
+    const source_stat = try fsx.statAt(fsx.cwd, source, false);
+    ParentFlush.arm(if (which == .source) source_stat else dest_stat, if (which == .dest) dest_stat else source_stat);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+    if (ParentFlush.bad) {
+        std.debug.print("undo flushed a parent before its journal was written back: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+    if (which != .dest) try std.testing.expect(isKind(source_seal, "file"));
+    if (which != .source) try std.testing.expect(isKind(dest_seal, "file"));
+    try std.testing.expect(isKind(tree.dest, "missing"));
+}
+
+test "an undone sealed rename flushes a parent only after that parent's journal is written back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try undoneParentJournals(arena_state.allocator(), "undo-both-parents", .both);
+}
+
+// The child journal is unlinked before the parent write-back. A failed
+// write-back has to be repaired from the parent journal on the next finish.
+test "a second finish restores a parent list after a failed write-back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-wb-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-wb-store-{d}", .{linux.getpid()});
+    const parent = try std.fs.path.join(a, &.{ root, "parent" });
+    const child = try std.fs.path.join(a, &.{ parent, "child" });
+    const child_seal = try journalBeside(a, child);
+    const parent_seal = try journalBeside(a, parent);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(parent_seal, 0o644) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, parent_seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try writeBytes(child_seal, seal_journal_text);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(parent, parent_seal);
+    try chmod(parent_seal, 0o000);
+    var why: []const u8 = "";
+    if (dirseal.finishPath(a, child, &why)) |_| {
+        std.debug.print("unreadable parent journal did not fail the drop\n", .{});
+        return error.TestUnexpectedResult;
+    } else |err| if (err != error.Refused) {
+        std.debug.print("write-back {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    }
+    try std.testing.expect(isKind(child_seal, "missing"));
+    try std.testing.expect(isKind(parent_seal, "file"));
+    var buf: [80]u8 = undefined;
+    const mid = try parentAcl(parent, &buf);
+    try std.testing.expect(!std.mem.eql(u8, mid, "site-nfs4-acl"));
+    try chmod(parent_seal, 0o644);
+    why = "";
+    dirseal.finishPath(a, child, &why) catch |err| {
+        std.debug.print("retry {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expectEqualStrings("site-nfs4-acl", try parentAcl(parent, &buf));
+    try std.testing.expect(isKind(parent_seal, "file"));
+}
+
+/// Fail `fsetxattr` on one directory and count flushes of that directory
+/// and, when asked, of a second one. A flush whose access list is not the
+/// planted `site-nfs4-acl` is `bad`.
+const WriteBackWatch = struct {
+    var saved_set: *const fn (sys.fd_t, [:0]const u8, []const u8) usize = undefined;
+    var saved_sync: *const fn (sys.fd_t) usize = undefined;
+    var saved_get: *const fn (sys.fd_t, [:0]const u8, []u8) usize = undefined;
+    var fail_ino: u64 = 0;
+    var other_ino: u64 = 0;
+    var fail_syncs: usize = 0;
+    var other_syncs: usize = 0;
+    var bad: bool = false;
+
+    fn install(fail_st: fsx.Stat, other_st: fsx.Stat, track_other: bool) void {
+        if (comptime !atomic.replaceable) return;
+        fail_ino = fail_st.ino;
+        other_ino = if (track_other) other_st.ino else 0;
+        fail_syncs = 0;
+        other_syncs = 0;
+        bad = false;
+        saved_set = atomic.ops.fsetxattr;
+        saved_sync = atomic.ops.fsync;
+        saved_get = atomic.ops.fgetxattr;
+        atomic.ops.fsetxattr = onSet;
+        atomic.ops.fsync = onSync;
+    }
+
+    fn onSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+        if (fsx.fstat(fd)) |st| {
+            if (st.ino == fail_ino) return sealErrno(.IO);
+        } else |_| {}
+        return saved_set(fd, name, value);
+    }
+
+    fn onSync(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            const slot: ?*usize = if (st.ino == fail_ino)
+                &fail_syncs
+            else if (other_ino != 0 and st.ino == other_ino)
+                &other_syncs
+            else
+                null;
+            if (slot) |count| {
+                count.* += 1;
+                var buf: [80]u8 = undefined;
+                const n = saved_get(fd, atomic.acl_attributes[1], &buf);
+                const restored = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+                if (!restored) bad = true;
+            }
+        } else |_| {}
+        return saved_sync(fd);
+    }
+};
+
+fn expectAcl(dir: []const u8, want: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const got = try parentAcl(dir, &buf);
+    if (!std.mem.eql(u8, got, want)) {
+        std.debug.print("acl {s} got {s} want {s}\n", .{ dir, got, want });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const UndoSetup = struct {
+    a: Allocator,
+    tree: SealedPaths,
+    source: []const u8,
+    dest_dir: []const u8,
+    child_journal: []const u8,
+    source_seal: []const u8,
+    dest_seal: []const u8,
+    store: []const u8,
+    previous: atomic.Ops,
+
+    fn cleanup(self: UndoSetup) void {
+        atomic.ops.* = self.previous;
+        test_mismatch = false;
+        undo_flush_fail_at = 0;
+        undo_flush_count = 0;
+        chmod(self.tree.staged, 0o755) catch {};
+        chmod(self.source, 0o755) catch {};
+        chmod(self.dest_dir, 0o755) catch {};
+        fsx.deleteTree(self.a, fsx.cwd, self.tree.root) catch {};
+        sys.unlinkat(fsx.cwd, self.store, 0) catch {};
+    }
+};
+
+/// The staged directory stays owner-writable and already has a journal, so
+/// `arm` returns that journal without writing the parent journals back or
+/// dropping them. Both parent journals are still present when undo runs.
+fn setupUndo(a: Allocator, label: []const u8) !UndoSetup {
+    const tree = try sealedPaths(a, label);
+    const source = std.fs.path.dirname(tree.staged).?;
+    const dest_dir = std.fs.path.dirname(tree.dest).?;
+    const child_journal = try journalBeside(a, tree.staged);
+    const source_seal = try journalBeside(a, source);
+    const dest_seal = try journalBeside(a, dest_dir);
+    const store = try std.fmt.allocPrint(a, "/tmp/esr-wb-{s}-{d}", .{ label, linux.getpid() });
+    try writeBytes(child_journal, seal_journal_text);
+    const previous = atomic.ops.*;
+    installNfs4(store);
+    errdefer atomic.ops.* = previous;
+    try plantParentJournal(source, source_seal);
+    try plantParentJournal(dest_dir, dest_seal);
+    return .{
+        .a = a,
+        .tree = tree,
+        .source = source,
+        .dest_dir = dest_dir,
+        .child_journal = child_journal,
+        .source_seal = source_seal,
+        .dest_seal = dest_seal,
+        .store = store,
+        .previous = previous,
+    };
+}
+
+const ParentChild = struct {
+    a: Allocator,
+    root: []const u8,
+    parent: []const u8,
+    child: []const u8,
+    parent_journal: []const u8,
+    child_journal: []const u8,
+    store: []const u8,
+    previous: atomic.Ops,
+
+    fn cleanup(self: ParentChild) void {
+        atomic.ops.* = self.previous;
+        chmod(self.parent, 0o755) catch {};
+        chmod(self.child, 0o755) catch {};
+        fsx.deleteTree(self.a, fsx.cwd, self.root) catch {};
+        sys.unlinkat(fsx.cwd, self.store, 0) catch {};
+    }
+};
+
+fn setupParentChild(a: Allocator, label: []const u8, seal_child: bool) !ParentChild {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-pc-{s}-{d}", .{ label, linux.getpid() });
+    const parent = try std.fs.path.join(a, &.{ root, "parent" });
+    const child = try std.fs.path.join(a, &.{ parent, "child" });
+    const parent_journal = try journalBeside(a, parent);
+    const child_journal = try journalBeside(a, child);
+    const store = try std.fmt.allocPrint(a, "/tmp/esr-pc-{s}-store-{d}", .{ label, linux.getpid() });
+    try atomic.makedirs(child);
+    if (seal_child) try chmod(child, 0o555);
+    try writeBytes(child_journal, seal_journal_text);
+    const previous = atomic.ops.*;
+    installNfs4(store);
+    errdefer atomic.ops.* = previous;
+    try plantParentJournal(parent, parent_journal);
+    return .{
+        .a = a,
+        .root = root,
+        .parent = parent,
+        .child = child,
+        .parent_journal = parent_journal,
+        .child_journal = child_journal,
+        .store = store,
+        .previous = previous,
+    };
+}
+
+fn watchParent(dir: []const u8) !void {
+    WriteBackWatch.install(try fsx.statAt(fsx.cwd, dir, false), try fsx.statAt(fsx.cwd, dir, false), false);
+}
+
+test "a failed undo parent flush after the write-back keeps the journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const hold = try setupUndo(a, "undo-flush-keeps");
+    defer hold.cleanup();
+    ParentFlush.arm(try fsx.statAt(fsx.cwd, hold.dest_dir, false), try fsx.statAt(fsx.cwd, hold.source, false));
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(hold.tree.gen, hold.tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_fail_at = 2;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, hold.tree.staged, hold.tree.dest);
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+    try expectFlush(r.why, hold.tree.staged);
+    if (ParentFlush.bad) {
+        std.debug.print("undo flush saw the replaced parent list: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+    // The source flush is the one that failed. Both write-backs already
+    // put the planted list back, and neither parent journal is dropped.
+    try expectAcl(hold.source, "site-nfs4-acl");
+    try expectAcl(hold.dest_dir, "site-nfs4-acl");
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.source_seal, "file");
+    try expectKind(hold.dest_seal, "file");
+    try expectKind(hold.tree.dest, "missing");
+}
+
+test "a failed parent write-back keeps the parent journal after the child journal is gone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // This kit unlinks the child journal, writes the parent journal back,
+    // then flushes. The child directory is restored and flushed first, so a
+    // failed parent write-back has already removed the child journal. The
+    // parent journal stays, and the parent is not flushed.
+    const hold = try setupParentChild(a, "writeback-fail", false);
+    defer hold.cleanup();
+    try watchParent(hold.parent);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.finishPath(a, hold.child, &why));
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("parent flushed on a failed write-back syncs {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.bad, why });
+        return error.TestUnexpectedResult;
+    }
+    try expectKind(hold.child_journal, "missing");
+    try expectKind(hold.parent_journal, "file");
+    var buf: [80]u8 = undefined;
+    const acl = try parentAcl(hold.parent, &buf);
+    if (std.mem.eql(u8, acl, "site-nfs4-acl")) {
+        std.debug.print("failed write-back still left the planted list\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed undo source write-back returns before the destination flush" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const hold = try setupUndo(a, "undo-src-wb");
+    defer hold.cleanup();
+    WriteBackWatch.install(try fsx.statAt(fsx.cwd, hold.source, false), try fsx.statAt(fsx.cwd, hold.dest_dir, false), true);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(hold.tree.gen, hold.tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const failed = moveSealed(&r, held, hold.tree.staged, hold.tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.other_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("source write-back src {d} dest {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.other_syncs, WriteBackWatch.bad, r.why });
+        return error.TestUnexpectedResult;
+    }
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.source_seal, "file");
+    try expectKind(hold.dest_seal, "file");
+    try expectKind(hold.tree.dest, "missing");
+}
+
+test "a failed undo destination write-back skips that flush and keeps the journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const hold = try setupUndo(a, "undo-dst-wb");
+    defer hold.cleanup();
+    WriteBackWatch.install(try fsx.statAt(fsx.cwd, hold.dest_dir, false), try fsx.statAt(fsx.cwd, hold.source, false), true);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(hold.tree.gen, hold.tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const failed = moveSealed(&r, held, hold.tree.staged, hold.tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad or WriteBackWatch.other_syncs == 0) {
+        std.debug.print("dest write-back dest {d} source {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.other_syncs, WriteBackWatch.bad, r.why });
+        return error.TestUnexpectedResult;
+    }
+    try expectAcl(hold.source, "site-nfs4-acl");
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.source_seal, "file");
+    try expectKind(hold.dest_seal, "file");
+    try expectKind(hold.tree.dest, "missing");
+}
+
+test "a failed re-arm write-back skips the parent flush and keeps both journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "rearm-wb", true);
+    defer hold.cleanup();
+    try watchParent(hold.parent);
+    const parent_fd = try sys.openat(fsx.cwd, hold.parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(parent_fd);
+    const child_fd = try sys.openat(fsx.cwd, hold.child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(child_fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.arm(a, child_fd, parent_fd, "child", hold.child, &why));
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("re-arm flushed syncs {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.bad, why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect((try fsx.fstat(child_fd)).perm() & 0o200 == 0);
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.parent_journal, "file");
+}
+
+test "a failed flushRestored write-back skips the parent flush and keeps both journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "flushrest-wb", true);
+    defer hold.cleanup();
+    try watchParent(hold.parent);
+    const child_fd = try sys.openat(fsx.cwd, hold.child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(child_fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.flushRestored(a, child_fd, hold.child, &why));
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("flushRestored flushed syncs {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.bad, why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect((try fsx.fstat(child_fd)).perm() & 0o200 == 0);
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.parent_journal, "file");
+}
+
+test "a failed list write on a sealed parent puts that parent's mode back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "mode-back", true);
+    defer hold.cleanup();
+    try chmod(hold.parent, 0o555);
+    try watchParent(hold.parent);
+    const parent_fd = try sys.openat(fsx.cwd, hold.parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(parent_fd);
+    const child_fd = try sys.openat(fsx.cwd, hold.child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(child_fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.arm(a, child_fd, parent_fd, "child", hold.child, &why));
+    try std.testing.expectEqual(@as(usize, 0), WriteBackWatch.fail_syncs);
+    try std.testing.expect((try fsx.fstat(parent_fd)).perm() & 0o200 == 0);
+    try std.testing.expect((try fsx.fstat(child_fd)).perm() & 0o200 == 0);
+    try expectKind(hold.parent_journal, "file");
+    try expectKind(hold.child_journal, "file");
+}
+
+test "a non-writable parent is owner-writable while its access list is stored" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "list-while-writable", false);
+    defer hold.cleanup();
+    endSealWatch();
+    defer endSealWatch();
+    try writeBytes(hold.parent_journal, parent_journal_0555);
+    try chmod(hold.parent, 0o555);
+    acl_watch = (try fsx.statAt(fsx.cwd, hold.parent, false)).ino;
+    acl_saw_writable = false;
+    installSealWatch();
+    const fd = try sys.openat(fsx.cwd, hold.parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    try std.testing.expect(try dirseal.restoreOwnJournal(a, fd, hold.parent, &why));
+    if (!acl_saw_writable) {
+        std.debug.print("list write never saw owner write on {s} why {s}\n", .{ hold.parent, why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 == 0);
+    try expectAcl(hold.parent, "site-nfs4-acl");
+}
+
+test "a missing child journal does not flush a parent whose list write-back failed" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "missing-child", false);
+    defer hold.cleanup();
+    try sys.unlinkat(fsx.cwd, hold.child_journal, 0);
+    try watchParent(hold.parent);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.finishPath(a, hold.child, &why));
+    try std.testing.expectEqual(@as(usize, 0), WriteBackWatch.fail_syncs);
+    try expectKind(hold.parent_journal, "file");
+}
+
+test "restoreParentJournal refuses a parent path that escapes the prefix" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const fd = try sys.openat(fsx.cwd, "/tmp", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expectError(error.Refused, restoreParentJournal(&r, fd, "/"));
+    if (std.mem.indexOf(u8, r.why, "parent escapes the prefix") == null) {
+        std.debug.print("escape why {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+// Crash points of a list-only parent write-back. The resumed call is the
+// same finish or rename a later process runs. `installSealWatch` records
+// the first flush of the parent; `crashSync` records the access list and
+// the mode at every flush of that parent.
+var crash_ino: u64 = 0;
+var crash_child: []const u8 = "";
+var crash_want_writable: ?bool = null;
+var crash_saw: bool = false;
+var crash_mode: u32 = 0;
+var crash_syncs: usize = 0;
+var crash_list_bad: bool = false;
+var crash_mode_bad: bool = false;
+var crash_sealed: bool = false;
+
+fn crashSync(fd: sys.fd_t) usize {
+    if (fsx.fstat(fd)) |st| {
+        if (st.isDir() and st.ino == crash_ino) {
+            crash_saw = true;
+            crash_syncs += 1;
+            crash_mode = st.perm();
+            var buf: [80]u8 = undefined;
+            const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+            const listed = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+            if (!listed) crash_list_bad = true;
+            if (crash_want_writable) |want| {
+                if (((st.perm() & 0o200) != 0) != want) crash_mode_bad = true;
+            }
+            if ((st.perm() & 0o200) == 0 and crash_child.len != 0 and isKind(crash_child, "file")) crash_sealed = true;
+        }
+    } else |_| {}
+    return aclSync(fd);
+}
+
+fn armCrash(parent: []const u8, child_journal: []const u8, want_writable: ?bool) !void {
+    const st = try fsx.statAt(fsx.cwd, parent, false);
+    crash_ino = st.ino;
+    crash_child = child_journal;
+    crash_want_writable = want_writable;
+    crash_saw = false;
+    crash_mode = 0;
+    crash_syncs = 0;
+    crash_list_bad = false;
+    crash_mode_bad = false;
+    crash_sealed = false;
+    acl_sample_ino = st.ino;
+    acl_sample_path = parent;
+    acl_sample_writable = null;
+    acl_sync_len = 0;
+    installSealWatch();
+    atomic.ops.fsync = crashSync;
+}
+
+fn expectCrash(label: []const u8) !void {
+    if (!crash_saw or crash_list_bad or crash_mode_bad or crash_sealed) {
+        const sample: i32 = if (acl_sample_writable) |w| (if (w) 1 else 0) else -1;
+        std.debug.print("{s} saw {} syncs {d} mode {o} list_bad {} mode_bad {} sealed {} sample {d}\n", .{
+            label, crash_saw, crash_syncs, crash_mode, crash_list_bad, crash_mode_bad, crash_sealed, sample,
+        });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const CrashPaths = struct {
+    root: []const u8,
+    parent: []const u8,
+    child: []const u8,
+    parent_journal: []const u8,
+    child_journal: []const u8,
+    store: []const u8,
+};
+
+fn crashPaths(a: Allocator, label: []const u8) !CrashPaths {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-crash-{s}-{d}", .{ label, linux.getpid() });
+    const parent = try std.fs.path.join(a, &.{ root, "parent" });
+    const child = try std.fs.path.join(a, &.{ parent, "child" });
+    return .{
+        .root = root,
+        .parent = parent,
+        .child = child,
+        .parent_journal = try journalBeside(a, parent),
+        .child_journal = try journalBeside(a, child),
+        .store = try std.fmt.allocPrint(a, "/tmp/esr-crash-{s}-store-{d}", .{ label, linux.getpid() }),
+    };
+}
+
+fn releaseCrash(a: Allocator, tree: CrashPaths) void {
+    chmod(tree.parent, 0o755) catch {};
+    chmod(tree.child, 0o755) catch {};
+    fsx.deleteTree(a, fsx.cwd, tree.root) catch {};
+    sys.unlinkat(fsx.cwd, tree.store, 0) catch {};
+    sys.unlinkat(fsx.cwd, tree.parent_journal, 0) catch {};
+    sys.unlinkat(fsx.cwd, tree.child_journal, 0) catch {};
+}
+
+fn plantRecorded0555(parent: []const u8, journal: []const u8) !void {
+    try plantParentJournal(parent, journal);
+    try writeBytes(journal, parent_journal_0555);
+}
+
+fn modelList(path: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[1], "site-nfs4-acl")) == .SUCCESS);
+}
+
+fn modelMode(path: []const u8, mode: u32) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fchmod(fd, mode)) == .SUCCESS);
+}
+
+fn expectListed(dir: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const got = try parentAcl(dir, &buf);
+    if (!std.mem.eql(u8, got, "site-nfs4-acl")) {
+        std.debug.print("list {s} got {s}\n", .{ dir, got });
+        return error.TestUnexpectedResult;
+    }
+}
+
+// The child journal is already gone and the parent was left owner-writable
+// between the two mode changes. A later finish writes the list back, flushes
+// while that live mode remains, and leaves the parent journal.
+test "a resumed finish restores a parent list after a crash between its mode changes" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try crashPaths(a, "between");
+    defer releaseCrash(a, tree);
+    try atomic.makedirs(tree.child);
+    installNfs4(tree.store);
+    try plantRecorded0555(tree.parent, tree.parent_journal);
+    try armCrash(tree.parent, tree.child_journal, true);
+    var why: []const u8 = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("between finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("between");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o755), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o755), try directoryMode(tree.parent));
+    try expectListed(tree.parent);
+    try expectKind(tree.parent_journal, "file");
+    try expectKind(tree.child_journal, "missing");
+}
+
+// The list write-back has already returned the live mode 0555. A later
+// finish flushes at that mode, and a second finish does the same again.
+test "a resumed finish flushes a sealed parent after the list write-back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try crashPaths(a, "after-list");
+    defer releaseCrash(a, tree);
+    try atomic.makedirs(tree.child);
+    installNfs4(tree.store);
+    try plantRecorded0555(tree.parent, tree.parent_journal);
+    try modelList(tree.parent);
+    try modelMode(tree.parent, 0o555);
+    try modelList(tree.parent);
+    try armCrash(tree.parent, tree.child_journal, false);
+    var why: []const u8 = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("after-list finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("after-list");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o555), crash_mode);
+    why = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("after-list second {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("after-list-again");
+    try std.testing.expectEqual(@as(usize, 2), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o555), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o555), try directoryMode(tree.parent));
+    try expectListed(tree.parent);
+    try expectKind(tree.parent_journal, "file");
+    try expectKind(tree.child_journal, "missing");
+}
+
+// The child journal is still present, so the drop has not run. The resumed
+// finish removes it and flushes the parent while the live mode stays
+// writable, including when the journal records mode 0555.
+test "a resumed finish drops a child journal while its parent stays writable" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try crashPaths(a, "before-drop");
+    defer releaseCrash(a, tree);
+    try atomic.makedirs(tree.child);
+    try writeBytes(tree.child_journal, seal_journal_text);
+    installNfs4(tree.store);
+    try plantRecorded0555(tree.parent, tree.parent_journal);
+    try armCrash(tree.parent, tree.child_journal, true);
+    var why: []const u8 = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("before-drop finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("before-drop");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o755), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o755), try directoryMode(tree.parent));
+    try expectListed(tree.parent);
+    try expectKind(tree.child_journal, "missing");
+    try expectKind(tree.parent_journal, "file");
+}
+
+// Undo writes the source parent list back while that parent stays at its
+// live mode. A journal that records mode 0555 does not seal the parent
+// before the flush.
+test "an undone rename flushes a parent at its live mode when that journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    defer test_mismatch = false;
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-crash-undo-{d}", .{linux.getpid()});
+    const child = try std.fs.path.join(a, &.{ root, "gen/software/demo/1" });
+    const source = std.fs.path.dirname(child).?;
+    const dest = try std.fs.path.join(a, &.{ root, "dest/moved" });
+    const seal = try journalBeside(a, source);
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-crash-undo-store-{d}", .{linux.getpid()});
+    defer {
+        chmod(source, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    installNfs4(store);
+    try plantRecorded0555(source, seal);
+    try armCrash(source, seal, true);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const opened = moveSealed(&r, held, child, dest);
+    if (opened) |fd| {
+        sys.close(fd);
+        std.debug.print("undo crash did not refuse: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    } else |err| if (err != error.Refused) {
+        std.debug.print("undo crash {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    }
+    try expectCrash("undo-live");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o755), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o755), try directoryMode(source));
+    try expectListed(source);
+    try expectKind(seal, "file");
+    try expectKind(dest, "missing");
+}
+
+// The rename already landed and the source parent was left writable between
+// its mode changes, with the child journal still in place. The resumed run
+// flushes that parent while it is writable, then the seal-ending restore
+// puts mode 0555 back and both journals are gone.
+test "a resumed sealed rename ends at the recorded parent mode after a crash between the mode changes" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    var pb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/esr-crash-resume-{d}", .{linux.getpid()});
+    const staged = try std.fs.path.join(a, &.{ root, "generations/r1/software/demo/1" });
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/.1.retired" });
+    const source = std.fs.path.dirname(staged).?;
+    const dest = std.fs.path.dirname(retired).?;
+    const source_seal = try journalBeside(a, source);
+    const dest_seal = try journalBeside(a, dest);
+    const child_journal = try journalBeside(a, staged);
+    var store_buf: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buf, "/tmp/esr-crash-resume-store-{d}", .{linux.getpid()});
+    defer {
+        chmod(source, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        chmod(retired, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, child_journal, 0) catch {};
+    }
+    try atomic.makedirs(source);
+    try atomic.makedirs(retired);
+    try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(child_journal, seal_journal_text);
+    installNfs4(store);
+    try plantRecorded0555(source, source_seal);
+    try plantParentJournal(dest, dest_seal);
+    try armCrash(source, child_journal, null);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    r.set("generation_root", Py.s(try std.fs.path.join(a, &.{ root, "generations/r1" })));
+    prepareSwapSource(&r, try swapItem(a, "demo/1", staged, retired, live), "r1") catch |err| {
+        std.debug.print("resume between {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try expectCrash("resume-between");
+    try std.testing.expect(acl_sample_writable orelse false);
+    try std.testing.expectEqual(@as(u32, 0o555), try directoryMode(source));
+    try expectListed(source);
+    try expectListed(dest);
+    try expectKind(child_journal, "missing");
+    try expectKind(source_seal, "missing");
+    try expectKind(dest_seal, "missing");
 }
