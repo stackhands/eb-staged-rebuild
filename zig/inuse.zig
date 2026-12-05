@@ -204,12 +204,33 @@ fn direntAt(buf: []const u8, off: usize, n: usize) sys.Error!Dirent {
     if (reclen == 0 or reclen > n - off or reclen < name_at + 1) return error.Unexpected;
     const bytes = buf[off + name_at .. off + reclen];
     const nul = std.mem.findScalar(u8, bytes, 0) orelse return error.Unexpected;
+    try consumeDirentFault();
     return .{
         .name = bytes[0..nul],
         .ino = ent.ino,
         .type = ent.type,
         .next = off + reclen,
     };
+}
+
+/// After this many successful parses on this thread, the next `direntAt`
+/// returns `error.Unexpected`. Zero leaves parsing alone. The kernel does
+/// not deliver a malformed getdents record, so a test arms this to place
+/// that error deep in the walk.
+threadlocal var dirent_fail_after: usize = 0;
+threadlocal var dirent_seen: usize = 0;
+
+fn consumeDirentFault() sys.Error!void {
+    if (comptime !builtin.is_test) return;
+    if (dirent_fail_after == 0) return;
+    dirent_seen += 1;
+    if (dirent_seen > dirent_fail_after) return error.Unexpected;
+}
+
+fn resetDirentFault() void {
+    if (comptime !builtin.is_test) return;
+    dirent_fail_after = 0;
+    dirent_seen = 0;
 }
 
 /// Device, inode, and whether `statx` saw a directory or a symbolic link.
@@ -244,64 +265,108 @@ fn heldStat(x: linux.Statx) sys.Error!HeldStat {
     };
 }
 
+/// One open directory in the iterative listing. The buffer is this level's
+/// own 8 KiB getdents storage. The parent keeps its buffer while the child
+/// is listed.
+const WalkLevel = struct {
+    dir: linux.fd_t,
+    buf: []u8,
+    filled: usize,
+    off: usize,
+};
+
+/// A test build takes walk memory from the test allocator.
+/// A leak of that memory fails the test run.
+/// A build that is not a test uses the page allocator.
+const walk_allocator = if (builtin.is_test) std.testing.allocator else std.heap.page_allocator;
+
+fn pushLevel(levels: *std.ArrayList(WalkLevel), dir: linux.fd_t) void {
+    const buf = walk_allocator.alloc(u8, 8192) catch {
+        sys.close(dir);
+        oom();
+    };
+    levels.append(walk_allocator, .{ .dir = dir, .buf = buf, .filled = 0, .off = 0 }) catch {
+        walk_allocator.free(buf);
+        sys.close(dir);
+        oom();
+    };
+}
+
+fn releaseLevels(levels: *std.ArrayList(WalkLevel)) void {
+    var i = levels.items.len;
+    while (i > 0) {
+        i -= 1;
+        sys.close(levels.items[i].dir);
+        walk_allocator.free(levels.items[i].buf);
+    }
+    levels.clearRetainingCapacity();
+}
+
 fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux.fd_t {
     if (depth >= sys.path_max) {
         sys.close(dir);
         return error.NameTooLong;
     }
-    const buf = std.heap.page_allocator.alloc(u8, 8192) catch {
-        sys.close(dir);
-        oom();
-    };
-    defer std.heap.page_allocator.free(buf);
-    while (true) {
-        const n = sys.call(linux.getdents64, .{ dir, buf.ptr, @as(c_uint, @intCast(buf.len)) }) catch |err| {
-            sys.close(dir);
+    var levels: std.ArrayList(WalkLevel) = .empty;
+    defer levels.deinit(walk_allocator);
+    pushLevel(&levels, dir);
+    while (levels.items.len != 0) {
+        const index = levels.items.len - 1;
+        if (levels.items[index].off == levels.items[index].filled) {
+            const n = sys.call(linux.getdents64, .{ levels.items[index].dir, levels.items[index].buf.ptr, @as(c_uint, @intCast(levels.items[index].buf.len)) }) catch |err| {
+                releaseLevels(&levels);
+                return err;
+            };
+            if (n == 0) {
+                sys.close(levels.items[index].dir);
+                walk_allocator.free(levels.items[index].buf);
+                _ = levels.pop();
+                continue;
+            }
+            levels.items[index].filled = n;
+            levels.items[index].off = 0;
+        }
+        const dir_fd = levels.items[index].dir;
+        const rec = direntAt(levels.items[index].buf, levels.items[index].off, levels.items[index].filled) catch |err| {
+            releaseLevels(&levels);
             return err;
         };
-        if (n == 0) break;
-        var off: usize = 0;
-        while (off < n) {
-            const rec = direntAt(buf, off, n) catch |err| {
-                sys.close(dir);
-                return err;
-            };
-            off = rec.next;
-            const name = rec.name;
-            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            if (rec.ino == ino) {
-                if (statNoAutomount(dir, name)) |st| {
-                    if (st.dev == dev and st.ino == ino and !st.directory) return dir;
-                } else |err| if (!missing(err)) {
-                    sys.close(dir);
-                    return err;
+        levels.items[index].off = rec.next;
+        const name = rec.name;
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        if (rec.ino == ino) {
+            if (statNoAutomount(dir_fd, name)) |st| {
+                if (st.dev == dev and st.ino == ino and !st.directory) {
+                    const top = levels.pop() orelse unreachable;
+                    walk_allocator.free(top.buf);
+                    releaseLevels(&levels);
+                    return top.dir;
                 }
-            }
-            const kind = rec.type;
-            if (kind != linux.DT.DIR and kind != linux.DT.UNKNOWN) continue;
-            const st = statNoAutomount(dir, name) catch |err| {
-                if (missing(err)) continue;
-                sys.close(dir);
-                return err;
-            };
-            if (!st.directory or st.link or st.dev != dev) continue;
-            const child = sys.openat(dir, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
-                if (missing(err)) continue;
-                sys.close(dir);
-                return err;
-            };
-            if (holdingAt(child, dev, ino, depth + 1)) |found| {
-                if (found) |held| {
-                    sys.close(dir);
-                    return held;
-                }
-            } else |err| {
-                sys.close(dir);
+            } else |err| if (!missing(err)) {
+                releaseLevels(&levels);
                 return err;
             }
         }
+        const kind = rec.type;
+        if (kind != linux.DT.DIR and kind != linux.DT.UNKNOWN) continue;
+        const st = statNoAutomount(dir_fd, name) catch |err| {
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (!st.directory or st.link or st.dev != dev) continue;
+        const child = sys.openat(dir_fd, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (depth + levels.items.len >= sys.path_max) {
+            sys.close(child);
+            releaseLevels(&levels);
+            return error.NameTooLong;
+        }
+        pushLevel(&levels, child);
     }
-    sys.close(dir);
     return null;
 }
 
@@ -1306,8 +1371,8 @@ fn holdDeepCwd(dir: linux.fd_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
     linux.exit_group(0);
 }
 
-/// `holdingAt` recurses once per directory, so the scan runs on a stack that
-/// can hold `path_max` frames.
+/// A path deeper than `path_max` components is scanned on its own thread.
+/// The directory walk keeps its frames on the heap.
 fn usersOnWideStack(a: Allocator, trees: []const []const u8) ![]?[]const u8 {
     const Box = struct {
         a: Allocator,
@@ -1407,4 +1472,346 @@ test "a same-device path deeper than path_max components keeps the tree" {
     const cwd_found = users(arena.allocator(), arena.allocator(), &.{tree});
     const cwd_why = cwd_found[0] orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, cwd_why, "working directory") != null);
+}
+
+fn openFdCount() !usize {
+    const fd = try sys.openat(fsx.cwd, "/proc/self/fd", .{ .DIRECTORY = true }, 0);
+    defer sys.close(fd);
+    var buf: [8192]u8 = undefined;
+    var count: usize = 0;
+    while (true) {
+        const n = try sys.call(linux.getdents64, .{ fd, &buf, @as(c_uint, buf.len) });
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const rec = try direntAt(&buf, off, n);
+            off = rec.next;
+            if (rec.name.len == 0 or std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn raiseNofile(need: linux.rlim_t) !linux.rlimit {
+    var lim: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &lim)));
+    const saved = lim;
+    if (lim.cur < need) {
+        try std.testing.expect(lim.max >= need);
+        lim.cur = need;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &lim)));
+    }
+    return saved;
+}
+
+fn restoreNofile(saved: linux.rlimit) !void {
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &saved)));
+}
+
+fn createFile(dir: linux.fd_t, name: []const u8) !void {
+    const fd = try sys.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    sys.close(fd);
+}
+
+fn makeChain(path: []const u8, levels: usize) !void {
+    const root = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    errdefer sys.close(root);
+    const deep = try nestUnder(root, levels);
+    sys.close(deep);
+    sys.close(root);
+}
+
+/// The lowest free descriptor number, taken with an open and a close.
+fn lowestFreeFd(path: []const u8) !linux.fd_t {
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    sys.close(fd);
+    return fd;
+}
+
+/// A find returns the directory that lists the file and closes the rest of
+/// what it opened.
+fn expectListedDir(root_path: []const u8, file_dir: linux.fd_t, name: []const u8) !void {
+    const st = try statNoAutomount(file_dir, name);
+    const count_before = try openFdCount();
+    const free_before = try lowestFreeFd(root_path);
+    const found = (try holding(root_path, st.dev, st.ino)) orelse return error.TestExpectedEqual;
+    {
+        defer sys.close(found);
+        const got = try fsx.fstat(found);
+        const want = try fsx.fstat(file_dir);
+        try std.testing.expectEqual(want.dev, got.dev);
+        try std.testing.expectEqual(want.ino, got.ino);
+    }
+    try std.testing.expectEqual(free_before, try lowestFreeFd(root_path));
+    try std.testing.expectEqual(count_before, try openFdCount());
+}
+
+test "a held file in the root directory returns that directory" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-hold1-");
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(root);
+    const dev = (try fsx.fstat(root)).dev;
+    const absent = try holding(tree, dev, std.math.maxInt(u64));
+    try std.testing.expect(absent == null);
+    try createFile(root, "held");
+    try expectListedDir(tree, root, "held");
+}
+
+test "a held file fifty directories down returns the directory that lists it" {
+    const gpa = std.testing.allocator;
+    const levels: usize = 50;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-hold50-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    try makeChain(tree, levels);
+    const deep = try descend(tree, levels);
+    defer sys.close(deep);
+    try createFile(deep, "held");
+    try expectListedDir(tree, deep, "held");
+}
+
+test "a find fifty directories down closes its ancestors with a descriptor open above the count" {
+    const gpa = std.testing.allocator;
+    const levels: usize = 50;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-holdpad-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    // F_DUPFD_CLOEXEC takes the lowest free number at or above 64 and never replaces
+    // an open descriptor.
+    const pad = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    const high = sys.call(linux.fcntl, .{ pad, @as(i32, linux.F.DUPFD_CLOEXEC), @as(usize, 64) });
+    sys.close(pad);
+    const hi: linux.fd_t = @intCast(try high);
+    defer sys.close(hi);
+    try std.testing.expect(hi >= 64);
+    try makeChain(tree, levels);
+    const deep = try descend(tree, levels);
+    defer sys.close(deep);
+    try createFile(deep, "held");
+    try expectListedDir(tree, deep, "held");
+}
+
+test "a walk that reaches path_max returns NameTooLong and closes every descriptor" {
+    const gpa = std.testing.allocator;
+    const levels: usize = sys.path_max;
+    const saved = try raiseNofile(sys.path_max + 1024);
+    defer restoreNofile(saved) catch {};
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-namemax-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    try makeChain(tree, levels);
+    const dev = (identity(tree) orelse return error.TestUnexpectedResult).dev;
+    const before = try openFdCount();
+    try std.testing.expectError(error.NameTooLong, holding(tree, dev, std.math.maxInt(u64)));
+    const after = try openFdCount();
+    try std.testing.expectEqual(before, after);
+}
+
+test "an open that hits the descriptor limit returns that error and closes every descriptor" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-emfile-");
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(root);
+    _ = try sys.call(linux.mkdirat, .{ root, @as([*:0]const u8, "d"), @as(linux.mode_t, 0o755) });
+    const dev = (try fsx.fstat(root)).dev;
+    const before = try openFdCount();
+    var saved: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &saved)));
+    // RLIMIT_NOFILE bounds descriptor numbers, not the count of open
+    // descriptors. One descriptor numbered above the count, inherited or
+    // left after a close, leaves two free numbers under a limit taken from
+    // the count. The walk's root takes the probe's number, so the child
+    // open after it hits the limit.
+    const probe = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    sys.close(probe);
+    var tight = saved;
+    tight.cur = @intCast(probe + 1);
+    try std.testing.expect(tight.cur <= tight.max);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
+    defer restoreNofile(saved) catch {};
+    // The limit leaves exactly one free descriptor number.
+    // The root open takes it, and the child open fails.
+    const slot = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    try std.testing.expectEqual(probe, slot);
+    sys.close(slot);
+    if (holding(tree, dev, std.math.maxInt(u64))) |found| {
+        if (found) |fd| sys.close(fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        const errno_now = sys.last_errno;
+        try std.testing.expectEqual(error.Unexpected, err);
+        try std.testing.expectEqual(linux.E.MFILE, errno_now);
+    }
+    try restoreNofile(saved);
+    const after = try openFdCount();
+    try std.testing.expectEqual(before, after);
+}
+
+test "a malformed record fifty directories down returns Unexpected and closes every descriptor" {
+    const gpa = std.testing.allocator;
+    const saved = try raiseNofile(256);
+    defer restoreNofile(saved) catch {};
+    const short_path = try fsx.mkdtemp(gpa, "/tmp", "inuse-badshort-");
+    defer {
+        removeNest(short_path, 10);
+        fsx.deleteTree(gpa, fsx.cwd, short_path) catch {};
+        gpa.free(short_path);
+    }
+    const long_path = try fsx.mkdtemp(gpa, "/tmp", "inuse-badlong-");
+    defer {
+        removeNest(long_path, 50);
+        fsx.deleteTree(gpa, fsx.cwd, long_path) catch {};
+        gpa.free(long_path);
+    }
+    try makeChain(short_path, 10);
+    try makeChain(long_path, 50);
+    const short_dev = (identity(short_path) orelse return error.TestUnexpectedResult).dev;
+    const long_dev = (identity(long_path) orelse return error.TestUnexpectedResult).dev;
+
+    // A chain of L directories named "d" parses 3L + 2 records. The fault
+    // fires on parse 151, the first record of the directory at depth 50.
+    // Ten levels parse 32 records and still return null.
+    defer resetDirentFault();
+    const short_before = try openFdCount();
+    dirent_seen = 0;
+    dirent_fail_after = 150;
+    const short_found = try holding(short_path, short_dev, std.math.maxInt(u64));
+    resetDirentFault();
+    try std.testing.expect(short_found == null);
+    const short_after = try openFdCount();
+    try std.testing.expectEqual(short_before, short_after);
+
+    const long_before = try openFdCount();
+    dirent_seen = 0;
+    dirent_fail_after = 150;
+    if (holding(long_path, long_dev, std.math.maxInt(u64))) |found| {
+        resetDirentFault();
+        if (found) |fd| sys.close(fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        resetDirentFault();
+        try std.testing.expectEqual(error.Unexpected, err);
+    }
+    const long_after = try openFdCount();
+    try std.testing.expectEqual(long_before, long_after);
+}
+
+/// Copy of the first name getdents returns after `pivot`, not `.` or `..`.
+fn nameAfter(dir: linux.fd_t, pivot: []const u8, out: []u8) !?[]const u8 {
+    if (linux.errno(linux.lseek(dir, 0, 0)) != .SUCCESS) return error.TestUnexpectedResult;
+    var storage: [96][16]u8 = undefined;
+    var lens: [96]usize = undefined;
+    var count: usize = 0;
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = try sys.call(linux.getdents64, .{ dir, &buf, @as(c_uint, buf.len) });
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const rec = try direntAt(&buf, off, n);
+            off = rec.next;
+            if (rec.name.len == 0 or std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+            if (count >= storage.len or rec.name.len > storage[0].len) return error.TestUnexpectedResult;
+            @memcpy(storage[count][0..rec.name.len], rec.name);
+            lens[count] = rec.name.len;
+            count += 1;
+        }
+    }
+    const pivot_at: usize = for (0..count) |i| {
+        if (std.mem.eql(u8, storage[i][0..lens[i]], pivot)) break i;
+    } else return error.TestUnexpectedResult;
+    if (pivot_at + 1 >= count) return null;
+    const later = storage[pivot_at + 1][0..lens[pivot_at + 1]];
+    if (later.len > out.len) return error.TestUnexpectedResult;
+    @memcpy(out[0..later.len], later);
+    return out[0..later.len];
+}
+
+test "a file listed after a large subdirectory is still found" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-after-");
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(root);
+    _ = try sys.call(linux.mkdirat, .{ root, @as([*:0]const u8, "sub"), @as(linux.mode_t, 0o755) });
+    const wide = try sys.openat(root, "sub", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(wide);
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var raw: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&raw, "f{d:0>4}", .{i});
+        try createFile(wide, name);
+    }
+    var filled: [8192]u8 = undefined;
+    const filled_n = try sys.call(linux.getdents64, .{ wide, &filled, @as(c_uint, filled.len) });
+    // The kernel stops short of the buffer when the next record would not fit.
+    // Anything past the parent's own listing is enough to destroy a reused buffer.
+    try std.testing.expect(filled_n > 4096);
+    var extra: usize = 0;
+    while (extra < 24) : (extra += 1) {
+        var raw: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&raw, "p{d:0>2}", .{extra});
+        try createFile(root, name);
+    }
+    // ext4 dir_index returns entries in hash order. Add names until one
+    // follows the subdirectory in the same getdents buffer.
+    var chosen_buf: [16]u8 = undefined;
+    const chosen = while (extra < 80) {
+        if (try nameAfter(root, "sub", &chosen_buf)) |name| break name;
+        var raw: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&raw, "q{d:0>2}", .{extra});
+        try createFile(root, name);
+        extra += 1;
+    } else return error.TestUnexpectedResult;
+    try expectListedDir(tree, root, chosen);
+}
+
+test "a directory chain a few thousand levels deep on a 64 KiB stack returns null" {
+    const gpa = std.testing.allocator;
+    const levels: usize = 3000;
+    const saved = try raiseNofile(levels + 1024);
+    defer restoreNofile(saved) catch {};
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-deep64-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    try makeChain(tree, levels);
+    const dev = (identity(tree) orelse return error.TestUnexpectedResult).dev;
+    const Box = struct {
+        path: []const u8,
+        dev: u64,
+        result: sys.Error!?linux.fd_t = error.Unexpected,
+        fn go(b: *@This()) void {
+            b.result = holding(b.path, b.dev, std.math.maxInt(u64));
+        }
+    };
+    var box: Box = .{ .path = tree, .dev = dev };
+    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Box.go, .{&box});
+    thread.join();
+    const found = try box.result;
+    try std.testing.expect(found == null);
 }
