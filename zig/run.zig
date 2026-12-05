@@ -54,6 +54,7 @@ const modulefile = @import("modulefile.zig");
 const builders = @import("builders.zig");
 const publish_mod = @import("publish.zig");
 const prefix_mod = @import("prefix.zig");
+const dirseal = @import("dirseal.zig");
 const faultmount = if (@import("builtin").is_test) @import("faultmount.zig") else struct {};
 const verify_mod = @import("verify.zig");
 
@@ -1364,12 +1365,11 @@ fn stageRoots(r: *R, gen: []const u8) E!struct { software: []const u8, modules: 
     return .{ .software = software, .modules = modules, .how = how };
 }
 
-fn withWritableDir(r: *R, dir: []const u8) E!?u32 {
-    const st = fsx.statAt(fsx.cwd, dir, true) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, dir)});
-    const mode = st.perm();
-    if (mode & 0o200 != 0) return null;
-    chmod(dir, mode | 0o300) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, dir)});
-    return mode;
+fn mapSeal(r: *R, err: dirseal.Error, why: []const u8) E {
+    return switch (err) {
+        error.Refused => r.refuse("{s}", .{why}),
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 fn chmodAt(dir: sys.fd_t, name: []const u8, mode: u32) sys.Error!void {
@@ -1439,9 +1439,18 @@ fn plan(r: *R) E!void {
             .{ .key = "sha256", .value = Py.s(sha(a, d.text)) },
         } };
         const stamp_text = try a.print("{s}\n", .{try json.dumps(a, stamp, 2, true)});
-        const sealed = try withWritableDir(r, d.staged);
-        const res = write(r, try std.fs.path.join(a, &.{ d.staged, ".eb-staged-rebuild-complete" }), stamp_text, try a.print("stamp:{s}", .{d.rel}), null, r.faults());
-        if (sealed) |m| chmod(d.staged, m) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, d.staged)});
+        const stamp_path = try std.fs.path.join(a, &.{ d.staged, ".eb-staged-rebuild-complete" });
+        const stamp_step = try a.print("stamp:{s}", .{d.rel});
+        var seal_why: []const u8 = "";
+        var held = dirseal.holdDirectory(a, d.staged, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+        // atomicWrite flushes the parent. A held directory is still in the
+        // replaced mode, so the completion file is written without that
+        // flush and the directory is flushed after the lists are restored.
+        const res: E!void = if (held == null)
+            write(r, stamp_path, stamp_text, stamp_step, null, r.faults())
+        else
+            dirseal.writeHeld(a, held.?.fd, stamp_path, stamp_text, stamp_step, r.faults(), &seal_why) catch |err| mapSeal(r, err, seal_why);
+        if (held) |*h| dirseal.Hold.finish(h, d.staged, &seal_why) catch |err| return mapSeal(r, err, seal_why);
         try res;
         const existed = isKind(d.live_module, "file");
         var old_hash: Py = .null;
@@ -1758,6 +1767,44 @@ fn fsyncClose(r: *R, fd: sys.fd_t, path: []const u8) E!void {
     prefix_mod.fsyncCloseFd(fd) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, path)});
 }
 
+/// Write back a journal that names `path`. The journal stays, and `fd` stays
+/// open. The live mode stays. False when there is no journal.
+fn restoreParentJournal(r: *R, fd: sys.fd_t, path: []const u8) E!bool {
+    var why: []const u8 = "";
+    const holder = pinStageParent("/", path) catch |err| switch (err) {
+        error.Outside => return r.refuse("parent escapes the prefix: {s}", .{path}),
+        else => return r.refuse("{s}", .{main_mod.osError(r.a, err, path)}),
+    };
+    defer sys.close(holder.fd);
+    // The list goes back. The live mode stays, so the kernel does not refuse a
+    // later rename or journal unlink in this parent with EACCES when the
+    // journal recorded mode 0555.
+    return dirseal.restoreOwnJournal(r.a, fd, path, &why) catch |err| mapSeal(r, err, why);
+}
+
+/// Put a journal that names `path` back onto the open directory, then flush
+/// and close it. The journal stays when the flush fails, so a retry can put
+/// the list back again. `fd` is closed on every path.
+fn fsyncParentRestored(r: *R, fd: sys.fd_t, path: []const u8) E!void {
+    var why: []const u8 = "";
+    const holder = pinStageParent("/", path) catch |err| {
+        sys.close(fd);
+        return switch (err) {
+            error.Outside => r.refuse("parent escapes the prefix: {s}", .{path}),
+            else => r.refuse("{s}", .{main_mod.osError(r.a, err, path)}),
+        };
+    };
+    defer sys.close(holder.fd);
+    const restored = dirseal.restoreNamed(r.a, fd, holder.fd, holder.name, path, &why) catch |err| {
+        sys.close(fd);
+        return mapSeal(r, err, why);
+    };
+    try fsyncClose(r, fd, path);
+    if (!restored) return;
+    const parent_path = std.fs.path.dirname(path) orelse "/";
+    dirseal.dropNamed(r.a, holder.fd, holder.name, parent_path, &why) catch |err| return mapSeal(r, err, why);
+}
+
 fn moveSealed(r: *R, parent: StageParent, source: []const u8, destination: []const u8) E!sys.fd_t {
     const fd = fsx.openDir(parent.fd, parent.name, false) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
     const dest_fd = moveSealedOpened(r, parent, fd, source, destination) catch |err| {
@@ -1776,6 +1823,7 @@ fn moveSealed(r: *R, parent: StageParent, source: []const u8, destination: []con
 /// directory, then each pinned parent).
 var test_mismatch: bool = false;
 var test_restore_mode_fail: bool = false;
+var test_restore_list_fail: bool = false;
 var test_reverse_rename_fail: bool = false;
 var undo_flush_fail_at: usize = 0;
 var undo_flush_count: usize = 0;
@@ -1793,7 +1841,12 @@ fn flushFd(fd: sys.fd_t) sys.Error!void {
             return error.Unexpected;
         }
     }
-    return sys.fsync(fd);
+    // The same fsync a test replaces, so a parent flush records the access
+    // list that was durable at that call. A release build's ops are the
+    // real call.
+    while (true) {
+        if (try sys.result(atomic.ops.fsync(fd))) |_| return;
+    }
 }
 
 fn reverseBlocked() bool {
@@ -1844,35 +1897,56 @@ fn moveSealedOpened(r: *R, parent: StageParent, fd: sys.fd_t, source: []const u8
         else => return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)}),
     };
     errdefer sys.close(dest_parent.fd);
-    const mode = st.perm();
-    const locked = mode & 0o200 == 0;
-    if (locked) sys.fchmod(fd, @intCast(mode | 0o300)) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+    var seal_why: []const u8 = "";
+    var ticket = dirseal.arm(r.a, fd, parent.fd, parent.name, source, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+    defer if (ticket) |*t| t.deinit();
+    const source_parent = std.fs.path.dirname(source) orelse "/";
     sys.renameat(parent.fd, parent.name, dest_parent.fd, dest_parent.name) catch |err| {
-        if (locked) sys.fchmod(fd, @intCast(mode)) catch |restore| return r.refuse("{s}", .{main_mod.osError(r.a, restore, source)});
+        if (ticket) |*t| {
+            dirseal.restore(r.a, fd, t, source, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
+            dirseal.syncFd(fd, source, &seal_why) catch |sync_err| return mapSeal(r, sync_err, seal_why);
+            dirseal.dropNamed(r.a, parent.fd, parent.name, source_parent, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
+        }
         if (err == error.CrossDevice) return r.refuse("the stage and live software tree are on different filesystems; place --state-root beside the software tree", .{});
         return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
     };
     const dest = fsx.statAt(dest_parent.fd, dest_parent.name, false) catch |err| {
-        if (locked) sys.fchmod(fd, @intCast(mode)) catch |restore| return r.refuse("{s}", .{main_mod.osError(r.a, restore, destination)});
+        if (ticket) |*t| dirseal.restore(r.a, fd, t, destination, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
         return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)});
     };
     if (dest.dev != st.dev or dest.ino != st.ino or mismatchInjected()) {
         if (reverseBlocked()) {
-            if (locked) sys.fchmod(fd, @intCast(mode)) catch |restore| return sealIntervene(r, "{s}", .{main_mod.osError(r.a, restore, source)});
+            if (ticket) |*t| dirseal.restore(r.a, fd, t, source, &seal_why) catch return sealIntervene(r, "{s}", .{seal_why});
             sys.last_errno = .IO;
             return sealIntervene(r, "{s}", .{main_mod.osError(r.a, error.Unexpected, destination)});
         }
         sys.renameat(dest_parent.fd, dest_parent.name, parent.fd, parent.name) catch |back| {
-            if (locked) sys.fchmod(fd, @intCast(mode)) catch |restore| return sealIntervene(r, "{s}", .{main_mod.osError(r.a, restore, source)});
+            if (ticket) |*t| dirseal.restore(r.a, fd, t, source, &seal_why) catch return sealIntervene(r, "{s}", .{seal_why});
             return sealIntervene(r, "{s}", .{main_mod.osError(r.a, back, destination)});
         };
-        // Put the mode back before any flush. The directory and both parents
-        // are flushed even when that restore fails, and even when the first
-        // flush fails.
+        // Put the mode and the access list back before any flush. The
+        // directory and both parents are flushed even when that restore
+        // fails, and even when the first flush fails. A parent that has
+        // its own journal is written back before that parent's flush. A
+        // failed write-back skips the flush and leaves the seal journal.
         var mode_err: ?sys.Error = null;
-        if (locked) restoreMode(fd, mode) catch |restore| {
-            mode_err = restore;
-        };
+        var list_err = false;
+        if (ticket) |*t| {
+            const skip_list = if (comptime atomic.replaceable) test_restore_list_fail else false;
+            if (skip_list) {
+                list_err = true;
+            } else if (dirseal.writeListsBack(r.a, fd, t.acls, source, &seal_why)) |_| {} else |_| {
+                list_err = true;
+            }
+            restoreMode(fd, t.mode) catch |restore| {
+                mode_err = restore;
+            };
+            if (skip_list) {
+                list_err = true;
+            } else if (dirseal.writeListsBack(r.a, fd, t.acls, source, &seal_why)) |_| {} else |_| {
+                list_err = true;
+            }
+        }
         var flush_err: ?sys.Error = null;
         var flush_path: []const u8 = source;
         flushFd(fd) catch |err| {
@@ -1881,23 +1955,37 @@ fn moveSealedOpened(r: *R, parent: StageParent, fd: sys.fd_t, source: []const u8
                 flush_path = source;
             }
         };
+        _ = restoreParentJournal(r, parent.fd, source_parent) catch |err| return err;
         flushFd(parent.fd) catch |err| {
             if (flush_err == null) {
                 flush_err = err;
                 flush_path = source;
             }
         };
+        const dest_dir = std.fs.path.dirname(destination) orelse "/";
+        _ = restoreParentJournal(r, dest_parent.fd, dest_dir) catch |err| return err;
         flushFd(dest_parent.fd) catch |err| {
             if (flush_err == null) {
                 flush_err = err;
                 flush_path = destination;
             }
         };
+        if (flush_err == null and mode_err == null and !list_err) {
+            if (ticket != null) {
+                dirseal.dropNamed(r.a, parent.fd, parent.name, source_parent, &seal_why) catch {
+                    return sealIntervene(r, "{s}", .{seal_why});
+                };
+            }
+        }
         if (flush_err) |err| return sealIntervene(r, "{s}", .{main_mod.osError(r.a, err, flush_path)});
         if (mode_err) |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+        if (list_err) return r.refuse("{s}", .{seal_why});
         return r.refuse("staged directory {s} changed before the rename", .{source});
     }
-    if (locked) sys.fchmod(fd, @intCast(mode)) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)});
+    if (ticket) |*t| {
+        dirseal.restore(r.a, fd, t, destination, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+        dirseal.syncFd(fd, destination, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+    }
     return dest_parent.fd;
 }
 
@@ -1959,12 +2047,25 @@ fn prepareSwapSource(r: *R, m: Py, run_id: []const u8) E!void {
         // lost the staged name. Flush the pinned destination descriptor so
         // a symlink in that path cannot redirect the flush.
         const parent = std.fs.path.dirname(retired) orelse "/";
-        fsyncClose(r, dest_fd, parent) catch |err| {
+        fsyncParentRestored(r, dest_fd, parent) catch |err| {
             sys.close(held.fd);
             return err;
         };
+        // The seal journal still names the staged directory. Remove it only
+        // after the destination parent has the restored tree, then flush the
+        // source parent that lost the journal.
         const source = std.fs.path.dirname(staged) orelse "/";
-        try fsyncClose(r, held.fd, source);
+        var seal_why: []const u8 = "";
+        // dropNamed flushes the source parent. Put its list back first.
+        _ = restoreParentJournal(r, held.fd, source) catch |err| {
+            sys.close(held.fd);
+            return err;
+        };
+        dirseal.dropNamed(r.a, held.fd, held.name, source, &seal_why) catch |err| {
+            sys.close(held.fd);
+            return mapSeal(r, err, seal_why);
+        };
+        try fsyncParentRestored(r, held.fd, source);
     } else if (std.mem.eql(u8, sk, "missing") and std.mem.eql(u8, rk, "dir")) {
         // The rename already happened. A failed flush left it uncommitted,
         // so a retry flushes both parents again before publishing. Pin the
@@ -1975,8 +2076,39 @@ fn prepareSwapSource(r: *R, m: Py, run_id: []const u8) E!void {
             else => return r.refuse("{s}", .{main_mod.osError(r.a, err, retired)}),
         };
         const parent = std.fs.path.dirname(retired) orelse "/";
-        try fsyncClose(r, pinned.fd, parent);
-        try flushStageParent(r, staged);
+        const source_parent = openStageParent(r, staged) catch |err| {
+            sys.close(pinned.fd);
+            return err;
+        };
+        const retired_fd = sys.openat(pinned.fd, pinned.name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
+            sys.close(pinned.fd);
+            sys.close(source_parent.fd);
+            return r.refuse("{s}", .{main_mod.osError(r.a, err, retired)});
+        };
+        var seal_why: []const u8 = "";
+        _ = dirseal.restoreNamed(r.a, retired_fd, source_parent.fd, source_parent.name, retired, &seal_why) catch |err| {
+            sys.close(retired_fd);
+            sys.close(pinned.fd);
+            sys.close(source_parent.fd);
+            return mapSeal(r, err, seal_why);
+        };
+        sys.close(retired_fd);
+        fsyncParentRestored(r, pinned.fd, parent) catch |err| {
+            sys.close(source_parent.fd);
+            return err;
+        };
+        const source = std.fs.path.dirname(staged) orelse "/";
+        // dropNamed flushes the source parent. The destination parent was
+        // flushed above. Put this parent's list back before that flush.
+        _ = restoreParentJournal(r, source_parent.fd, source) catch |err| {
+            sys.close(source_parent.fd);
+            return err;
+        };
+        dirseal.dropNamed(r.a, source_parent.fd, source_parent.name, source, &seal_why) catch |err| {
+            sys.close(source_parent.fd);
+            return mapSeal(r, err, seal_why);
+        };
+        try fsyncParentRestored(r, source_parent.fd, source);
     } else {
         return r.intervene("cannot prepare {s}: staged={s}, retired={s}", .{ s(pyfmt.get(m, "rel")), sk, rk });
     }
