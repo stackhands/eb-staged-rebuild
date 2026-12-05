@@ -932,3 +932,364 @@ fn injected(a: Allocator, step: []const u8, why: *[]const u8) Error {
     why.* = std.fmt.allocPrint(a, "[Errno 5] injected failure at {s}", .{step}) catch return error.OutOfMemory;
     return error.Refused;
 }
+
+fn writePosixEntry(buf: []u8, off: *usize, tag: u16, perm: u16, id: u32) void {
+    std.mem.writeInt(u16, buf[off.*..][0..2], tag, .little);
+    std.mem.writeInt(u16, buf[off.* + 2 ..][0..2], perm, .little);
+    std.mem.writeInt(u32, buf[off.* + 4 ..][0..4], id, .little);
+    off.* += 8;
+}
+
+fn chmodPath(path: []const u8, mode: u32) !void {
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    if (linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zbuf, path)).ptr, mode)) != .SUCCESS) return error.TestUnexpectedResult;
+}
+
+fn setPosix(path: []const u8, value: []const u8) !void {
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    const name: [:0]const u8 = "system.posix_acl_access";
+    const rc = linux.setxattr((try sys.z(&zbuf, path)).ptr, name.ptr, value.ptr, value.len, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        std.debug.print("setxattr {s}: {}\n", .{ path, linux.errno(rc) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn readPosix(a: Allocator, path: []const u8) ![]u8 {
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    var buf: [256]u8 = undefined;
+    const name: [:0]const u8 = "system.posix_acl_access";
+    const n = linux.getxattr((try sys.z(&zbuf, path)).ptr, name.ptr, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) {
+        std.debug.print("getxattr {s}: {}\n", .{ path, linux.errno(n) });
+        return error.TestUnexpectedResult;
+    }
+    return a.dupe(u8, buf[0..n]) catch error.OutOfMemory;
+}
+
+fn namedUserPerm(bytes: []const u8, id: u32) ?u16 {
+    if (bytes.len < 4) return null;
+    var off: usize = 4;
+    while (off + 8 <= bytes.len) : (off += 8) {
+        const tag = std.mem.readInt(u16, bytes[off..][0..2], .little);
+        const perm = std.mem.readInt(u16, bytes[off + 2 ..][0..2], .little);
+        const ident = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+        if (tag == 0x02 and ident == id) return perm;
+    }
+    return null;
+}
+
+fn writeBytesAt(path: []const u8, body: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, body);
+}
+
+fn mkdirPath(path: []const u8) !void {
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    if (linux.errno(linux.mkdirat(fsx.cwd, (try sys.z(&zbuf, path)).ptr, 0o755)) != .SUCCESS) return error.TestUnexpectedResult;
+}
+
+test "an owner-writable parent keeps its mode when its journal records a POSIX access list" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/dirseal-posix-{d}", .{linux.getpid()});
+    const parent = try std.fmt.allocPrint(a, "{s}/parent", .{root});
+    const child = try std.fmt.allocPrint(a, "{s}/child", .{parent});
+    const journal = try std.fmt.allocPrint(a, "{s}/.parent.ebsr-seal", .{root});
+    defer {
+        chmodPath(parent, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(parent);
+    var acl_buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, acl_buf[0..4], 2, .little);
+    var at: usize = 4;
+    writePosixEntry(&acl_buf, &at, 0x01, 7, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x02, 7, 65534);
+    writePosixEntry(&acl_buf, &at, 0x04, 5, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x10, 7, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x20, 5, 0xffffffff);
+    try setPosix(parent, &acl_buf);
+    try chmodPath(parent, 0o555);
+    const recorded = try readPosix(a, parent);
+    try std.testing.expect(namedUserPerm(recorded, 65534) != null);
+    try chmodPath(parent, 0o755);
+    // The live list is gone, so the write-back has to store the fitted bytes.
+    {
+        var zbuf: [sys.path_max:0]u8 = undefined;
+        const name: [:0]const u8 = "system.posix_acl_access";
+        const rc = linux.removexattr((try sys.z(&zbuf, parent)).ptr, name.ptr);
+        if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+    }
+    var slot: usize = 0;
+    for (atomic.acl_attributes, 0..) |name, i| if (std.mem.eql(u8, name, "system.posix_acl_access")) {
+        slot = i;
+    };
+    var acls: atomic.Acls = .{};
+    acls.present[slot] = recorded;
+    const body = try formatSeal(a, 0o555, acls);
+    defer a.free(body);
+    try writeBytesAt(journal, body);
+    const fd = try sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    const restored = restoreOwnJournal(a, fd, parent, &why) catch |err| {
+        std.debug.print("restoreOwnJournal {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expect(restored);
+    const mode = (try fsx.fstat(fd)).perm();
+    if (mode != 0o755) {
+        std.debug.print("parent mode {o} after the list write-back\n", .{mode});
+        return error.TestUnexpectedResult;
+    }
+    const after = try readPosix(a, parent);
+    const named = namedUserPerm(after, 65534) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 7), named);
+    try mkdirPath(child);
+}
+
+fn tagPerm(bytes: []const u8, tag: u16) ?u16 {
+    if (bytes.len < 4) return null;
+    var off: usize = 4;
+    while (off + 8 <= bytes.len) : (off += 8) {
+        const got = std.mem.readInt(u16, bytes[off..][0..2], .little);
+        const perm = std.mem.readInt(u16, bytes[off + 2 ..][0..2], .little);
+        if (got == tag) return perm;
+    }
+    return null;
+}
+
+test "a non-writable parent keeps its mode when its journal records a POSIX access list" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/dirseal-posix-ro-{d}", .{linux.getpid()});
+    const parent = try std.fmt.allocPrint(a, "{s}/parent", .{root});
+    const child = try std.fmt.allocPrint(a, "{s}/child", .{parent});
+    const journal = try std.fmt.allocPrint(a, "{s}/.parent.ebsr-seal", .{root});
+    defer {
+        chmodPath(parent, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(parent);
+    var acl_buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, acl_buf[0..4], 2, .little);
+    var at: usize = 4;
+    writePosixEntry(&acl_buf, &at, 0x01, 7, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x02, 7, 65534);
+    writePosixEntry(&acl_buf, &at, 0x04, 5, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x10, 7, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x20, 5, 0xffffffff);
+    try setPosix(parent, &acl_buf);
+    try chmodPath(parent, 0o555);
+    const recorded = try readPosix(a, parent);
+    try std.testing.expectEqual(@as(u16, 7), namedUserPerm(recorded, 65534).?);
+    // The live list is removed while the parent is briefly writable, then the
+    // live mode goes back to 0555. The journal still holds the 0555 bytes.
+    // The first write in the non-writable branch stores those bytes, which
+    // the following chmod and the fitted write replace. The mode stays 0555.
+    try chmodPath(parent, 0o755);
+    {
+        var zbuf: [sys.path_max:0]u8 = undefined;
+        const name: [:0]const u8 = "system.posix_acl_access";
+        const rc = linux.removexattr((try sys.z(&zbuf, parent)).ptr, name.ptr);
+        if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+    }
+    try chmodPath(parent, 0o555);
+    var slot: usize = 0;
+    for (atomic.acl_attributes, 0..) |name, i| if (std.mem.eql(u8, name, "system.posix_acl_access")) {
+        slot = i;
+    };
+    var acls: atomic.Acls = .{};
+    acls.present[slot] = recorded;
+    const body = try formatSeal(a, 0o555, acls);
+    defer a.free(body);
+    try writeBytesAt(journal, body);
+    const fd = try sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    const restored = restoreOwnJournal(a, fd, parent, &why) catch |err| {
+        std.debug.print("restoreOwnJournal {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expect(restored);
+    const mode = (try fsx.fstat(fd)).perm();
+    if (mode != 0o555) {
+        std.debug.print("parent mode {o} after the non-writable list write-back\n", .{mode});
+        return error.TestUnexpectedResult;
+    }
+    const after = try readPosix(a, parent);
+    const named = namedUserPerm(after, 65534) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 7), named);
+    const owner = tagPerm(after, 0x01) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 5), owner);
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    const rc = linux.mkdirat(fsx.cwd, (try sys.z(&zbuf, child)).ptr, 0o755);
+    if (linux.errno(rc) == .SUCCESS) {
+        std.debug.print("mkdir succeeded in a mode 0555 parent\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a non-writable parent keeps mode 0555 when the recorded POSIX class entries differ" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/dirseal-posix-ro-diff-{d}", .{linux.getpid()});
+    const parent = try std.fmt.allocPrint(a, "{s}/parent", .{root});
+    const child = try std.fmt.allocPrint(a, "{s}/child", .{parent});
+    const journal = try std.fmt.allocPrint(a, "{s}/.parent.ebsr-seal", .{root});
+    defer {
+        chmodPath(parent, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(parent);
+    // The recorded class entries are mode 0777, with group 1 beside a mask.
+    // The live mode is 0555. The first write stores the recorded bytes while
+    // the mode is briefly writable. The chmod back and the fitted write are
+    // what stay: owner, mask and other follow 0555, and the group entry stays 1.
+    var acl_buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, acl_buf[0..4], 2, .little);
+    var at: usize = 4;
+    writePosixEntry(&acl_buf, &at, 0x01, 7, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x02, 7, 65534);
+    writePosixEntry(&acl_buf, &at, 0x04, 1, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x10, 7, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x20, 7, 0xffffffff);
+    try setPosix(parent, &acl_buf);
+    const recorded = try readPosix(a, parent);
+    try std.testing.expectEqual(@as(u16, 1), tagPerm(recorded, 0x04).?);
+    try std.testing.expectEqual(@as(u16, 7), tagPerm(recorded, 0x01).?);
+    {
+        var zbuf: [sys.path_max:0]u8 = undefined;
+        const name: [:0]const u8 = "system.posix_acl_access";
+        const rc = linux.removexattr((try sys.z(&zbuf, parent)).ptr, name.ptr);
+        if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+    }
+    try chmodPath(parent, 0o555);
+    var slot: usize = 0;
+    for (atomic.acl_attributes, 0..) |name, i| if (std.mem.eql(u8, name, "system.posix_acl_access")) {
+        slot = i;
+    };
+    var acls: atomic.Acls = .{};
+    acls.present[slot] = recorded;
+    const body = try formatSeal(a, 0o555, acls);
+    defer a.free(body);
+    try writeBytesAt(journal, body);
+    const fd = try sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    const restored = restoreOwnJournal(a, fd, parent, &why) catch |err| {
+        std.debug.print("restoreOwnJournal {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expect(restored);
+    const mode = (try fsx.fstat(fd)).perm();
+    if (mode != 0o555) {
+        std.debug.print("parent mode {o} after a differing recorded list\n", .{mode});
+        return error.TestUnexpectedResult;
+    }
+    const after = try readPosix(a, parent);
+    try std.testing.expectEqual(@as(u16, 7), namedUserPerm(after, 65534).?);
+    try std.testing.expectEqual(@as(u16, 5), tagPerm(after, 0x01).?);
+    try std.testing.expectEqual(@as(u16, 1), tagPerm(after, 0x04).?);
+    try std.testing.expectEqual(@as(u16, 5), tagPerm(after, 0x10).?);
+    try std.testing.expectEqual(@as(u16, 5), tagPerm(after, 0x20).?);
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    const rc = linux.mkdirat(fsx.cwd, (try sys.z(&zbuf, child)).ptr, 0o755);
+    if (linux.errno(rc) == .SUCCESS) {
+        std.debug.print("mkdir succeeded after a differing recorded list\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "an owner-writable parent keeps group and other bits when its journal records a POSIX access list" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/dirseal-posix-class-{d}", .{linux.getpid()});
+    const parent = try std.fmt.allocPrint(a, "{s}/parent", .{root});
+    const child = try std.fmt.allocPrint(a, "{s}/child", .{parent});
+    const journal = try std.fmt.allocPrint(a, "{s}/.parent.ebsr-seal", .{root});
+    defer {
+        chmodPath(parent, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(parent);
+    // A mask entry is present, so group stays 1. The live mode 0741 gives
+    // owner 7, mask 4 and other 1, so each entry must come from its own
+    // bits. The recorded bytes do not.
+    var acl_buf: [44]u8 = undefined;
+    std.mem.writeInt(u32, acl_buf[0..4], 2, .little);
+    var at: usize = 4;
+    writePosixEntry(&acl_buf, &at, 0x01, 5, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x02, 7, 65534);
+    writePosixEntry(&acl_buf, &at, 0x04, 1, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x10, 5, 0xffffffff);
+    writePosixEntry(&acl_buf, &at, 0x20, 5, 0xffffffff);
+    try setPosix(parent, &acl_buf);
+    const recorded = try readPosix(a, parent);
+    try std.testing.expectEqual(@as(u16, 1), tagPerm(recorded, 0x04).?);
+    {
+        var zbuf: [sys.path_max:0]u8 = undefined;
+        const name: [:0]const u8 = "system.posix_acl_access";
+        const rc = linux.removexattr((try sys.z(&zbuf, parent)).ptr, name.ptr);
+        if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+    }
+    try chmodPath(parent, 0o741);
+    var slot: usize = 0;
+    for (atomic.acl_attributes, 0..) |name, i| if (std.mem.eql(u8, name, "system.posix_acl_access")) {
+        slot = i;
+    };
+    var acls: atomic.Acls = .{};
+    acls.present[slot] = recorded;
+    const body = try formatSeal(a, 0o555, acls);
+    defer a.free(body);
+    try writeBytesAt(journal, body);
+    const fd = try sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    const restored = restoreOwnJournal(a, fd, parent, &why) catch |err| {
+        std.debug.print("restoreOwnJournal {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expect(restored);
+    const mode = (try fsx.fstat(fd)).perm();
+    if (mode != 0o741) {
+        std.debug.print("parent mode {o} after the class fit\n", .{mode});
+        return error.TestUnexpectedResult;
+    }
+    const after = try readPosix(a, parent);
+    try std.testing.expectEqual(@as(u16, 7), namedUserPerm(after, 65534).?);
+    try std.testing.expectEqual(@as(u16, 7), tagPerm(after, 0x01).?);
+    try std.testing.expectEqual(@as(u16, 1), tagPerm(after, 0x04).?);
+    try std.testing.expectEqual(@as(u16, 4), tagPerm(after, 0x10).?);
+    try std.testing.expectEqual(@as(u16, 1), tagPerm(after, 0x20).?);
+    try mkdirPath(child);
+}
+
+test "listsForLiveMode leaves a POSIX list unchanged when an earlier attribute is stored" {
+    const slot = posixAccessSlot() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(slot > 0);
+    var acls: atomic.Acls = .{};
+    const raw: []const u8 = "posix-bytes-stay";
+    acls.present[slot] = raw;
+    acls.present[slot - 1] = "site-nfs4-acl";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const out = try listsForLiveMode(arena_state.allocator(), acls, 0o755);
+    const got = out.present[slot] orelse return error.TestUnexpectedResult;
+    try std.testing.expect(got.ptr == raw.ptr);
+    try std.testing.expectEqualSlices(u8, raw, got);
+}

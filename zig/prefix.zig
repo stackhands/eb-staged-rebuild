@@ -1678,3 +1678,69 @@ test "a sealed restamp keeps the original access lists" {
     const text = try fsx.readAll(a, fd, 16);
     try std.testing.expectEqualStrings("new\n", text);
 }
+
+fn sealLink(target: []const u8, path: []const u8) !void {
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zp: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target)).ptr, linux.AT.FDCWD, (try sys.z(&zp, path)).ptr });
+}
+
+test "holding a sealed directory does not follow a symlink" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-hold-link-{d}", .{linux.getpid()});
+    const victim = try std.fmt.allocPrint(a, "{s}/victim", .{root});
+    const link = try std.fmt.allocPrint(a, "{s}/link", .{root});
+    defer {
+        sealChmodPath(victim, 0o755) catch {};
+        sealWipe(a, root);
+    }
+    try sealMkdir(root);
+    try sealMkdir(victim);
+    try sealChmodPath(victim, 0o555);
+    try sealLink("victim", link);
+    var why: []const u8 = "";
+    if (dirseal.holdDirectory(a, link, &why)) |held| {
+        if (held) |got| {
+            var h = got;
+            h.abandon();
+        }
+        std.debug.print("hold followed {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Refused, err);
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(victim));
+}
+
+test "opening a sealed directory for rewrite does not follow a symlink" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-open-link-{d}", .{linux.getpid()});
+    const victim = try std.fmt.allocPrint(a, "{s}/victim", .{root});
+    const link = try std.fmt.allocPrint(a, "{s}/link", .{root});
+    defer {
+        sealChmodPath(victim, 0o755) catch {};
+        sealWipe(a, root);
+    }
+    try sealMkdir(root);
+    try sealMkdir(victim);
+    try sealChmodPath(victim, 0o555);
+    try sealLink("victim", link);
+    const fd = try pathwalk.openDir(root, false);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    if (openWritable(a, .{ .fd = fd, .path = root }, link, &why)) |got| {
+        var window = got;
+        window.abandon();
+        std.debug.print("open followed {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Refused, err);
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(victim));
+}
