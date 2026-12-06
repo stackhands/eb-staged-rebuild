@@ -130,6 +130,9 @@
   "stage_how": "installpath",
   "stage_modules": "@WORK@/mnt/generations/r1/modules",
   "stage_software": "@WORK@/mnt/generations/r1/software",
+  "staged_paths": [
+    "@WORK@/mnt/generations/r1/software/demo/1"
+  ],
   "state": "built",
   "state_root": "@WORK@/mnt",
   "updated_at": 1700000000.25

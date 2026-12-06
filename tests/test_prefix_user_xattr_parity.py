@@ -38,24 +38,30 @@ class PrefixUserXattrParityTests(unittest.TestCase):
                 handle.write("old\n")
             with open(os.path.join(module_dir, "1.lua"), "w", encoding="utf-8") as handle:
                 handle.write(f'local root = "{live}"\n')
-            kept = os.path.join(kept_dir, "kept.txt")
-            with open(kept, "w", encoding="utf-8") as handle:
+            # The rebuilt stage directory is removed before eb. The attribute
+            # lives on an inode outside that directory, and eb renames it
+            # back after the removal. rename does not call setxattr, so the
+            # seccomp shim still rejects only the tool's copy.
+            seed = os.path.join(root, "seed-kept.txt")
+            with open(seed, "w", encoding="utf-8") as handle:
                 handle.write(f"prefix={generation}/software/demo/1\n")
-            os.setxattr(kept, "user.ebsr", b"kept")
+            os.setxattr(seed, "user.ebsr", b"kept")
+            kept = os.path.join(kept_dir, "kept.txt")
             eb = os.path.join(root, "fake-eb")
             with open(eb, "w", encoding="utf-8") as handle:
                 handle.write(
                     textwrap.dedent(
-                        """\
+                        f"""\
                         #!/bin/sh
                         for arg in "$@"; do
                           case "$arg" in
-                            --installpath-software=*) sw="${arg#*=}" ;;
-                            --installpath-modules=*) mods="${arg#*=}" ;;
+                            --installpath-software=*) sw="${{arg#*=}}" ;;
+                            --installpath-modules=*) mods="${{arg#*=}}" ;;
                           esac
                         done
                         mkdir -p "$sw/demo/1" "$mods/all/demo"
                         printf 'new\\n' > "$sw/demo/1/PAYLOAD"
+                        mv {seed} "$sw/demo/1/kept.txt"
                         printf 'local root = "%s/demo/1"\\n' "$sw" > "$mods/all/demo/1.lua"
                         """
                     )

@@ -11,6 +11,7 @@ const probe = @import("probe.zig");
 const pyfmt = @import("pyfmt.zig");
 const publish_mod = @import("publish.zig");
 const run_mod = @import("run.zig");
+const pathwalk = @import("pathwalk.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
@@ -178,10 +179,15 @@ fn buildCommand(a: Allocator, env: probe.Env, spec: Spec, probes: Py, generation
 // ---- checks -------------------------------------------------------------
 
 /// assert_real_components: the first existing component that is a symlink.
+/// Each component is classified from its parent descriptor. A component
+/// that cannot be classified is refused.
 fn symlinkComponent(a: Allocator, path: []const u8) ?[]const u8 {
     var current = admin.abspath(a, path);
     while (true) {
-        if (std.mem.eql(u8, main_mod.lstatKind(current), "symlink")) return current;
+        switch (pathwalk.classify(current)) {
+            .kind => |k| if (k == .symlink) return current,
+            .failed => |f| refuse("{s} cannot be classified: {s}", .{ f.here, main_mod.osError(a, f.err, f.here) }),
+        }
         const parent = std.fs.path.dirname(current) orelse return null;
         if (std.mem.eql(u8, parent, current)) return null;
         current = parent;
@@ -214,6 +220,13 @@ fn realpathLoose(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return realpathDepth(a, path, 0);
 }
 
+/// `admin.abspath` of `path`, leaving an empty path empty. An empty root is
+/// not a directory; `abspath` would turn it into the working directory.
+fn normalizedRoot(a: Allocator, path: []const u8) []const u8 {
+    if (path.len == 0) return path;
+    return admin.abspath(a, path);
+}
+
 /// _check_roots: refuse a software or modules path that is not a real
 /// directory, a state root with a symbolic link in its path, an unknown
 /// backend, a preparation program that is not an absolute path, and a
@@ -223,15 +236,19 @@ pub fn checkRoots(a: Allocator, spec: Spec) void {
         if (p.len == 0) refuse("publication preparation executable must not be empty", .{});
         if (p[0] != '/') refuse("publication preparation executable must be an absolute path", .{});
     }
-    const sk = main_mod.lstatKind(spec.software);
+    // The same absolute path `run` stores. A trailing slash makes stat
+    // follow a final symlink, so the raw spelling would accept one.
+    const software = normalizedRoot(a, spec.software);
+    const sk = main_mod.lstatKind(software);
     if (!std.mem.eql(u8, sk, "dir")) {
-        if (std.mem.eql(u8, sk, "symlink")) refuse("software path is a symlink ({s}); Name/version must stay a real directory", .{spec.software});
-        refuse("software path is not a real directory: {s} ({s})", .{ spec.software, sk });
+        if (std.mem.eql(u8, sk, "symlink")) refuse("software path is a symlink ({s}); Name/version must stay a real directory", .{software});
+        refuse("software path is not a real directory: {s} ({s})", .{ software, sk });
     }
-    const mk = main_mod.lstatKind(spec.modules);
+    const modules = normalizedRoot(a, spec.modules);
+    const mk = main_mod.lstatKind(modules);
     if (!std.mem.eql(u8, mk, "dir")) {
-        if (std.mem.eql(u8, mk, "symlink")) refuse("modules path is a symlink: {s}", .{spec.modules});
-        refuse("modules path is not a real directory: {s} ({s})", .{ spec.modules, mk });
+        if (std.mem.eql(u8, mk, "symlink")) refuse("modules path is a symlink: {s}", .{modules});
+        refuse("modules path is not a real directory: {s} ({s})", .{ modules, mk });
     }
     if (symlinkComponent(a, spec.state_root)) |s| refuse("state root is unsafe: {s} is a symlink", .{s});
     const known = [_][]const u8{ "auto", "installpath", "bwrap", "userns" };
@@ -325,6 +342,16 @@ pub fn run(a: Allocator, env: probe.Env, spec_in: Spec) u8 {
             if (normalized == .str and normalized.str.len > 0) spec.ledger_config = normalized.str;
         }
     }
+    // Judge the generation before eb --version and before eb --dry-run,
+    // including a dry run and before auto picks a backend. An absent
+    // generation is allowed. bwrap_info.json does not choose the paths.
+    const run_id = run_mod.chooseRunId(a, spec);
+    if (!spec.dry_run) spec.run_id = run_id;
+    var stage_why: []const u8 = "";
+    run_mod.judgeKnownGeneration(a, env, spec, run_id, &stage_why) catch |err| switch (err) {
+        error.OutOfMemory => refuse("out of memory", .{}),
+        else => refuse("{s}", .{stage_why}),
+    };
     const probes = probe.probeAll(a, env, spec.software, spec.eb_executable) catch |err| refuse("{s}", .{main_mod.osError(a, err, spec.software)});
     if (std.mem.eql(u8, spec.backend, "auto")) {
         spec.backend = if (usable(probes, "bwrap")) "bwrap" else if (usable(probes, "userns_sandbox")) "userns" else "installpath";
@@ -394,8 +421,12 @@ fn dryRun(a: Allocator, env: probe.Env, spec: Spec, probes: Py) u8 {
     if (spec.require_exchange and !exchangeOk(probes))
         problems.append(a, requiredExchangeProblem(a, probes)) catch oom();
     for (spec.module_rels) |rel| {
-        const path = std.fs.path.join(a, &.{ spec.software, rel }) catch continue;
-        if (std.mem.eql(u8, main_mod.lstatKind(path), "symlink")) problems.append(a, fmt(a, "{s} is a symlink", .{path})) catch oom();
+        if (rel.len == 0) continue;
+        const path = std.fs.path.join(a, &.{ spec.software, rel }) catch refuse("out of memory", .{});
+        switch (pathwalk.classifyUnder(admin.abspath(a, spec.software), rel)) {
+            .kind => |k| if (k == .symlink) problems.append(a, fmt(a, "{s} is a symlink", .{path})) catch oom(),
+            .failed => |f| refuse("{s} cannot be classified: {s}", .{ path, main_mod.osError(a, f.err, f.here) }),
+        }
     }
     if (spec.min_free_bytes) |minimum| {
         if (run_mod.freeSpaceRefusal(a, statfsTarget(a, spec.state_root), minimum)) |msg|

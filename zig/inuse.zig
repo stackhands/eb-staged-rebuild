@@ -2,11 +2,19 @@
 //! /proc in the order inuse.py finds it: the mounts of this mount
 //! namespace, then each process by pid, with the mounts of its namespace
 //! when no earlier process shared them, its executable, working directory,
-//! root directory, open files and mapped files. Only links and text are
-//! read, so the files found are never touched.
+//! root directory, open files and mapped files. The scan normally reads
+//! links and text in /proc, and it stats each tree once. When readlink
+//! returns ENAMETOOLONG, it opens that link with O_PATH and calls fstat.
+//! A directory is walked through parent directories opened with O_PATH.
+//! A file is found by listing directories inside the tree. No found file
+//! is opened for reading or writing. statx on a listed name passes
+//! AT_SYMLINK_NOFOLLOW and AT_NO_AUTOMOUNT, so that stat follows no link
+//! and triggers no automount.
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("zig_common");
 const oom = @import("oom.zig").oom;
+const pathwalk = @import("pathwalk.zig");
 
 const linux = std.os.linux;
 const sys = common.sys;
@@ -88,17 +96,314 @@ fn readFile(a: Allocator, path: []const u8) ?[]const u8 {
     return fsx.readAll(a, fd, 1 << 30) catch null;
 }
 
-fn readlink(a: Allocator, path: []const u8) ?[]const u8 {
+const Linked = struct { path: []const u8, filled: bool };
+
+fn readlink(a: Allocator, path: []const u8, limit: usize) error{NameTooLong}!?Linked {
     var zb: [sys.path_max:0]u8 = undefined;
-    var buf: [sys.path_max]u8 = undefined;
+    var storage: [sys.path_max]u8 = undefined;
+    const buf = storage[0..@min(limit, storage.len)];
     const z = sys.z(&zb, path) catch return null;
-    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &buf, buf.len }) catch return null;
-    return a.dupe(u8, buf[0..n]) catch oom();
+    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, buf.ptr, buf.len }) catch |err| switch (err) {
+        error.NameTooLong => return error.NameTooLong,
+        else => return null,
+    };
+    // A full buffer is a truncated path. The bytes are a prefix of the
+    // target, so a tree check can still match them. The kernel returns
+    // NameTooLong, and no bytes, when the path or the path plus
+    // " (deleted)" does not fit in one page.
+    return .{ .path = a.dupe(u8, buf[0..n]) catch oom(), .filled = n == buf.len };
+}
+
+const Id = struct { dev: u64, ino: u64 };
+
+/// Test-only errno for the overlong-path check. `SUCCESS` runs the check.
+const seam = if (builtin.is_test) struct {
+    var errno: linux.E = .SUCCESS;
+} else struct {};
+
+fn overlongErrno() ?linux.E {
+    if (comptime !builtin.is_test) return null;
+    return if (seam.errno == .SUCCESS) null else seam.errno;
+}
+
+fn missing(err: sys.Error) bool {
+    return err == error.NotFound or err == error.NoProcess;
+}
+
+fn linkDevice(link: []const u8) sys.Error!u64 {
+    const fd = try sys.openat(fsx.cwd, link, .{ .PATH = true }, 0);
+    defer sys.close(fd);
+    return (try fsx.fstat(fd)).dev;
+}
+
+fn identity(path: []const u8) ?Id {
+    const st = fsx.statAt(fsx.cwd, path, true) catch return null;
+    return .{ .dev = st.dev, .ino = st.ino };
+}
+
+/// True when the open directory `dir` is `id` or a directory inside it.
+/// Closes `dir`. An error leaves the question open.
+fn insideDir(id: Id, dir_fd: linux.fd_t) sys.Error!bool {
+    var dir = dir_fd;
+    var steps: usize = 0;
+    while (steps < sys.path_max) : (steps += 1) {
+        const st = fsx.fstat(dir) catch |err| {
+            sys.close(dir);
+            return err;
+        };
+        if (st.dev == id.dev and st.ino == id.ino) {
+            sys.close(dir);
+            return true;
+        }
+        const parent = sys.openat(dir, "..", .{ .PATH = true, .DIRECTORY = true }, 0) catch |err| {
+            sys.close(dir);
+            return err;
+        };
+        const up = fsx.fstat(parent) catch |err| {
+            sys.close(parent);
+            sys.close(dir);
+            return err;
+        };
+        if (up.dev == st.dev and up.ino == st.ino) {
+            sys.close(parent);
+            sys.close(dir);
+            return false;
+        }
+        sys.close(dir);
+        dir = parent;
+    }
+    sys.close(dir);
+    return error.NameTooLong;
+}
+
+/// A directory under `root` that lists inode `ino` on device `dev`. The
+/// caller closes it. `openat` of ".." fails with ENOTDIR when the
+/// descriptor is a file, so the directory that holds the file is found by
+/// listing `root`. The listing is a readable descriptor: getdents rejects
+/// O_PATH. Symbolic links are not followed. With `AT_NO_AUTOMOUNT`, statx
+/// on an automount point returns the autofs node and triggers no mount.
+/// A directory on another device is not entered. A malformed record is an error.
+fn holding(root: []const u8, dev: u64, ino: u64) sys.Error!?linux.fd_t {
+    const start = try sys.openat(fsx.cwd, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    return holdingAt(start, dev, ino, 0);
+}
+
+/// One getdents64 record. `name` points into the buffer passed to `direntAt`.
+const Dirent = struct {
+    name: []const u8,
+    ino: u64,
+    type: u8,
+    next: usize,
+};
+
+/// The record at `off` in the first `n` bytes of `buf`. The name is the
+/// bytes from the name field up to the first NUL, and it stays inside the
+/// record. A header that does not fit, a filled length past the allocation,
+/// a zero length, a length past the filled bytes, a length with no byte
+/// past the header, or a name with no NUL inside the record is
+/// `error.Unexpected`.
+fn direntAt(buf: []const u8, off: usize, n: usize) sys.Error!Dirent {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    if (n > buf.len or off > n or n - off < name_at) return error.Unexpected;
+    const ent: *align(1) const linux.dirent64 = @ptrCast(buf[off..].ptr);
+    const reclen: usize = ent.reclen;
+    if (reclen == 0 or reclen > n - off or reclen < name_at + 1) return error.Unexpected;
+    const bytes = buf[off + name_at .. off + reclen];
+    const nul = std.mem.findScalar(u8, bytes, 0) orelse return error.Unexpected;
+    try consumeDirentFault();
+    return .{
+        .name = bytes[0..nul],
+        .ino = ent.ino,
+        .type = ent.type,
+        .next = off + reclen,
+    };
+}
+
+/// After this many successful parses on this thread, the next `direntAt`
+/// returns `error.Unexpected`. Zero leaves parsing alone. The kernel does
+/// not deliver a malformed getdents record, so a test arms this to place
+/// that error deep in the walk.
+threadlocal var dirent_fail_after: usize = 0;
+threadlocal var dirent_seen: usize = 0;
+
+fn consumeDirentFault() sys.Error!void {
+    if (comptime !builtin.is_test) return;
+    if (dirent_fail_after == 0) return;
+    dirent_seen += 1;
+    if (dirent_seen > dirent_fail_after) return error.Unexpected;
+}
+
+fn resetDirentFault() void {
+    if (comptime !builtin.is_test) return;
+    dirent_fail_after = 0;
+    dirent_seen = 0;
+}
+
+/// Device, inode, and whether `statx` saw a directory or a symbolic link.
+const HeldStat = struct {
+    dev: u64,
+    ino: u64,
+    directory: bool,
+    link: bool,
+};
+
+/// statx of `name` relative to `dir`. A symbolic link is not followed.
+/// With `AT_NO_AUTOMOUNT`, statx on an automount point returns the autofs
+/// node and triggers no mount.
+fn statNoAutomount(dir: linux.fd_t, name: []const u8) sys.Error!HeldStat {
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    var x: linux.Statx = undefined;
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
+    _ = try sys.call(linux.statx, .{ dir, (try sys.z(&zbuf, name)).ptr, flags, linux.STATX{ .TYPE = true, .INO = true }, &x });
+    return heldStat(x);
+}
+
+/// The `HeldStat` of a statx result. A mask that leaves out the type or
+/// the inode is `error.Unexpected`.
+fn heldStat(x: linux.Statx) sys.Error!HeldStat {
+    if (!x.mask.TYPE or !x.mask.INO) return error.Unexpected;
+    const mode: u32 = x.mode;
+    return .{
+        .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
+        .ino = x.ino,
+        .directory = mode & fsx.S.IFMT == fsx.S.IFDIR,
+        .link = mode & fsx.S.IFMT == fsx.S.IFLNK,
+    };
+}
+
+/// One open directory in the iterative listing. The buffer is this level's
+/// own 8 KiB getdents storage. The parent keeps its buffer while the child
+/// is listed.
+const WalkLevel = struct {
+    dir: linux.fd_t,
+    buf: []u8,
+    filled: usize,
+    off: usize,
+};
+
+/// A test build takes walk memory from the test allocator.
+/// A leak of that memory fails the test run.
+/// A build that is not a test uses the page allocator.
+const walk_allocator = if (builtin.is_test) std.testing.allocator else std.heap.page_allocator;
+
+fn pushLevel(levels: *std.ArrayList(WalkLevel), dir: linux.fd_t) void {
+    const buf = walk_allocator.alloc(u8, 8192) catch {
+        sys.close(dir);
+        oom();
+    };
+    levels.append(walk_allocator, .{ .dir = dir, .buf = buf, .filled = 0, .off = 0 }) catch {
+        walk_allocator.free(buf);
+        sys.close(dir);
+        oom();
+    };
+}
+
+fn releaseLevels(levels: *std.ArrayList(WalkLevel)) void {
+    var i = levels.items.len;
+    while (i > 0) {
+        i -= 1;
+        sys.close(levels.items[i].dir);
+        walk_allocator.free(levels.items[i].buf);
+    }
+    levels.clearRetainingCapacity();
+}
+
+fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux.fd_t {
+    if (depth >= sys.path_max) {
+        sys.close(dir);
+        return error.NameTooLong;
+    }
+    var levels: std.ArrayList(WalkLevel) = .empty;
+    defer levels.deinit(walk_allocator);
+    pushLevel(&levels, dir);
+    while (levels.items.len != 0) {
+        const index = levels.items.len - 1;
+        if (levels.items[index].off == levels.items[index].filled) {
+            const n = sys.call(linux.getdents64, .{ levels.items[index].dir, levels.items[index].buf.ptr, @as(c_uint, @intCast(levels.items[index].buf.len)) }) catch |err| {
+                releaseLevels(&levels);
+                return err;
+            };
+            if (n == 0) {
+                sys.close(levels.items[index].dir);
+                walk_allocator.free(levels.items[index].buf);
+                _ = levels.pop();
+                continue;
+            }
+            levels.items[index].filled = n;
+            levels.items[index].off = 0;
+        }
+        const dir_fd = levels.items[index].dir;
+        const rec = direntAt(levels.items[index].buf, levels.items[index].off, levels.items[index].filled) catch |err| {
+            releaseLevels(&levels);
+            return err;
+        };
+        levels.items[index].off = rec.next;
+        const name = rec.name;
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        if (rec.ino == ino) {
+            if (statNoAutomount(dir_fd, name)) |st| {
+                if (st.dev == dev and st.ino == ino and !st.directory) {
+                    const top = levels.pop() orelse unreachable;
+                    walk_allocator.free(top.buf);
+                    releaseLevels(&levels);
+                    return top.dir;
+                }
+            } else |err| if (!missing(err)) {
+                releaseLevels(&levels);
+                return err;
+            }
+        }
+        const kind = rec.type;
+        if (kind != linux.DT.DIR and kind != linux.DT.UNKNOWN) continue;
+        const st = statNoAutomount(dir_fd, name) catch |err| {
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (!st.directory or st.link or st.dev != dev) continue;
+        const child = sys.openat(dir_fd, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (depth + levels.items.len >= sys.path_max) {
+            sys.close(child);
+            releaseLevels(&levels);
+            return error.NameTooLong;
+        }
+        pushLevel(&levels, child);
+    }
+    return null;
+}
+
+/// True when `link` is a directory at `id` or inside it, or a file held in
+/// such a directory. Used when readlink(2) will not return the path. `root`
+/// is the tree `id` names.
+fn inside(id: Id, root: []const u8, link: []const u8) sys.Error!bool {
+    const fd = try sys.openat(fsx.cwd, link, .{ .PATH = true }, 0);
+    const st = fsx.fstat(fd) catch |err| {
+        sys.close(fd);
+        return err;
+    };
+    if (st.isDir()) return insideDir(id, fd);
+    if (sys.openat(fd, "..", .{ .PATH = true, .DIRECTORY = true }, 0)) |parent| {
+        sys.close(fd);
+        return insideDir(id, parent);
+    } else |err| if (err != error.NotDir) {
+        sys.close(fd);
+        return err;
+    }
+    const dev = st.dev;
+    const ino = st.ino;
+    sys.close(fd);
+    if (dev != id.dev) return false;
+    const parent = (try holding(root, dev, ino)) orelse return false;
+    return insideDir(id, parent);
 }
 
 /// The numeric names in `directory`, ascending.
 fn numbers(a: Allocator, directory: []const u8) []const u64 {
-    const fd = fsx.openDir(fsx.cwd, directory, true) catch return &.{};
+    const fd = pathwalk.openDir(directory, true) catch return &.{};
     defer sys.close(fd);
     var found: std.ArrayList(u64) = .empty;
     var it = fsx.DirIter.init(a, fd) catch oom();
@@ -132,6 +437,7 @@ const Scan = struct {
     found: []?[]const u8,
     real: []const []const u8,
     held: []const ?Source,
+    ids: []const ?Id,
 
     fn note(s: *Scan, i: usize, comptime f: []const u8, args: anytype) void {
         if (s.found[i] == null) s.found[i] = s.a.print(f, args) catch oom();
@@ -151,12 +457,71 @@ const Scan = struct {
         const p = path orelse return;
         for (s.real, 0..) |r, i| if (within(p, r)) s.note(i, "pid {d} {s}", .{ pid, what });
     }
+
+    fn noteAll(s: *Scan, pid: u64, what: []const u8) void {
+        for (0..s.found.len) |i| s.note(i, "pid {d} {s}", .{ pid, what });
+    }
+
+    /// Filled buffer: keep a tree when the prefix starts with its path or its path starts with the prefix.
+    fn onFilled(s: *Scan, pid: u64, prefix: []const u8, what: []const u8) void {
+        if (overlongErrno()) |e| {
+            if (e != .NOENT and e != .SRCH) s.noteAll(pid, what);
+            return;
+        }
+        for (s.real, 0..) |r, i| {
+            if (std.mem.startsWith(u8, prefix, r) or std.mem.startsWith(u8, r, prefix))
+                s.note(i, "pid {d} {s}", .{ pid, what });
+        }
+    }
+
+    /// ENAMETOOLONG. A different device may be a mount inside the tree, so that tree is kept. Any error but a missing process or path keeps it too.
+    fn onTooLong(s: *Scan, pid: u64, link: []const u8, what: []const u8) void {
+        if (overlongErrno()) |e| {
+            if (e != .NOENT and e != .SRCH) s.noteAll(pid, what);
+            return;
+        }
+        const dev = linkDevice(link) catch |err| {
+            if (!missing(err)) s.noteAll(pid, what);
+            return;
+        };
+        for (s.ids, 0..) |id, i| {
+            if (s.found[i] != null) continue;
+            const held = id orelse {
+                s.note(i, "pid {d} {s}", .{ pid, what });
+                continue;
+            };
+            if (dev != held.dev) {
+                s.note(i, "pid {d} {s}", .{ pid, what });
+                continue;
+            }
+            if (inside(held, s.real[i], link)) |yes| {
+                if (yes) s.note(i, "pid {d} {s}", .{ pid, what });
+            } else |err| if (!missing(err)) s.note(i, "pid {d} {s}", .{ pid, what });
+        }
+    }
+
+    fn linkUses(s: *Scan, t: Allocator, pid: u64, link: []const u8, what: []const u8, limit: usize) void {
+        if (readlink(t, link, limit)) |got| {
+            // A filled buffer is a prefix. The inode walk runs only for a
+            // real ENAMETOOLONG, which returns no bytes. A null link is a
+            // read that failed for some other reason.
+            if (got) |link_path| {
+                if (link_path.filled) s.onFilled(pid, link_path.path, what) else s.uses(pid, link_path.path, what);
+            }
+        } else |err| switch (err) {
+            error.NameTooLong => s.onTooLong(pid, link, what),
+        }
+    }
 };
 
 /// For each tree, the first use of it this node shows, or null. `a` holds
 /// the answers; each process is read into an arena on `scratch`, reset
 /// before the next.
 pub fn users(a: Allocator, scratch: Allocator, trees: []const []const u8) []?[]const u8 {
+    return usersLimit(a, scratch, trees, sys.path_max);
+}
+
+fn usersLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit: usize) []?[]const u8 {
     const found = a.alloc(?[]const u8, trees.len) catch oom();
     @memset(found, null);
     if (trees.len == 0) return found;
@@ -169,7 +534,9 @@ pub fn users(a: Allocator, scratch: Allocator, trees: []const []const u8) []?[]c
     const table = mounts(a, own);
     const held = a.alloc(?Source, trees.len) catch oom();
     for (real, held) |r, *h| h.* = source(a, r, table);
-    var scan: Scan = .{ .a = a, .found = found, .real = real, .held = held };
+    const ids = a.alloc(?Id, trees.len) catch oom();
+    for (real, ids) |r, *id| id.* = identity(r);
+    var scan: Scan = .{ .a = a, .found = found, .real = real, .held = held, .ids = ids };
     for (table) |m| for (real, 0..) |r, i| {
         if (within(m.point, r)) {
             scan.note(i, "{s} is a mount point", .{m.point});
@@ -194,15 +561,269 @@ pub fn users(a: Allocator, scratch: Allocator, trees: []const []const u8) []?[]c
                 };
             }
         }
-        for (links) |l| scan.uses(pid, readlink(t, std.mem.concat(t, u8, &.{ base, l.name }) catch oom()), l.what);
+        for (links) |l| scan.linkUses(t, pid, std.mem.concat(t, u8, &.{ base, l.name }) catch oom(), l.what, limit);
         const fds = std.mem.concat(t, u8, &.{ base, "fd" }) catch oom();
         for (numbers(t, fds)) |fd| {
-            scan.uses(pid, readlink(t, t.print("{s}/{d}", .{ fds, fd }) catch oom()), "has a file open in it");
+            scan.linkUses(t, pid, t.print("{s}/{d}", .{ fds, fd }) catch oom(), "has a file open in it", limit);
         }
         var lines = std.mem.splitScalar(u8, readFile(t, std.mem.concat(t, u8, &.{ base, "maps" }) catch oom()) orelse "", '\n');
         while (lines.next()) |line| scan.uses(pid, mapped(line), "maps a file in it");
     }
     return found;
+}
+
+const dirent_name_at = @offsetOf(linux.dirent64, "name");
+
+fn putDirent(buf: []u8, at: usize, ino: u64, kind: u8, name: []const u8) usize {
+    const reclen = dirent_name_at + name.len + 1;
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[at..].ptr);
+    ent.ino = ino;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = kind;
+    const start = at + dirent_name_at;
+    @memcpy(buf[start..][0..name.len], name);
+    buf[start + name.len] = 0;
+    return at + reclen;
+}
+
+test "two directory records yield the name inside each one" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const second = putDirent(&buf, 0, 11, linux.DT.DIR, "ab");
+    const end = putDirent(&buf, second, 22, linux.DT.REG, "cdef");
+    const first = try direntAt(&buf, 0, end);
+    try std.testing.expectEqualStrings("ab", first.name);
+    try std.testing.expectEqual(@as(u64, 11), first.ino);
+    try std.testing.expectEqual(@as(u8, linux.DT.DIR), first.type);
+    try std.testing.expectEqual(second, first.next);
+    const next = try direntAt(&buf, first.next, end);
+    try std.testing.expectEqualStrings("cdef", next.name);
+    try std.testing.expectEqual(@as(u64, 22), next.ino);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), next.type);
+    try std.testing.expectEqual(end, next.next);
+}
+
+test "a directory name stops at the first NUL inside its record" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const end = putDirent(&buf, 0, 5, linux.DT.REG, "ab");
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    const reclen = end + 2;
+    ent.reclen = @intCast(reclen);
+    buf[end] = 'Z';
+    buf[end + 1] = 'Z';
+    buf[reclen] = 'Q';
+    buf[reclen + 1] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("ab", rec.name);
+    try std.testing.expect(@intFromPtr(rec.name.ptr) + rec.name.len <= @intFromPtr(&buf) + reclen);
+}
+
+test "a directory name with no NUL before the end of its record is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 'x');
+    const reclen: usize = dirent_name_at + 4;
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    ent.ino = 9;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = linux.DT.REG;
+    @memcpy(buf[dirent_name_at..][0..4], "abcd");
+    buf[reclen] = 'e';
+    buf[reclen + 1] = 'f';
+    buf[reclen + 2] = 0;
+    const name_ptr: [*:0]const u8 = @ptrCast(buf[dirent_name_at..].ptr);
+    const spanned = std.mem.span(name_ptr);
+    try std.testing.expect(spanned.len > 4);
+    try std.testing.expect(dirent_name_at + spanned.len > reclen);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, reclen));
+}
+
+test "a zero length on the second directory record is an error" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const next = putDirent(&buf, 0, 1, linux.DT.REG, "a");
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[next..].ptr);
+    ent.ino = 2;
+    ent.off = 0;
+    ent.reclen = 0;
+    ent.type = linux.DT.DIR;
+    const n = next + dirent_name_at;
+    const first = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("a", first.name);
+    try std.testing.expectEqual(next, first.next);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, next, n));
+}
+
+test "a directory record whose length runs past the buffer is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const reclen = putDirent(&buf, 0, 4, linux.DT.DIR, "ab");
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, reclen - 1));
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, 4));
+}
+
+test "a directory record with no room for a NUL is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    ent.ino = 1;
+    ent.off = 0;
+    ent.reclen = @intCast(dirent_name_at);
+    ent.type = linux.DT.REG;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, buf.len));
+}
+
+fn putU64(buf: []u8, at: usize, v: u64) void {
+    var x = v;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        buf[at + i] = @truncate(x);
+        x >>= 8;
+    }
+}
+
+fn putU16(buf: []u8, at: usize, v: u16) void {
+    buf[at] = @truncate(v);
+    buf[at + 1] = @truncate(v >> 8);
+}
+
+fn putHeader(buf: []u8, at: usize, ino: u64, reclen: u16, typ: u8) void {
+    putU64(buf, at, ino);
+    putU64(buf, at + 8, 0);
+    putU16(buf, at + 16, reclen);
+    buf[at + 18] = typ;
+}
+
+test "a getdents64 record that ends on the last buffer byte keeps its name" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0xff);
+    const n: usize = 32;
+    putHeader(&buf, 0, 9, @intCast(n), linux.DT.REG);
+    buf[19] = 'f';
+    buf[20] = 'i';
+    buf[21] = 't';
+    buf[22] = 0;
+    const got = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("fit", got.name);
+    try std.testing.expectEqual(n, got.next);
+    try std.testing.expectEqual(@as(u64, 9), got.ino);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), got.type);
+}
+
+test "a getdents64 record shorter than its name field is an error" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0x22);
+    buf[buf.len - 1] = 0;
+    const n: usize = 40;
+    putHeader(&buf, 0, 11, 8, linux.DT.REG);
+    buf[19] = 'O';
+    buf[20] = 'U';
+    buf[21] = 'T';
+    buf[22] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory header that does not fit in the remaining bytes is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0);
+    putHeader(&buf, 0, 3, 24, linux.DT.REG);
+    buf[19] = 'h';
+    buf[20] = 'i';
+    buf[21] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, 4));
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, 18));
+}
+
+test "a later directory record whose length runs past the filled bytes is an error" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const off = putDirent(&buf, 0, 1, linux.DT.DIR, "ab");
+    const remain: usize = 24;
+    const n = off + remain;
+    const reclen: u16 = 40;
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[off..].ptr);
+    ent.ino = 2;
+    ent.off = 0;
+    ent.reclen = reclen;
+    ent.type = linux.DT.REG;
+    buf[off + dirent_name_at] = 'z';
+    buf[off + dirent_name_at + 1] = 0;
+    try std.testing.expect(off > 0);
+    try std.testing.expect(remain >= dirent_name_at);
+    try std.testing.expect(reclen > remain);
+    try std.testing.expect(reclen <= n);
+    const first = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("ab", first.name);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, off, n));
+}
+
+test "a directory record with no NUL inside it is an error when a NUL follows the record" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 'x');
+    const reclen: usize = dirent_name_at + 4;
+    const ent: *align(1) linux.dirent64 = @ptrCast(&buf);
+    ent.ino = 9;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = linux.DT.REG;
+    @memcpy(buf[dirent_name_at..][0..4], "abcd");
+    buf[reclen] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, reclen + 1));
+}
+
+test "a filled length past the allocation is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    _ = putDirent(&buf, 0, 1, linux.DT.REG, "ok");
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, buf.len + 8));
+}
+
+test "a record offset past the filled bytes is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 40, 10));
+}
+
+test "a directory tail shorter than the header at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(null, 2 * page_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    // Read through a volatile pointer: with a known tail length, ReleaseSafe
+    // folds the length checks and drops the load that should hit the guard page.
+    var tail_len: usize = 10;
+    const tail = page.len - @as(*volatile usize, &tail_len).*;
+    const start = tail - (dirent_name_at + 5);
+    try std.testing.expectEqual(tail, putDirent(page, start, 3, linux.DT.REG, "abcd"));
+    const rec = try direntAt(page, start, page.len);
+    try std.testing.expectEqualStrings("abcd", rec.name);
+    try std.testing.expectEqual(tail, rec.next);
+    try std.testing.expectError(error.Unexpected, direntAt(page, tail, page.len));
+}
+
+fn statxOf(mask: linux.STATX, mode: u16) linux.Statx {
+    var x = std.mem.zeroes(linux.Statx);
+    x.mask = mask;
+    x.mode = mode;
+    x.ino = 7;
+    x.dev_major = 8;
+    x.dev_minor = 3;
+    return x;
+}
+
+test "a statx mask without the type or the inode is an error" {
+    const mode: u16 = @intCast(fsx.S.IFDIR | 0o755);
+    try std.testing.expectError(error.Unexpected, heldStat(statxOf(.{ .INO = true, .MODE = true, .SIZE = true }, mode)));
+    try std.testing.expectError(error.Unexpected, heldStat(statxOf(.{ .TYPE = true, .MODE = true, .SIZE = true }, mode)));
+    const st = try heldStat(statxOf(.{ .TYPE = true, .INO = true, .MODE = true, .SIZE = true, .MNT_ID = true }, mode));
+    try std.testing.expectEqual(@as(u64, 8) << 32 | 3, st.dev);
+    try std.testing.expectEqual(@as(u64, 7), st.ino);
+    try std.testing.expect(st.directory);
+    try std.testing.expect(!st.link);
 }
 
 test "mountinfo fields are unescaped and a tree's path on its device follows the mount that holds it" {
@@ -236,4 +857,972 @@ test "a maps line names the file after its first five fields" {
     try std.testing.expectEqualStrings("[heap]", mapped("5600-5601 rw-p 00000000 00:00 0  [heap]").?);
     try std.testing.expect(mapped("7f00-7f01 r--p 00000000 00:00 0   ") == null);
     try std.testing.expect(mapped("") == null);
+}
+
+/// Python, whose working directory is inside the tree and too long for
+/// readlink(2). A shell's `cd` refuses that path. It writes "ready" and waits.
+const long_cwd_script =
+    \\import errno, os, sys, time
+    \\os.chdir(sys.argv[1])
+    \\name = "d" * 180
+    \\for _ in range(25):
+    \\    os.mkdir(name)
+    \\    os.chdir(name)
+    \\try:
+    \\    os.readlink("/proc/self/cwd")
+    \\except OSError as err:
+    \\    if err.errno != errno.ENAMETOOLONG:
+    \\        raise
+    \\else:
+    \\    sys.exit(2)
+    \\sys.stdout.write("ready\n")
+    \\sys.stdout.flush()
+    \\time.sleep(60)
+;
+
+fn holdLongCwd(tree: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    _ = linux.dup2(wr, 1);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    const argv = [_:null]?[*:0]const u8{ "python3", "-c", long_cwd_script, tree };
+    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
+    _ = linux.execve("/usr/bin/python3", &argv, &envp);
+    linux.exit_group(127);
+}
+
+/// Python opens a regular file under the first tree and execs a binary under
+/// the second, both longer than one page, then leaves the working directory
+/// at `/`. `sys.argv[3]` is the execveat syscall number. It writes "ready"
+/// before the exec.
+const long_file_script =
+    \\import ctypes, errno, os, shutil, sys
+    \\nr = int(sys.argv[3])
+    \\name = "d" * 180
+    \\def deep(root):
+    \\    os.chdir(root)
+    \\    for _ in range(25):
+    \\        os.mkdir(name)
+    \\        os.chdir(name)
+    \\    try:
+    \\        os.readlink("/proc/self/cwd")
+    \\    except OSError as err:
+    \\        if err.errno != errno.ENAMETOOLONG:
+    \\            raise
+    \\    else:
+    \\        sys.exit(2)
+    \\deep(sys.argv[1])
+    \\fd = os.open("held", os.O_CREAT | os.O_RDWR, 0o644)
+    \\os.set_inheritable(fd, True)
+    \\os.write(fd, b"x")
+    \\deep(sys.argv[2])
+    \\shutil.copy("/bin/sleep", "heldbin")
+    \\os.chmod("heldbin", 0o755)
+    \\binfd = os.open("heldbin", os.O_PATH | os.O_CLOEXEC)
+    \\os.chdir("/")
+    \\try:
+    \\    os.readlink("/proc/self/fd/%d" % fd)
+    \\except OSError as err:
+    \\    if err.errno != errno.ENAMETOOLONG:
+    \\        raise
+    \\else:
+    \\    sys.exit(3)
+    \\if os.readlink("/proc/self/cwd") != "/":
+    \\    sys.exit(4)
+    \\sys.stdout.write("ready\n")
+    \\sys.stdout.flush()
+    \\libc = ctypes.CDLL(None, use_errno=True)
+    \\libc.syscall.restype = ctypes.c_long
+    \\argv = (ctypes.c_char_p * 3)(b"heldbin", b"60", None)
+    \\envp = (ctypes.c_char_p * 2)(b"PATH=/usr/bin:/bin", None)
+    \\libc.syscall(nr, binfd, b"", argv, envp, 0x1000)
+    \\sys.exit(127)
+;
+
+fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, nr: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    _ = linux.dup2(wr, 1);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    const argv = [_:null]?[*:0]const u8{ "python3", "-c", long_file_script, file_tree, exe_tree, nr };
+    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
+    _ = linux.execve("/usr/bin/python3", &argv, &envp);
+    linux.exit_group(127);
+}
+
+fn procLinkTooLong(pid: linux.pid_t, what: []const u8) bool {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/{s}", .{ pid, what }) catch return false;
+    var zb: [sys.path_max:0]u8 = undefined;
+    var storage: [8]u8 = undefined;
+    const z = sys.z(&zb, path) catch return false;
+    _ = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &storage, storage.len }) catch |err| switch (err) {
+        error.NameTooLong => return true,
+        else => return false,
+    };
+    return false;
+}
+
+test "a working directory longer than one memory page still marks its tree in use" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-long-");
+    const other = try fsx.mkdtemp(gpa, "/tmp", "inuse-free-");
+    var child: linux.pid_t = 0;
+    defer {
+        if (child > 0) {
+            _ = linux.kill(child, .KILL);
+            var st: i32 = 0;
+            _ = sys.call(linux.waitpid, .{ child, &st, @as(u32, 0) }) catch {};
+        }
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        fsx.deleteTree(gpa, fsx.cwd, other) catch {};
+        gpa.free(tree);
+        gpa.free(other);
+    }
+    var ends: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
+    defer sys.close(ends[0]);
+    defer sys.close(ends[1]);
+    var tree_z: [sys.path_max:0]u8 = undefined;
+    const raw = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
+    if (raw == 0) holdLongCwd((try sys.z(&tree_z, tree)).ptr, ends[1], ends[0]);
+    child = @intCast(raw);
+    sys.close(ends[1]);
+    ends[1] = -1;
+    var got: [6]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const k = try sys.read(ends[0], got[n..]);
+        if (k == 0) return error.TestUnexpectedResult;
+        n += k;
+    }
+    try std.testing.expectEqualStrings("ready\n", &got);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const found = users(arena.allocator(), arena.allocator(), &.{ tree, other });
+    const why = found[0] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, why, "working directory") != null);
+    try std.testing.expect(found[1] == null);
+}
+
+test "an open file and an executable longer than one memory page still mark their trees in use" {
+    const gpa = std.testing.allocator;
+    const file_tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-held-");
+    const exe_tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-exe-");
+    const other = try fsx.mkdtemp(gpa, "/tmp", "inuse-none-");
+    var child: linux.pid_t = 0;
+    defer {
+        if (child > 0) {
+            _ = linux.kill(child, .KILL);
+            var st: i32 = 0;
+            _ = sys.call(linux.waitpid, .{ child, &st, @as(u32, 0) }) catch {};
+        }
+        fsx.deleteTree(gpa, fsx.cwd, file_tree) catch {};
+        fsx.deleteTree(gpa, fsx.cwd, exe_tree) catch {};
+        fsx.deleteTree(gpa, fsx.cwd, other) catch {};
+        gpa.free(file_tree);
+        gpa.free(exe_tree);
+        gpa.free(other);
+    }
+    var ends: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
+    defer sys.close(ends[0]);
+    defer sys.close(ends[1]);
+    var nr_buf: [16]u8 = undefined;
+    const nr = std.mem.printSentinel(&nr_buf, "{d}", .{@backingInt(linux.SYS.execveat)}, 0) catch unreachable;
+    var file_z: [sys.path_max:0]u8 = undefined;
+    var exe_z: [sys.path_max:0]u8 = undefined;
+    const raw = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
+    if (raw == 0) holdLongFile((try sys.z(&file_z, file_tree)).ptr, (try sys.z(&exe_z, exe_tree)).ptr, nr.ptr, ends[1], ends[0]);
+    child = @intCast(raw);
+    sys.close(ends[1]);
+    ends[1] = -1;
+    var got: [6]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const k = try sys.read(ends[0], got[n..]);
+        if (k == 0) return error.TestUnexpectedResult;
+        n += k;
+    }
+    try std.testing.expectEqualStrings("ready\n", &got);
+    // The working directory is already `/`. Wait until the exec'd binary's
+    // path is the long one, so the scan is not looking at Python.
+    var spins: usize = 0;
+    while (!procLinkTooLong(child, "exe")) : (spins += 1) {
+        var st: i32 = 0;
+        const wr = try sys.call(linux.waitpid, .{ child, &st, linux.W.NOHANG });
+        if (wr != 0) return error.TestUnexpectedResult;
+        if (spins == 1000000) return error.TestUnexpectedResult;
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const found = users(arena.allocator(), arena.allocator(), &.{ file_tree, exe_tree, other });
+    const file_why = found[0] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, file_why, "has a file open in it") != null);
+    const exe_why = found[1] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, exe_why, "runs a program in it") != null);
+    try std.testing.expect(found[2] == null);
+}
+
+test "a truncated path to an open file marks that tree and leaves another unused" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-file-");
+    const other = try fsx.mkdtemp(gpa, "/tmp", "inuse-idle-");
+    var leaf: [180]u8 = undefined;
+    @memset(&leaf, 'f');
+    const file = std.fmt.allocPrint(gpa, "{s}/{s}", .{ tree, &leaf }) catch oom();
+    var opened: ?linux.fd_t = null;
+    defer {
+        if (opened) |fd| sys.close(fd);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        fsx.deleteTree(gpa, fsx.cwd, other) catch {};
+        gpa.free(file);
+        gpa.free(tree);
+        gpa.free(other);
+    }
+    opened = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true }, 0o644);
+    // Shorter than the file, longer than the tree: readlink fills this
+    // buffer and the bytes still begin with the tree.
+    const limit: usize = 64;
+    try std.testing.expect(tree.len < limit and file.len > limit);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const found = usersLimit(arena.allocator(), arena.allocator(), &.{ tree, other }, limit);
+    const why = found[0] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, why, "has a file open in it") != null);
+    try std.testing.expect(found[1] == null);
+}
+
+/// Private tmpfs on argv[1], then an open file longer than one page. cwd is `/`.
+/// A refused user or mount namespace exits 77 before "ready": EPERM or EACCES
+/// from unshare, setgroups, uid_map, gid_map, or mount, and ENOSPC from
+/// unshare of a user namespace when that limit is zero. Any other setup
+/// error keeps its own status.
+const xdev_script =
+    \\import ctypes, errno, os, sys, time
+    \\c = ctypes.CDLL(None, use_errno=True)
+    \\u, g, m = sys.argv[2], sys.argv[3], sys.argv[1]
+    \\def denied(err):
+    \\    return err in (errno.EPERM, errno.EACCES)
+    \\def give_up(code):
+    \\    err = ctypes.get_errno()
+    \\    if denied(err) or (code == 2 and err == errno.ENOSPC):
+    \\        sys.exit(77)
+    \\    sys.exit(code)
+    \\def write_id(path, text):
+    \\    try:
+    \\        f = open(path, "w")
+    \\        f.write(text)
+    \\        f.close()
+    \\    except OSError as err:
+    \\        sys.exit(77 if denied(err.errno) else 8)
+    \\if c.unshare(0x10000000): give_up(2)
+    \\write_id("/proc/self/setgroups", "deny")
+    \\write_id("/proc/self/uid_map", "0 %s 1\n" % u)
+    \\write_id("/proc/self/gid_map", "0 %s 1\n" % g)
+    \\if c.unshare(0x20000): give_up(3)
+    \\if c.mount(b"none", b"/", None, 16384 | (1 << 18), None): give_up(4)
+    \\if c.mount(b"tmpfs", m.encode(), b"tmpfs", 0, None): give_up(5)
+    \\os.chdir(m)
+    \\n = "d" * 180
+    \\for _ in range(25):
+    \\    os.mkdir(n); os.chdir(n)
+    \\fd = os.open("held", os.O_CREAT | os.O_RDWR, 0o644)
+    \\os.chdir("/")
+    \\try: os.readlink("/proc/self/fd/%d" % fd)
+    \\except OSError as e:
+    \\    if e.errno != errno.ENAMETOOLONG: sys.exit(6)
+    \\else: sys.exit(6)
+    \\sys.stdout.write("ready\n"); sys.stdout.flush(); time.sleep(60)
+;
+
+/// Helper status when namespace setup was refused. Every other status fails.
+const xdev_refused: u8 = 77;
+
+fn exitedCode(pid: linux.pid_t) !?u8 {
+    var st: i32 = 0;
+    while (true) {
+        const wr = linux.waitpid(pid, &st, 0);
+        if (linux.errno(wr) == .INTR) continue;
+        if (linux.errno(wr) != .SUCCESS) return error.TestUnexpectedResult;
+        const bits: u32 = @bitCast(st);
+        if (!linux.W.IFEXITED(bits)) return null;
+        return linux.W.EXITSTATUS(bits);
+    }
+}
+
+fn holdXdev(mnt: [*:0]const u8, uid: [*:0]const u8, gid: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    _ = linux.dup2(wr, 1);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    const argv = [_:null]?[*:0]const u8{ "python3", "-c", xdev_script, mnt, uid, gid };
+    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
+    _ = linux.execve("/usr/bin/python3", &argv, &envp);
+    linux.exit_group(127);
+}
+
+fn makeDir(path: []const u8) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = try sys.z(&zb, path);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(z.ptr, 0o755)));
+}
+
+test "an overlong open file on a different device keeps the tree" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-xdev-");
+    var child: linux.pid_t = 0;
+    defer {
+        if (child > 0) {
+            _ = linux.kill(child, .KILL);
+            var st: i32 = 0;
+            _ = sys.call(linux.waitpid, .{ child, &st, @as(u32, 0) }) catch {};
+        }
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    var mnt_buf: [sys.path_max]u8 = undefined;
+    const mnt = std.fmt.bufPrint(&mnt_buf, "{s}/mnt", .{tree}) catch unreachable;
+    try makeDir(mnt);
+    var ends: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
+    defer sys.close(ends[0]);
+    defer sys.close(ends[1]);
+    var mnt_z: [sys.path_max:0]u8 = undefined;
+    var uid_buf: [32]u8 = undefined;
+    var gid_buf: [32]u8 = undefined;
+    const uid = std.mem.printSentinel(&uid_buf, "{d}", .{linux.getuid()}, 0) catch unreachable;
+    const gid = std.mem.printSentinel(&gid_buf, "{d}", .{linux.getgid()}, 0) catch unreachable;
+    const raw = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
+    if (raw == 0) holdXdev((try sys.z(&mnt_z, mnt)).ptr, uid.ptr, gid.ptr, ends[1], ends[0]);
+    child = @intCast(raw);
+    sys.close(ends[1]);
+    ends[1] = -1;
+    var got: [6]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const k = try sys.read(ends[0], got[n..]);
+        if (k == 0) {
+            const code = exitedCode(child) catch return error.TestUnexpectedResult;
+            child = 0;
+            if (code == xdev_refused) return error.SkipZigTest;
+            return error.TestUnexpectedResult;
+        }
+        n += k;
+    }
+    try std.testing.expectEqualStrings("ready\n", &got);
+    const tree_dev = (identity(tree) orelse return error.TestUnexpectedResult).dev;
+    var saw = false;
+    var fdn: u32 = 0;
+    while (fdn < 32) : (fdn += 1) {
+        var what: [32]u8 = undefined;
+        const w = std.fmt.bufPrint(&what, "fd/{d}", .{fdn}) catch continue;
+        if (!procLinkTooLong(child, w)) continue;
+        var path: [64]u8 = undefined;
+        const p = std.fmt.bufPrint(&path, "/proc/{d}/fd/{d}", .{ child, fdn }) catch continue;
+        const dev = linkDevice(p) catch continue;
+        try std.testing.expect(dev != tree_dev);
+        saw = true;
+        break;
+    }
+    try std.testing.expect(saw);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const found = users(arena.allocator(), arena.allocator(), &.{tree});
+    const why = found[0] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, why, "has a file open in it") != null);
+}
+
+test "a filled buffer cut inside a shorter neighbour's name keeps both trees" {
+    const gpa = std.testing.allocator;
+    const base = try fsx.mkdtemp(gpa, "/tmp", "inuse-cut-");
+    const short = try std.fmt.allocPrint(gpa, "{s}/abcd", .{base});
+    const long = try std.fmt.allocPrint(gpa, "{s}/abcdefgh", .{base});
+    const file = try std.fmt.allocPrint(gpa, "{s}/held", .{long});
+    var opened: ?linux.fd_t = null;
+    defer {
+        if (opened) |fd| sys.close(fd);
+        fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+        gpa.free(file);
+        gpa.free(long);
+        gpa.free(short);
+        gpa.free(base);
+    }
+    try makeDir(short);
+    try makeDir(long);
+    opened = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true }, 0o644);
+    // The limit ends on the third letter of "abcd", inside the shorter name.
+    const limit = short.len - 1;
+    try std.testing.expect(file.len > limit and long.len > limit);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const found = usersLimit(arena.allocator(), arena.allocator(), &.{ short, long }, limit);
+    const short_why = found[0] orelse return error.TestExpectedEqual;
+    const long_why = found[1] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, short_why, "has a file open in it") != null);
+    try std.testing.expect(std.mem.indexOf(u8, long_why, "has a file open in it") != null);
+}
+
+fn expectUse(why: ?[]const u8) !void {
+    const text = why orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, text, " in it") != null);
+}
+
+test "an error from the overlong check keeps the tree unless the process or path is gone" {
+    const gpa = std.testing.allocator;
+    const home = try fsx.mkdtemp(gpa, "/tmp", "inuse-err-");
+    const idle = try fsx.mkdtemp(gpa, "/tmp", "inuse-idle-");
+    const file = try std.fmt.allocPrint(gpa, "{s}/held", .{home});
+    var opened: ?linux.fd_t = null;
+    defer {
+        seam.errno = .SUCCESS;
+        if (opened) |fd| sys.close(fd);
+        fsx.deleteTree(gpa, fsx.cwd, home) catch {};
+        fsx.deleteTree(gpa, fsx.cwd, idle) catch {};
+        gpa.free(file);
+        gpa.free(home);
+        gpa.free(idle);
+    }
+    opened = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true }, 0o644);
+    const limit = file.len - 1;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = struct {
+        fn one(a_: Allocator, trees: []const []const u8, limit_: usize, err: linux.E) []?[]const u8 {
+            seam.errno = err;
+            return usersLimit(a_, a_, trees, limit_);
+        }
+    };
+    try expectUse((run.one(a, &.{idle}, limit, .ACCES))[0]);
+    _ = arena.reset(.retain_capacity);
+    try expectUse((run.one(a, &.{idle}, limit, .IO))[0]);
+    _ = arena.reset(.retain_capacity);
+    try std.testing.expect(run.one(a, &.{home}, limit, .NOENT)[0] == null);
+    _ = arena.reset(.retain_capacity);
+    try std.testing.expect(run.one(a, &.{home}, limit, .SRCH)[0] == null);
+}
+
+/// `levels` directories named "d" under `root`. The caller closes the result
+/// and still owns `root`.
+fn nestUnder(root: linux.fd_t, levels: usize) sys.Error!linux.fd_t {
+    var dir = root;
+    var owned = false;
+    errdefer if (owned) sys.close(dir);
+    for (0..levels) |_| {
+        _ = try sys.call(linux.mkdirat, .{ dir, @as([*:0]const u8, "d"), @as(linux.mode_t, 0o755) });
+        const sub = try sys.openat(dir, "d", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+        if (owned) sys.close(dir);
+        dir = sub;
+        owned = true;
+    }
+    return dir;
+}
+
+fn descend(root_path: []const u8, levels: usize) sys.Error!linux.fd_t {
+    var dir = try sys.openat(fsx.cwd, root_path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    errdefer sys.close(dir);
+    for (0..levels) |_| {
+        const sub = try sys.openat(dir, "d", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+        sys.close(dir);
+        dir = sub;
+    }
+    return dir;
+}
+
+fn removeNest(root_path: []const u8, levels: usize) void {
+    const id = identity(root_path) orelse return;
+    var dir = sys.openat(fsx.cwd, root_path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch return;
+    var i: usize = 0;
+    while (i < levels) : (i += 1) {
+        const sub = sys.openat(dir, "d", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch break;
+        sys.close(dir);
+        dir = sub;
+    }
+    _ = sys.unlinkat(dir, "held", 0) catch {};
+    while (true) {
+        const st = fsx.fstat(dir) catch {
+            sys.close(dir);
+            return;
+        };
+        if (st.dev == id.dev and st.ino == id.ino) {
+            sys.close(dir);
+            return;
+        }
+        const parent = sys.openat(dir, "..", .{ .DIRECTORY = true }, 0) catch {
+            sys.close(dir);
+            return;
+        };
+        _ = sys.unlinkat(parent, "d", linux.AT.REMOVEDIR) catch {};
+        sys.close(dir);
+        dir = parent;
+    }
+}
+
+fn holdDeepCwd(dir: linux.fd_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    if (linux.errno(linux.fchdir(dir)) != .SUCCESS) linux.exit_group(2);
+    _ = linux.close(dir);
+    if (linux.errno(linux.dup2(wr, 1)) != .SUCCESS) linux.exit_group(3);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    const msg = "ready\n";
+    if (linux.write(1, msg.ptr, msg.len) != msg.len) linux.exit_group(4);
+    var left: linux.timespec = .{ .sec = 60, .nsec = 0 };
+    while (left.sec != 0 or left.nsec != 0) {
+        var rem: linux.timespec = .{ .sec = 0, .nsec = 0 };
+        const rc = linux.nanosleep(&left, &rem);
+        if (linux.errno(rc) != .INTR) break;
+        left = rem;
+    }
+    linux.exit_group(0);
+}
+
+/// A path deeper than `path_max` components is scanned on its own thread.
+/// The directory walk keeps its frames on the heap.
+fn usersOnWideStack(a: Allocator, trees: []const []const u8) ![]?[]const u8 {
+    const Box = struct {
+        a: Allocator,
+        trees: []const []const u8,
+        found: []?[]const u8 = &.{},
+        fn go(b: *@This()) void {
+            b.found = users(b.a, b.a, b.trees);
+        }
+    };
+    var box: Box = .{ .a = a, .trees = trees };
+    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 * 1024 }, Box.go, .{&box});
+    thread.join();
+    return box.found;
+}
+
+fn expectSameDevice(pid: linux.pid_t, what: []const u8, tree: []const u8) !void {
+    const tree_dev = (identity(tree) orelse return error.TestUnexpectedResult).dev;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/proc/{d}/{s}", .{ pid, what });
+    try std.testing.expectEqual(tree_dev, try linkDevice(path));
+    try std.testing.expect(procLinkTooLong(pid, what));
+}
+
+test "a same-device path deeper than path_max components keeps the tree" {
+    const gpa = std.testing.allocator;
+    var lim: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &lim)));
+    const need: linux.rlim_t = sys.path_max + 1024;
+    if (lim.cur < need) {
+        try std.testing.expect(lim.max >= need);
+        lim.cur = need;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &lim)));
+    }
+    // One more component than either walk follows.
+    const levels: usize = sys.path_max + 1;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-deep-");
+    var file: ?linux.fd_t = null;
+    var deep_fd: ?linux.fd_t = null;
+    var child: linux.pid_t = 0;
+    defer {
+        if (file) |fd| sys.close(fd);
+        if (deep_fd) |fd| sys.close(fd);
+        if (child > 0) {
+            _ = linux.kill(child, .KILL);
+            var st: i32 = 0;
+            _ = sys.call(linux.waitpid, .{ child, &st, @as(u32, 0) }) catch {};
+        }
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    const deep = nestUnder(root, levels) catch |err| {
+        sys.close(root);
+        return err;
+    };
+    sys.close(root);
+    deep_fd = deep;
+    file = try sys.openat(deep, "held", .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true }, 0o644);
+    sys.close(deep);
+    deep_fd = null;
+
+    var what: [32]u8 = undefined;
+    const fd_what = try std.fmt.bufPrint(&what, "fd/{d}", .{file.?});
+    try expectSameDevice(linux.getpid(), fd_what, tree);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const file_found = try usersOnWideStack(arena.allocator(), &.{tree});
+    const file_why = file_found[0] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, file_why, "has a file open in it") != null);
+    sys.close(file.?);
+    file = null;
+
+    deep_fd = try descend(tree, levels);
+    var ends: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
+    defer sys.close(ends[0]);
+    defer sys.close(ends[1]);
+    const raw = linux.fork();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
+    if (raw == 0) holdDeepCwd(deep_fd.?, ends[1], ends[0]);
+    child = @intCast(raw);
+    sys.close(deep_fd.?);
+    deep_fd = null;
+    sys.close(ends[1]);
+    ends[1] = -1;
+    var got: [6]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const k = try sys.read(ends[0], got[n..]);
+        if (k == 0) return error.TestUnexpectedResult;
+        n += k;
+    }
+    try std.testing.expectEqualStrings("ready\n", &got);
+    try expectSameDevice(child, "cwd", tree);
+    _ = arena.reset(.retain_capacity);
+    const cwd_found = users(arena.allocator(), arena.allocator(), &.{tree});
+    const cwd_why = cwd_found[0] orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, cwd_why, "working directory") != null);
+}
+
+fn openFdCount() !usize {
+    const fd = try sys.openat(fsx.cwd, "/proc/self/fd", .{ .DIRECTORY = true }, 0);
+    defer sys.close(fd);
+    var buf: [8192]u8 = undefined;
+    var count: usize = 0;
+    while (true) {
+        const n = try sys.call(linux.getdents64, .{ fd, &buf, @as(c_uint, buf.len) });
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const rec = try direntAt(&buf, off, n);
+            off = rec.next;
+            if (rec.name.len == 0 or std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn raiseNofile(need: linux.rlim_t) !linux.rlimit {
+    var lim: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &lim)));
+    const saved = lim;
+    if (lim.cur < need) {
+        try std.testing.expect(lim.max >= need);
+        lim.cur = need;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &lim)));
+    }
+    return saved;
+}
+
+fn restoreNofile(saved: linux.rlimit) !void {
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &saved)));
+}
+
+fn createFile(dir: linux.fd_t, name: []const u8) !void {
+    const fd = try sys.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    sys.close(fd);
+}
+
+fn makeChain(path: []const u8, levels: usize) !void {
+    const root = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    errdefer sys.close(root);
+    const deep = try nestUnder(root, levels);
+    sys.close(deep);
+    sys.close(root);
+}
+
+/// The lowest free descriptor number, taken with an open and a close.
+fn lowestFreeFd(path: []const u8) !linux.fd_t {
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    sys.close(fd);
+    return fd;
+}
+
+/// A find returns the directory that lists the file and closes the rest of
+/// what it opened.
+fn expectListedDir(root_path: []const u8, file_dir: linux.fd_t, name: []const u8) !void {
+    const st = try statNoAutomount(file_dir, name);
+    const count_before = try openFdCount();
+    const free_before = try lowestFreeFd(root_path);
+    const found = (try holding(root_path, st.dev, st.ino)) orelse return error.TestExpectedEqual;
+    {
+        defer sys.close(found);
+        const got = try fsx.fstat(found);
+        const want = try fsx.fstat(file_dir);
+        try std.testing.expectEqual(want.dev, got.dev);
+        try std.testing.expectEqual(want.ino, got.ino);
+    }
+    try std.testing.expectEqual(free_before, try lowestFreeFd(root_path));
+    try std.testing.expectEqual(count_before, try openFdCount());
+}
+
+test "a held file in the root directory returns that directory" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-hold1-");
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(root);
+    const dev = (try fsx.fstat(root)).dev;
+    const absent = try holding(tree, dev, std.math.maxInt(u64));
+    try std.testing.expect(absent == null);
+    try createFile(root, "held");
+    try expectListedDir(tree, root, "held");
+}
+
+test "a held file fifty directories down returns the directory that lists it" {
+    const gpa = std.testing.allocator;
+    const levels: usize = 50;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-hold50-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    try makeChain(tree, levels);
+    const deep = try descend(tree, levels);
+    defer sys.close(deep);
+    try createFile(deep, "held");
+    try expectListedDir(tree, deep, "held");
+}
+
+test "a find fifty directories down closes its ancestors with a descriptor open above the count" {
+    const gpa = std.testing.allocator;
+    const levels: usize = 50;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-holdpad-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    // F_DUPFD_CLOEXEC takes the lowest free number at or above 64 and never replaces
+    // an open descriptor.
+    const pad = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    const high = sys.call(linux.fcntl, .{ pad, @as(i32, linux.F.DUPFD_CLOEXEC), @as(usize, 64) });
+    sys.close(pad);
+    const hi: linux.fd_t = @intCast(try high);
+    defer sys.close(hi);
+    try std.testing.expect(hi >= 64);
+    try makeChain(tree, levels);
+    const deep = try descend(tree, levels);
+    defer sys.close(deep);
+    try createFile(deep, "held");
+    try expectListedDir(tree, deep, "held");
+}
+
+test "a walk that reaches path_max returns NameTooLong and closes every descriptor" {
+    const gpa = std.testing.allocator;
+    const levels: usize = sys.path_max;
+    const saved = try raiseNofile(sys.path_max + 1024);
+    defer restoreNofile(saved) catch {};
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-namemax-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    try makeChain(tree, levels);
+    const dev = (identity(tree) orelse return error.TestUnexpectedResult).dev;
+    const before = try openFdCount();
+    try std.testing.expectError(error.NameTooLong, holding(tree, dev, std.math.maxInt(u64)));
+    const after = try openFdCount();
+    try std.testing.expectEqual(before, after);
+}
+
+test "an open that hits the descriptor limit returns that error and closes every descriptor" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-emfile-");
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(root);
+    _ = try sys.call(linux.mkdirat, .{ root, @as([*:0]const u8, "d"), @as(linux.mode_t, 0o755) });
+    const dev = (try fsx.fstat(root)).dev;
+    const before = try openFdCount();
+    var saved: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &saved)));
+    // RLIMIT_NOFILE bounds descriptor numbers, not the count of open
+    // descriptors. One descriptor numbered above the count, inherited or
+    // left after a close, leaves two free numbers under a limit taken from
+    // the count. The walk's root takes the probe's number, so the child
+    // open after it hits the limit.
+    const probe = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    sys.close(probe);
+    var tight = saved;
+    tight.cur = @intCast(probe + 1);
+    try std.testing.expect(tight.cur <= tight.max);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
+    defer restoreNofile(saved) catch {};
+    // The limit leaves exactly one free descriptor number.
+    // The root open takes it, and the child open fails.
+    const slot = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    try std.testing.expectEqual(probe, slot);
+    sys.close(slot);
+    if (holding(tree, dev, std.math.maxInt(u64))) |found| {
+        if (found) |fd| sys.close(fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        const errno_now = sys.last_errno;
+        try std.testing.expectEqual(error.Unexpected, err);
+        try std.testing.expectEqual(linux.E.MFILE, errno_now);
+    }
+    try restoreNofile(saved);
+    const after = try openFdCount();
+    try std.testing.expectEqual(before, after);
+}
+
+test "a malformed record fifty directories down returns Unexpected and closes every descriptor" {
+    const gpa = std.testing.allocator;
+    const saved = try raiseNofile(256);
+    defer restoreNofile(saved) catch {};
+    const short_path = try fsx.mkdtemp(gpa, "/tmp", "inuse-badshort-");
+    defer {
+        removeNest(short_path, 10);
+        fsx.deleteTree(gpa, fsx.cwd, short_path) catch {};
+        gpa.free(short_path);
+    }
+    const long_path = try fsx.mkdtemp(gpa, "/tmp", "inuse-badlong-");
+    defer {
+        removeNest(long_path, 50);
+        fsx.deleteTree(gpa, fsx.cwd, long_path) catch {};
+        gpa.free(long_path);
+    }
+    try makeChain(short_path, 10);
+    try makeChain(long_path, 50);
+    const short_dev = (identity(short_path) orelse return error.TestUnexpectedResult).dev;
+    const long_dev = (identity(long_path) orelse return error.TestUnexpectedResult).dev;
+
+    // A chain of L directories named "d" parses 3L + 2 records. The fault
+    // fires on parse 151, the first record of the directory at depth 50.
+    // Ten levels parse 32 records and still return null.
+    defer resetDirentFault();
+    const short_before = try openFdCount();
+    dirent_seen = 0;
+    dirent_fail_after = 150;
+    const short_found = try holding(short_path, short_dev, std.math.maxInt(u64));
+    resetDirentFault();
+    try std.testing.expect(short_found == null);
+    const short_after = try openFdCount();
+    try std.testing.expectEqual(short_before, short_after);
+
+    const long_before = try openFdCount();
+    dirent_seen = 0;
+    dirent_fail_after = 150;
+    if (holding(long_path, long_dev, std.math.maxInt(u64))) |found| {
+        resetDirentFault();
+        if (found) |fd| sys.close(fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        resetDirentFault();
+        try std.testing.expectEqual(error.Unexpected, err);
+    }
+    const long_after = try openFdCount();
+    try std.testing.expectEqual(long_before, long_after);
+}
+
+/// Copy of the first name getdents returns after `pivot`, not `.` or `..`.
+/// Opens `tree` fresh so filesystems like btrfs (which snapshot `last_index`
+/// at `opendir` time) list entries created after the caller opened `tree`.
+fn nameAfter(tree: []const u8, pivot: []const u8, out: []u8) !?[]const u8 {
+    const dir = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(dir);
+    var storage: [96][16]u8 = undefined;
+    var lens: [96]usize = undefined;
+    var count: usize = 0;
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = try sys.call(linux.getdents64, .{ dir, &buf, @as(c_uint, buf.len) });
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const rec = try direntAt(&buf, off, n);
+            off = rec.next;
+            if (rec.name.len == 0 or std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+            if (count >= storage.len or rec.name.len > storage[0].len) return error.TestUnexpectedResult;
+            @memcpy(storage[count][0..rec.name.len], rec.name);
+            lens[count] = rec.name.len;
+            count += 1;
+        }
+    }
+    const pivot_at: usize = for (0..count) |i| {
+        if (std.mem.eql(u8, storage[i][0..lens[i]], pivot)) break i;
+    } else return error.TestUnexpectedResult;
+    if (pivot_at + 1 >= count) return null;
+    const later = storage[pivot_at + 1][0..lens[pivot_at + 1]];
+    if (later.len > out.len) return error.TestUnexpectedResult;
+    @memcpy(out[0..later.len], later);
+    return out[0..later.len];
+}
+
+test "a file listed after a large subdirectory is still found" {
+    const gpa = std.testing.allocator;
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-after-");
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(root);
+    _ = try sys.call(linux.mkdirat, .{ root, @as([*:0]const u8, "sub"), @as(linux.mode_t, 0o755) });
+    const wide = try sys.openat(root, "sub", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(wide);
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var raw: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&raw, "f{d:0>4}", .{i});
+        try createFile(wide, name);
+    }
+    const wide_list = try sys.openat(root, "sub", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(wide_list);
+    var filled: [8192]u8 = undefined;
+    const filled_n = try sys.call(linux.getdents64, .{ wide_list, &filled, @as(c_uint, filled.len) });
+    // The kernel stops short of the buffer when the next record would not fit.
+    // Anything past the parent's own listing is enough to destroy a reused buffer.
+    try std.testing.expect(filled_n > 4096);
+    var extra: usize = 0;
+    while (extra < 24) : (extra += 1) {
+        var raw: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&raw, "p{d:0>2}", .{extra});
+        try createFile(root, name);
+    }
+    // ext4 dir_index returns entries in hash order. Add names until one
+    // follows the subdirectory in the same getdents buffer.
+    var chosen_buf: [16]u8 = undefined;
+    const chosen = while (extra < 80) {
+        if (try nameAfter(tree, "sub", &chosen_buf)) |name| break name;
+        var raw: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&raw, "q{d:0>2}", .{extra});
+        try createFile(root, name);
+        extra += 1;
+    } else return error.TestUnexpectedResult;
+    try expectListedDir(tree, root, chosen);
+}
+
+test "a directory chain a few thousand levels deep on a 64 KiB stack returns null" {
+    const gpa = std.testing.allocator;
+    const levels: usize = 3000;
+    const saved = try raiseNofile(levels + 1024);
+    defer restoreNofile(saved) catch {};
+    const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-deep64-");
+    defer {
+        removeNest(tree, levels);
+        fsx.deleteTree(gpa, fsx.cwd, tree) catch {};
+        gpa.free(tree);
+    }
+    try makeChain(tree, levels);
+    const dev = (identity(tree) orelse return error.TestUnexpectedResult).dev;
+    const Box = struct {
+        path: []const u8,
+        dev: u64,
+        result: sys.Error!?linux.fd_t = error.Unexpected,
+        fn go(b: *@This()) void {
+            b.result = holding(b.path, b.dev, std.math.maxInt(u64));
+        }
+    };
+    var box: Box = .{ .path = tree, .dev = dev };
+    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Box.go, .{&box});
+    thread.join();
+    const found = try box.result;
+    try std.testing.expect(found == null);
 }

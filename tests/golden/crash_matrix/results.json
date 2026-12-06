@@ -1782,6 +1782,75 @@
    ]
   ]
  },
+ "one module: rollback killed at journal.restoring:all/demo/1.lua.fsync": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "one module: rollback killed at journal.restoring:all/demo/1.lua.rename": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "one module: rollback killed at journal.restoring:all/demo/1.lua.write": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
  "one module: rollback killed at journal.rollback-swap:all/demo/1.lua.fsync": {
   "hidden": [
    ".1.r1"
@@ -3063,6 +3132,78 @@
   ],
   "prepare_runs": 1,
   "resume_rc": 2,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "prepare: rollback killed at journal.restoring:all/demo/1.lua.fsync": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "prepare_runs": 1,
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "prepare: rollback killed at journal.restoring:all/demo/1.lua.rename": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "prepare_runs": 1,
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "prepare: rollback killed at journal.restoring:all/demo/1.lua.write": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "prepare_runs": 1,
+  "resume_rc": null,
   "rollback_rc": 0,
   "state": [
    "rolled_back",
@@ -4732,6 +4873,102 @@
    "old\n"
   ],
   "resume_rc": 2,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "sealed: rollback killed at journal.restoring:all/demo/1.lua.fsync": {
+  "builds": 1,
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "live_modes": [
+   {
+    ".": "0o755",
+    "PAYLOAD": "0o644",
+    "easybuild": "0o755",
+    "easybuild/demo-1.eb": "0o644"
+   }
+  ],
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "sealed: rollback killed at journal.restoring:all/demo/1.lua.rename": {
+  "builds": 1,
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "live_modes": [
+   {
+    ".": "0o755",
+    "PAYLOAD": "0o644",
+    "easybuild": "0o755",
+    "easybuild/demo-1.eb": "0o644"
+   }
+  ],
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "sealed: rollback killed at journal.restoring:all/demo/1.lua.write": {
+  "builds": 1,
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "live_modes": [
+   {
+    ".": "0o755",
+    "PAYLOAD": "0o644",
+    "easybuild": "0o755",
+    "easybuild/demo-1.eb": "0o644"
+   }
+  ],
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
   "rollback_rc": 0,
   "state": [
    "rolled_back",
@@ -7877,6 +8114,174 @@
    ]
   ]
  },
+ "two modules: rollback killed at journal.restoring:all/app/1.lua.fsync": {
+  "hidden": [
+   ".1.r1",
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange",
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+   "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+  ],
+  "payloads": [
+   "old\n",
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored",
+    "restored"
+   ]
+  ]
+ },
+ "two modules: rollback killed at journal.restoring:all/app/1.lua.rename": {
+  "hidden": [
+   ".1.r1",
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange",
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+   "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+  ],
+  "payloads": [
+   "old\n",
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored",
+    "restored"
+   ]
+  ]
+ },
+ "two modules: rollback killed at journal.restoring:all/app/1.lua.write": {
+  "hidden": [
+   ".1.r1",
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange",
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+   "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+  ],
+  "payloads": [
+   "old\n",
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored",
+    "restored"
+   ]
+  ]
+ },
+ "two modules: rollback killed at journal.restoring:all/lib/1.lua.fsync": {
+  "hidden": [
+   ".1.r1",
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange",
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+   "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+  ],
+  "payloads": [
+   "old\n",
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored",
+    "restored"
+   ]
+  ]
+ },
+ "two modules: rollback killed at journal.restoring:all/lib/1.lua.rename": {
+  "hidden": [
+   ".1.r1",
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange",
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+   "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+  ],
+  "payloads": [
+   "old\n",
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored",
+    "restored"
+   ]
+  ]
+ },
+ "two modules: rollback killed at journal.restoring:all/lib/1.lua.write": {
+  "hidden": [
+   ".1.r1",
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange",
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+   "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+  ],
+  "payloads": [
+   "old\n",
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored",
+    "restored"
+   ]
+  ]
+ },
  "two modules: rollback killed at journal.rollback-swap:all/app/1.lua.fsync": {
   "hidden": [
    ".1.r1",
@@ -10299,6 +10704,75 @@
    "old\n"
   ],
   "resume_rc": 2,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "verify: rollback killed at journal.restoring:all/demo/1.lua.fsync": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "verify: rollback killed at journal.restoring:all/demo/1.lua.rename": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
+  "rollback_rc": 0,
+  "state": [
+   "rolled_back",
+   [
+    "restored"
+   ]
+  ]
+ },
+ "verify: rollback killed at journal.restoring:all/demo/1.lua.write": {
+  "hidden": [
+   ".1.r1"
+  ],
+  "kill": "killed",
+  "methods": [
+   "renameat2-exchange"
+  ],
+  "modules": [
+   "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+  ],
+  "payloads": [
+   "old\n"
+  ],
+  "resume_rc": null,
   "rollback_rc": 0,
   "state": [
    "rolled_back",

@@ -2804,16 +2804,16 @@
    },
    "trees": {
     "demo/.1.r1": null,
-    "demo/.1.r2": "r1",
-    "demo/.1.r3": "r2",
+    "demo/.1.r2": "r2",
+    "demo/.1.r3": "r1",
     "demo/1": "r3"
    }
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "modules": [
-    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n"
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n"
    ],
    "states": {
     "r1": [
@@ -2824,25 +2824,25 @@
      ]
     ],
     "r2": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored"
+      "published"
      ]
     ],
     "r3": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored"
+      "published"
      ]
     ]
    },
    "trees": {
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
-    "demo/.1.r3": "r3",
-    "demo/1": "r1"
+    "demo/.1.r3": "r1",
+    "demo/1": "r3"
    }
   },
   "published_modules": [
@@ -2955,15 +2955,15 @@
    "trees": {
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
-    "demo/.1.r3": "r1",
-    "demo/1": "r3"
+    "demo/.1.r3": "r3",
+    "demo/1": "r1"
    }
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "modules": [
-    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n"
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n"
    ],
    "states": {
     "r1": [
@@ -2974,17 +2974,17 @@
      ]
     ],
     "r2": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored"
+      "published"
      ]
     ],
     "r3": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored"
+      "published"
      ]
     ]
    },
@@ -3163,6 +3163,138 @@
   }
  },
  "one module: rollback fails at journal.restore:all/demo/1.lua.write": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored"
+    ]
+   ]
+  }
+ },
+ "one module: rollback fails at journal.restoring:all/demo/1.lua.fsync": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored"
+    ]
+   ]
+  }
+ },
+ "one module: rollback fails at journal.restoring:all/demo/1.lua.rename": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored"
+    ]
+   ]
+  }
+ },
+ "one module: rollback fails at journal.restoring:all/demo/1.lua.write": {
   "after": {
    "hidden": [
     ".1.r1"
@@ -3614,16 +3746,16 @@
     "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
-    "from-eb\n"
+    "old\n"
    ],
    "state": [
     "complete",
     [
-     "published"
+     "restoring"
     ]
    ]
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "hidden": [
@@ -3633,15 +3765,15 @@
     "renameat2-exchange"
    ],
    "modules": [
-    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
     "old\n"
    ],
    "state": [
-    "rolled_back",
+    "complete",
     [
-     "restored"
+     "restoring"
     ]
    ]
   }
@@ -3658,16 +3790,16 @@
     "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
-    "from-eb\n"
+    "old\n"
    ],
    "state": [
     "complete",
     [
-     "published"
+     "restoring"
     ]
    ]
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "hidden": [
@@ -3677,15 +3809,15 @@
     "renameat2-exchange"
    ],
    "modules": [
-    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
     "old\n"
    ],
    "state": [
-    "rolled_back",
+    "complete",
     [
-     "restored"
+     "restoring"
     ]
    ]
   }
@@ -5442,51 +5574,7 @@
     "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
    ],
    "payloads": [
-    "old\n"
-   ],
-   "state": [
-    "built",
-    [
-     "pending"
-    ]
-   ]
-  },
-  "failed_rc": 2,
-  "final": {
-   "hidden": [
-    ".1.r1"
-   ],
-   "methods": [
-    "renameat2-exchange"
-   ],
-   "modules": [
-    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
-   ],
-   "payloads": [
     "from-eb\n"
-   ],
-   "state": [
-    "complete",
-    [
-     "published"
-    ]
-   ]
-  },
-  "resume_rc": 0
- },
- "one module: run fails at swap:all/demo/1.lua.exchange.after and its restore record": {
-  "after": {
-   "hidden": [
-    ".1.r1"
-   ],
-   "methods": [
-    null
-   ],
-   "modules": [
-    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
-   ],
-   "payloads": [
-    "old\n"
    ],
    "state": [
     "publishing",
@@ -5501,22 +5589,66 @@
     ".1.r1"
    ],
    "methods": [
-    "renameat2-exchange"
+    null
    ],
    "modules": [
-    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
    ],
    "payloads": [
     "from-eb\n"
    ],
    "state": [
-    "complete",
+    "publishing",
     [
-     "published"
+     "pending"
     ]
    ]
   },
-  "resume_rc": 0
+  "resume_rc": 2
+ },
+ "one module: run fails at swap:all/demo/1.lua.exchange.after and its restore record": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    null
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "publishing",
+    [
+     "pending"
+    ]
+   ]
+  },
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    null
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "publishing",
+    [
+     "pending"
+    ]
+   ]
+  },
+  "resume_rc": 2
  },
  "one module: run fails at swap:all/demo/1.lua.exchange.before": {
   "after": {
@@ -7252,8 +7384,8 @@
    },
    "trees": {
     "app/.1.r1": null,
-    "app/.1.r2": "r1",
-    "app/.1.r3": "r2",
+    "app/.1.r2": "r2",
+    "app/.1.r3": "r1",
     "app/1": "r3",
     "lib/.1.r1": null,
     "lib/.1.r2": "r1",
@@ -7261,12 +7393,12 @@
     "lib/1": "r3"
    }
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "modules": [
-    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n",
-    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n"
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n"
    ],
    "states": {
     "r1": [
@@ -7278,31 +7410,31 @@
      ]
     ],
     "r2": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ],
     "r3": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ]
    },
    "trees": {
     "app/.1.r1": null,
     "app/.1.r2": "r2",
-    "app/.1.r3": "r3",
-    "app/1": "r1",
+    "app/.1.r3": "r1",
+    "app/1": "r3",
     "lib/.1.r1": null,
-    "lib/.1.r2": "r2",
-    "lib/.1.r3": "r3",
-    "lib/1": "r1"
+    "lib/.1.r2": "r1",
+    "lib/.1.r3": "r2",
+    "lib/1": "r3"
    }
   },
   "published_modules": [
@@ -7440,16 +7572,16 @@
     "app/.1.r3": "r3",
     "app/1": "r1",
     "lib/.1.r1": null,
-    "lib/.1.r2": "r1",
-    "lib/.1.r3": "r2",
+    "lib/.1.r2": "r2",
+    "lib/.1.r3": "r1",
     "lib/1": "r3"
    }
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "modules": [
-    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n",
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n",
     "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n"
    ],
    "states": {
@@ -7462,19 +7594,19 @@
      ]
     ],
     "r2": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ],
     "r3": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ]
    },
@@ -7485,8 +7617,8 @@
     "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r2",
-    "lib/.1.r3": "r3",
-    "lib/1": "r1"
+    "lib/.1.r3": "r1",
+    "lib/1": "r3"
    }
   },
   "published_modules": [
@@ -7621,20 +7753,20 @@
    "trees": {
     "app/.1.r1": null,
     "app/.1.r2": "r2",
-    "app/.1.r3": "r1",
-    "app/1": "r3",
+    "app/.1.r3": "r3",
+    "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r1",
     "lib/.1.r3": "r2",
     "lib/1": "r3"
    }
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "modules": [
-    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n",
-    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n"
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n"
    ],
    "states": {
     "r1": [
@@ -7646,19 +7778,19 @@
      ]
     ],
     "r2": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ],
     "r3": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ]
    },
@@ -7668,9 +7800,9 @@
     "app/.1.r3": "r3",
     "app/1": "r1",
     "lib/.1.r1": null,
-    "lib/.1.r2": "r2",
-    "lib/.1.r3": "r3",
-    "lib/1": "r1"
+    "lib/.1.r2": "r1",
+    "lib/.1.r3": "r2",
+    "lib/1": "r3"
    }
   },
   "published_modules": [
@@ -7809,15 +7941,15 @@
     "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r2",
-    "lib/.1.r3": "r1",
-    "lib/1": "r3"
+    "lib/.1.r3": "r3",
+    "lib/1": "r1"
    }
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "modules": [
-    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n",
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r3\n",
     "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n-- r1\n"
    ],
    "states": {
@@ -7830,19 +7962,19 @@
      ]
     ],
     "r2": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ],
     "r3": [
-     "rolled_back",
+     "rolling_back",
      "r1",
      [
-      "restored",
-      "restored"
+      "published",
+      "published"
      ]
     ]
    },
@@ -8225,6 +8357,330 @@
   }
  },
  "two modules: rollback fails at journal.restore:all/lib/1.lua.write": {
+  "after": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n",
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published",
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+   ],
+   "payloads": [
+    "old\n",
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored",
+     "restored"
+    ]
+   ]
+  }
+ },
+ "two modules: rollback fails at journal.restoring:all/app/1.lua.fsync": {
+  "after": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n",
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published",
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+   ],
+   "payloads": [
+    "old\n",
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored",
+     "restored"
+    ]
+   ]
+  }
+ },
+ "two modules: rollback fails at journal.restoring:all/app/1.lua.rename": {
+  "after": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n",
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published",
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+   ],
+   "payloads": [
+    "old\n",
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored",
+     "restored"
+    ]
+   ]
+  }
+ },
+ "two modules: rollback fails at journal.restoring:all/app/1.lua.write": {
+  "after": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n",
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published",
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+   ],
+   "payloads": [
+    "old\n",
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored",
+     "restored"
+    ]
+   ]
+  }
+ },
+ "two modules: rollback fails at journal.restoring:all/lib/1.lua.fsync": {
+  "after": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n",
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published",
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+   ],
+   "payloads": [
+    "old\n",
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored",
+     "restored"
+    ]
+   ]
+  }
+ },
+ "two modules: rollback fails at journal.restoring:all/lib/1.lua.rename": {
+  "after": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n",
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published",
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1",
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange",
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+   ],
+   "payloads": [
+    "old\n",
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored",
+     "restored"
+    ]
+   ]
+  }
+ },
+ "two modules: rollback fails at journal.restoring:all/lib/1.lua.write": {
   "after": {
    "hidden": [
     ".1.r1",
@@ -9103,18 +9559,18 @@
     "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
-    "from-eb\n",
-    "from-eb\n"
+    "old\n",
+    "old\n"
    ],
    "state": [
     "complete",
     [
-     "published",
-     "published"
+     "restoring",
+     "restoring"
     ]
    ]
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "hidden": [
@@ -9126,18 +9582,18 @@
     "renameat2-exchange"
    ],
    "modules": [
-    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
-    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
     "old\n",
     "old\n"
    ],
    "state": [
-    "rolled_back",
+    "complete",
     [
-     "restored",
-     "restored"
+     "restoring",
+     "restoring"
     ]
    ]
   }
@@ -9211,18 +9667,18 @@
     "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
-    "from-eb\n",
+    "old\n",
     "from-eb\n"
    ],
    "state": [
     "complete",
     [
      "published",
-     "published"
+     "restoring"
     ]
    ]
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "hidden": [
@@ -9234,18 +9690,18 @@
     "renameat2-exchange"
    ],
    "modules": [
-    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
-    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
+    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
+    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
     "old\n",
-    "old\n"
+    "from-eb\n"
    ],
    "state": [
-    "rolled_back",
+    "complete",
     [
-     "restored",
-     "restored"
+     "published",
+     "restoring"
     ]
    ]
   }
@@ -12445,10 +12901,10 @@
    ],
    "payloads": [
     "old\n",
-    "old\n"
+    "from-eb\n"
    ],
    "state": [
-    "built",
+    "publishing",
     [
      "pending",
      "pending"
@@ -12462,26 +12918,26 @@
     ".1.r1"
    ],
    "methods": [
-    "renameat2-exchange",
-    "renameat2-exchange"
+    null,
+    null
    ],
    "modules": [
-    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
-    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
    ],
    "payloads": [
-    "from-eb\n",
+    "old\n",
     "from-eb\n"
    ],
    "state": [
-    "complete",
+    "publishing",
     [
-     "published",
-     "published"
+     "pending",
+     "pending"
     ]
    ]
   },
-  "resume_rc": 0
+  "resume_rc": 2
  },
  "two modules: run fails at swap:all/app/1.lua.exchange.before": {
   "after": {
@@ -12544,7 +13000,7 @@
     ".1.r1"
    ],
    "methods": [
-    null,
+    "renameat2-exchange",
     null
    ],
    "modules": [
@@ -12552,13 +13008,13 @@
     "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
    ],
    "payloads": [
-    "old\n",
-    "old\n"
+    "from-eb\n",
+    "from-eb\n"
    ],
    "state": [
-    "built",
+    "publishing",
     [
-     "pending",
+     "swapped",
      "pending"
     ]
    ]
@@ -12571,25 +13027,25 @@
    ],
    "methods": [
     "renameat2-exchange",
-    "renameat2-exchange"
+    null
    ],
    "modules": [
-    "local root = \"W/software/lib/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n",
-    "local root = \"W/software/app/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+    "local root = \"W/software/lib/1\"\nsetenv(\"EBROOTLIB\", root)\n",
+    "local root = \"W/software/app/1\"\nsetenv(\"EBROOTAPP\", root)\n"
    ],
    "payloads": [
     "from-eb\n",
     "from-eb\n"
    ],
    "state": [
-    "complete",
+    "publishing",
     [
-     "published",
-     "published"
+     "swapped",
+     "pending"
     ]
    ]
   },
-  "resume_rc": 0
+  "resume_rc": 2
  },
  "two modules: run fails at swap:all/lib/1.lua.exchange.before": {
   "after": {
@@ -12734,6 +13190,138 @@
   }
  },
  "verify: rollback fails at journal.restore:all/demo/1.lua.write": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored"
+    ]
+   ]
+  }
+ },
+ "verify: rollback fails at journal.restoring:all/demo/1.lua.fsync": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored"
+    ]
+   ]
+  }
+ },
+ "verify: rollback fails at journal.restoring:all/demo/1.lua.rename": {
+  "after": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+   ],
+   "payloads": [
+    "from-eb\n"
+   ],
+   "state": [
+    "complete",
+    [
+     "published"
+    ]
+   ]
+  },
+  "again_rc": 0,
+  "failed_rc": 2,
+  "final": {
+   "hidden": [
+    ".1.r1"
+   ],
+   "methods": [
+    "renameat2-exchange"
+   ],
+   "modules": [
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+   ],
+   "payloads": [
+    "old\n"
+   ],
+   "state": [
+    "rolled_back",
+    [
+     "restored"
+    ]
+   ]
+  }
+ },
+ "verify: rollback fails at journal.restoring:all/demo/1.lua.write": {
   "after": {
    "hidden": [
     ".1.r1"
@@ -13185,16 +13773,16 @@
     "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
-    "from-eb\n"
+    "old\n"
    ],
    "state": [
     "complete",
     [
-     "published"
+     "restoring"
     ]
    ]
   },
-  "again_rc": 0,
+  "again_rc": 2,
   "failed_rc": 2,
   "final": {
    "hidden": [
@@ -13204,15 +13792,15 @@
     "renameat2-exchange"
    ],
    "modules": [
-    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
+    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
    ],
    "payloads": [
     "old\n"
    ],
    "state": [
-    "rolled_back",
+    "complete",
     [
-     "restored"
+     "restoring"
     ]
    ]
   }
@@ -15095,10 +15683,10 @@
     "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
    ],
    "payloads": [
-    "old\n"
+    "from-eb\n"
    ],
    "state": [
-    "built",
+    "publishing",
     [
      "pending"
     ]
@@ -15110,22 +15698,22 @@
     ".1.r1"
    ],
    "methods": [
-    "renameat2-exchange"
+    null
    ],
    "modules": [
-    "local root = \"W/software/demo/1\"\nconflict(\"demo\")\nsetenv(\"EBROOTDEMO\", root)\nsetenv(\"EBVERSIONDEMO\", \"1\")\n"
+    "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n"
    ],
    "payloads": [
     "from-eb\n"
    ],
    "state": [
-    "complete",
+    "publishing",
     [
-     "published"
+     "pending"
     ]
    ]
   },
-  "resume_rc": 0
+  "resume_rc": 2
  },
  "verify: run fails at swap:all/demo/1.lua.exchange.before": {
   "after": {

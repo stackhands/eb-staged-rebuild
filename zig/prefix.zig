@@ -5,11 +5,15 @@
 //! keeps an ELF string table's following entries where they are. The bytes
 //! are published by renaming a finished temporary file, so a crash does not
 //! tear the original, a symbolic link is not followed, and a file that is
-//! not owner-writable is not chmod'd. A later rewrite finishes a replacement
+//! not owner-writable is not chmod'd. A directory that is not owner-writable
+//! is made so for the rewrite, and its access list is written back after the
+//! mode. A later rewrite finishes a replacement
 //! left in `.<inode>.ebsr-ready` and drops `.ebsr-link` and `.ebsr-symlink`
 //! temporaries, so a killed hard-link publish can be repeated. The completion
 //! stamp is left alone.
 const std = @import("std");
+const pathwalk = @import("pathwalk.zig");
+const dirseal = @import("dirseal.zig");
 const linux = std.os.linux;
 const common = @import("zig_common");
 const main_mod = @import("main.zig");
@@ -125,37 +129,63 @@ const max_bytes: usize = 1 << 30;
 
 const Window = struct {
     fd: fsx.fd_t,
-    mode: u32,
-    sealed: bool,
+    parent: sys.fd_t = -1,
+    ticket: ?dirseal.Ticket = null,
+    a: Allocator,
 
-    fn close(self: Window) void {
-        if (self.sealed) _ = atomic.ops.fchmod(self.fd, self.mode);
-        sys.close(self.fd);
+    fn abandon(self: *Window) void {
+        if (self.ticket) |*t| t.deinit();
+        self.ticket = null;
+        if (self.fd >= 0) sys.close(self.fd);
+        self.fd = -1;
+        if (self.parent >= 0) sys.close(self.parent);
+        self.parent = -1;
+    }
+
+    /// Restore a sealed directory's mode and access list, flush it, and
+    /// close it. An unsealed directory is only closed.
+    fn finish(self: *Window, directory: []const u8, why: *[]const u8) Error!void {
+        if (self.ticket) |*t| {
+            dirseal.commit(self.a, self.fd, self.parent, t, directory, why) catch |err| {
+                self.abandon();
+                return err;
+            };
+            self.ticket = null;
+        }
+        self.abandon();
     }
 };
 
-fn openWritable(a: Allocator, directory: []const u8, why: *[]const u8) Error!Window {
-    const fd = sys.openat(fsx.cwd, directory, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return fail(a, why, err, directory);
-    const info = fsx.fstat(fd) catch |err| {
+fn openParent(directory: []const u8) !struct { fd: sys.fd_t, name: []const u8 } {
+    if (directory.len == 0 or std.mem.eql(u8, directory, "/")) return error.InvalidArgument;
+    const slash = std.mem.lastIndexOfScalar(u8, directory, '/') orelse return error.InvalidArgument;
+    const parent = if (slash == 0) "/" else directory[0..slash];
+    const name = directory[slash + 1 ..];
+    if (name.len == 0) return error.InvalidArgument;
+    return .{ .fd = try pathwalk.openDir(parent, false), .name = name };
+}
+
+fn openWritable(a: Allocator, anchor: Anchor, directory: []const u8, why: *[]const u8) Error!Window {
+    const fd = openAnchored(anchor, directory, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return fail(a, why, err, directory);
+    const parent = openParent(directory) catch |err| {
         sys.close(fd);
         return fail(a, why, err, directory);
     };
-    const mode = info.perm();
-    const sealed = mode & 0o200 == 0;
-    if (sealed) {
-        const rc = atomic.ops.fchmod(fd, mode | 0o300);
-        const failed = linux.errno(rc);
-        if (failed != .SUCCESS) {
-            sys.close(fd);
-            why.* = main_mod.errnoPath(a, failed, directory);
-            return error.Refused;
-        }
+    const ticket = dirseal.arm(a, fd, parent.fd, parent.name, directory, why) catch |err| {
+        sys.close(fd);
+        sys.close(parent.fd);
+        return err;
+    };
+    if (ticket == null) {
+        sys.close(parent.fd);
+        return .{ .fd = fd, .a = a };
     }
-    return .{ .fd = fd, .mode = mode, .sealed = sealed };
+    return .{ .fd = fd, .parent = parent.fd, .ticket = ticket, .a = a };
 }
 
-fn zpath(buf: *[sys.path_max:0]u8, path: []const u8) ![:0]const u8 {
-    return sys.z(buf, path);
+fn heldDirectory(defer_dir: ?[]const u8, parent: []const u8) bool {
+    const held = defer_dir orelse return false;
+    return std.mem.eql(u8, held, parent);
 }
 
 fn fail(a: Allocator, why: *[]const u8, err: anyerror, path: []const u8) Error {
@@ -166,9 +196,25 @@ fn fail(a: Allocator, why: *[]const u8, err: anyerror, path: []const u8) Error {
 fn readlinkExact(a: Allocator, path: []const u8) ![]u8 {
     var zb: [sys.path_max:0]u8 = undefined;
     var buf: [sys.path_max]u8 = undefined;
-    const n = try sys.call(linux.readlinkat, .{ linux.AT.FDCWD, (try zpath(&zb, path)).ptr, &buf, buf.len });
+    const n = try sys.call(linux.readlinkat, .{ linux.AT.FDCWD, (try sys.z(&zb, path)).ptr, &buf, buf.len });
     if (n == buf.len) return error.NameTooLong;
     return a.dupe(u8, buf[0..n]);
+}
+
+fn metadataFromFd(a: Allocator, fd: sys.fd_t, path: []const u8, why: *atomic.Why) atomic.Error!atomic.Metadata {
+    const info = try fsx.fstat(fd);
+    if (!info.isReg()) {
+        why.msg = a.print("metadata source is not a regular file: {s}", .{path}) catch return error.OutOfMemory;
+        return error.Refused;
+    }
+    const acls = try atomic.readAcls(a, fd, why);
+    errdefer acls.deinit(a);
+    const again = try fsx.fstat(fd);
+    if (again.dev != info.dev or again.ino != info.ino or again.uid != info.uid or again.gid != info.gid or again.mode != info.mode or again.ctime.sec != info.ctime.sec or again.ctime.nsec != info.ctime.nsec) {
+        why.msg = a.dupe(u8, "access metadata changed during inspection") catch return error.OutOfMemory;
+        return error.Refused;
+    }
+    return .{ .info = info, .acls = acls };
 }
 
 fn transformed(a: Allocator, data: []const u8, old: []const u8, new: []const u8, path: []const u8, why: *[]const u8) Error![]u8 {
@@ -320,58 +366,53 @@ fn injectedReadyUnlink() bool {
     return false;
 }
 
-fn commitNames(a: Allocator, names: []const []const u8, ready: []const u8, why: *[]const u8) Error!void {
+fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: []const u8, defer_dir: ?[]const u8, why: *[]const u8) Error!void {
     if (names.len == 1) {
         const parent = std.fs.path.dirname(names[0]) orelse "/";
-        sys.renameat(fsx.cwd, ready, fsx.cwd, names[0]) catch |err| return fail(a, why, err, names[0]);
-        atomic.fsyncDir(parent) catch |err| return fail(a, why, err, parent);
+        renameAnchored(anchor, ready, names[0]) catch |err| return fail(a, why, err, names[0]);
+        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
         return;
     }
     for (names) |name| {
         const parent = std.fs.path.dirname(name) orelse ".";
         const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-link", .{ parent, std.fs.path.basename(name), linux.getpid() });
-        const link = struct {
-            fn go(from: []const u8, to: []const u8) !void {
-                var zf: [sys.path_max:0]u8 = undefined;
-                var zt: [sys.path_max:0]u8 = undefined;
-                const left = try sys.z(&zf, from);
-                const right = try sys.z(&zt, to);
-                if (linux.errno(linux.linkat(linux.AT.FDCWD, left.ptr, linux.AT.FDCWD, right.ptr, 0)) != .SUCCESS) return error.Unexpected;
-            }
-        }.go;
-        link(ready, temporary) catch |err| return fail(a, why, err, name);
-        sys.renameat(fsx.cwd, temporary, fsx.cwd, name) catch |err| {
-            sys.unlinkat(fsx.cwd, temporary, 0) catch {};
+        linkAnchored(anchor, ready, temporary) catch |err| return fail(a, why, err, name);
+        renameAnchored(anchor, temporary, name) catch |err| {
+            unlinkAnchored(anchor, temporary, 0) catch {};
             return fail(a, why, err, name);
         };
-        atomic.fsyncDir(parent) catch |err| return fail(a, why, err, parent);
+        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return fail(a, why, err, parent);
     }
     const ready_parent = std.fs.path.dirname(ready) orelse "/";
     if (injectedReadyUnlink()) return fail(a, why, error.AccessDenied, ready);
-    sys.unlinkat(fsx.cwd, ready, 0) catch |err| return fail(a, why, err, ready);
-    atomic.fsyncDir(ready_parent) catch |err| return fail(a, why, err, ready_parent);
+    unlinkAnchored(anchor, ready, 0) catch |err| return fail(a, why, err, ready);
+    if (!heldDirectory(defer_dir, ready_parent)) fsyncAnchored(anchor, ready_parent) catch |err| return fail(a, why, err, ready_parent);
 }
 
-fn publish(a: Allocator, names: []const []const u8, image: []const u8, why: *[]const u8) Error!void {
+fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []const u8, why: *[]const u8) Error!void {
     const source = names[0];
-    const info = fsx.statAt(fsx.cwd, source, false) catch |err| return fail(a, why, err, source);
+    const info = statAnchored(anchor, source, false) catch |err| return fail(a, why, err, source);
     const parent = std.fs.path.dirname(source) orelse ".";
     const partial = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-partial", .{ parent, info.ino });
     const ready = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-ready", .{ parent, info.ino });
-    const src = sys.openat(fsx.cwd, source, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return fail(a, why, err, source);
+    const src = openAnchored(anchor, source, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return fail(a, why, err, source);
     defer sys.close(src);
     var inner: atomic.Why = .{};
-    const meta = atomic.readMetadata(a, source, &inner) catch {
+    const meta = metadataFromFd(a, src, source, &inner) catch {
         why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
         return error.Refused;
     };
-    const window = try openWritable(a, parent, why);
-    defer window.close();
-    const fd = sys.openat(fsx.cwd, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| return fail(a, why, err, partial);
+    var window = try openWritable(a, anchor, parent, why);
+    const sealing = window.ticket != null;
+    const defer_dir: ?[]const u8 = if (sealing) parent else null;
+    const fd = openAnchored(anchor, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| {
+        window.finish(parent, why) catch {};
+        return fail(a, why, err, partial);
+    };
     var failed = true;
     defer if (failed) {
         sys.close(fd);
-        sys.unlinkat(fsx.cwd, partial, 0) catch {};
+        unlinkAnchored(anchor, partial, 0) catch {};
     };
     sys.writeAll(fd, image) catch |err| return fail(a, why, err, partial);
     try punchZeros(a, fd, image, partial, why);
@@ -380,37 +421,49 @@ fn publish(a: Allocator, names: []const []const u8, image: []const u8, why: *[]c
     sys.fsync(fd) catch |err| return fail(a, why, err, partial);
     sys.close(fd);
     failed = false;
-    sys.renameat(fsx.cwd, partial, fsx.cwd, ready) catch |err| return fail(a, why, err, ready);
+    renameAnchored(anchor, partial, ready) catch |err| {
+        window.finish(parent, why) catch {};
+        return fail(a, why, err, ready);
+    };
     // The directory entry for the finished file has to be durable before
-    // the published name starts pointing at it. Python flushes here.
-    atomic.fsyncDir(parent) catch |err| {
-        sys.unlinkat(fsx.cwd, ready, 0) catch {};
+    // the published name starts pointing at it. Python flushes here. A
+    // sealed directory is still owner-writable, so that flush waits until
+    // the mode and access list are restored.
+    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+        unlinkAnchored(anchor, ready, 0) catch {};
+        window.finish(parent, why) catch {};
         return fail(a, why, err, parent);
     };
-    try commitNames(a, names, ready, why);
+    commitNames(a, anchor, names, ready, defer_dir, why) catch |err| {
+        window.finish(parent, why) catch {};
+        return err;
+    };
+    return window.finish(parent, why);
 }
 
-fn rewriteSymlink(a: Allocator, path: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
-    const target = readlinkExact(a, path) catch |err| return fail(a, why, err, path);
+fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+    const target = readlinkAnchored(a, anchor, path) catch |err| return fail(a, why, err, path);
     const updated = try replacePrefix(a, target, old, new, why);
     if (updated.count == 0) return;
     const parent = std.fs.path.dirname(path) orelse ".";
     const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-symlink", .{ parent, std.fs.path.basename(path), linux.getpid() });
-    const window = try openWritable(a, parent, why);
-    defer window.close();
-    var zt: [sys.path_max:0]u8 = undefined;
-    var zp: [sys.path_max:0]u8 = undefined;
-    const left = zpath(&zt, updated.bytes) catch |err| return fail(a, why, err, path);
-    const right = zpath(&zp, temporary) catch |err| return fail(a, why, err, temporary);
-    if (linux.errno(linux.symlinkat(left.ptr, linux.AT.FDCWD, right.ptr)) != .SUCCESS) {
+    var window = try openWritable(a, anchor, parent, why);
+    const sealing = window.ticket != null;
+    symlinkAnchored(anchor, updated.bytes, temporary) catch {
+        window.finish(parent, why) catch {};
         why.* = try a.print("cannot replace symbolic link {s}", .{path});
         return error.Refused;
-    }
-    sys.renameat(fsx.cwd, temporary, fsx.cwd, path) catch |err| {
-        sys.unlinkat(fsx.cwd, temporary, 0) catch {};
+    };
+    renameAnchored(anchor, temporary, path) catch |err| {
+        unlinkAnchored(anchor, temporary, 0) catch {};
+        window.finish(parent, why) catch {};
         return fail(a, why, err, path);
     };
-    atomic.fsyncDir(parent) catch |err| return fail(a, why, err, parent);
+    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+        window.finish(parent, why) catch {};
+        return fail(a, why, err, parent);
+    };
+    return window.finish(parent, why);
 }
 
 const private_suffixes = [_][]const u8{
@@ -422,16 +475,170 @@ const private_suffixes = [_][]const u8{
 
 fn ours(name: []const u8) bool {
     if (std.mem.eql(u8, name, skip_name)) return true;
+    // The seal journal sits beside the directory. It is not a file to rewrite.
+    if (std.mem.endsWith(u8, name, ".ebsr-seal")) return true;
     for (private_suffixes) |suffix| {
         if (std.mem.endsWith(u8, name, suffix)) return true;
     }
     return false;
 }
 
+const Anchor = struct {
+    fd: sys.fd_t,
+    path: []const u8,
+};
+
+const Parent = struct {
+    fd: sys.fd_t,
+    name: []const u8,
+    owned: bool,
+
+    fn close(self: Parent) void {
+        if (self.owned) sys.close(self.fd);
+    }
+};
+
+fn relOf(anchor: Anchor, path: []const u8) error{Outside}![]const u8 {
+    if (std.mem.eql(u8, path, anchor.path)) return "";
+    if (anchor.path.len > 0 and path.len > anchor.path.len and std.mem.startsWith(u8, path, anchor.path) and path[anchor.path.len] == '/')
+        return path[anchor.path.len + 1 ..];
+    return error.Outside;
+}
+
+/// Open `rel` under `dir`, one component at a time, with `O_DIRECTORY` and
+/// `O_NOFOLLOW`. An empty component or `.` is skipped. `..` is
+/// `error.Outside`. The returned descriptor is new; `dir` stays open.
+pub fn openDirComponents(dir: sys.fd_t, rel: []const u8) (sys.Error || error{Outside})!sys.fd_t {
+    var fd = dir;
+    var owned = false;
+    errdefer if (owned) sys.close(fd);
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) return error.Outside;
+        const next = try fsx.openDir(fd, comp, false);
+        if (owned) sys.close(fd);
+        fd = next;
+        owned = true;
+    }
+    if (!owned) return fsx.openDir(dir, ".", false);
+    return fd;
+}
+
+/// close(2) once. Linux releases the descriptor even when close fails, so
+/// this does not retry. EINTR is that release, not a failure to report.
+pub fn closeChecked(fd: sys.fd_t) sys.Error!void {
+    if (try sys.result(linux.close(fd))) |_| return;
+}
+
+/// fsync `fd`, then close it. A failed close after a successful fsync is
+/// an error. The descriptor is released on every path.
+pub fn fsyncCloseFd(fd: sys.fd_t) sys.Error!void {
+    sys.fsync(fd) catch |err| {
+        sys.close(fd);
+        return err;
+    };
+    return closeChecked(fd);
+}
+
+/// Open `rel` under `anchor`, one component at a time, without following a link.
+fn openDirRel(anchor: Anchor, rel: []const u8) !sys.fd_t {
+    return openDirComponents(anchor.fd, rel) catch |err| switch (err) {
+        error.Outside => error.InvalidArgument,
+        else => |e| e,
+    };
+}
+
+fn parentFd(anchor: Anchor, path: []const u8) !Parent {
+    const rel = try relOf(anchor, path);
+    if (rel.len == 0) return error.InvalidArgument;
+    const cut = std.mem.lastIndexOfScalar(u8, rel, '/');
+    const parent_rel = if (cut) |i| rel[0..i] else "";
+    const name = if (cut) |i| rel[i + 1 ..] else rel;
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidArgument;
+    if (parent_rel.len == 0) return .{ .fd = anchor.fd, .name = name, .owned = false };
+    return .{ .fd = try openDirRel(anchor, parent_rel), .name = name, .owned = true };
+}
+
+fn openAnchored(anchor: Anchor, path: []const u8, flags: sys.O, mode: linux.mode_t) !sys.fd_t {
+    const rel = try relOf(anchor, path);
+    if (rel.len == 0) return sys.openat(anchor.fd, ".", flags, mode);
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    return sys.openat(parent.fd, parent.name, flags, mode);
+}
+
+fn statAnchored(anchor: Anchor, path: []const u8, follow: bool) !fsx.Stat {
+    const rel = try relOf(anchor, path);
+    if (rel.len == 0) return fsx.fstat(anchor.fd);
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    return fsx.statAt(parent.fd, parent.name, follow);
+}
+
+fn kindAnchored(anchor: Anchor, path: []const u8) []const u8 {
+    const st = statAnchored(anchor, path, false) catch return "missing";
+    if (st.isLink()) return "symlink";
+    if (st.isDir()) return "dir";
+    if (st.isReg()) return "file";
+    return "other";
+}
+
+fn unlinkAnchored(anchor: Anchor, path: []const u8, flags: u32) !void {
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    try sys.unlinkat(parent.fd, parent.name, flags);
+}
+
+fn renameAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !void {
+    const old_p = try parentFd(anchor, old_path);
+    defer old_p.close();
+    const new_p = try parentFd(anchor, new_path);
+    defer new_p.close();
+    try sys.renameat(old_p.fd, old_p.name, new_p.fd, new_p.name);
+}
+
+fn linkAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !void {
+    const old_p = try parentFd(anchor, old_path);
+    defer old_p.close();
+    const new_p = try parentFd(anchor, new_path);
+    defer new_p.close();
+    var zo: [sys.path_max:0]u8 = undefined;
+    var zn: [sys.path_max:0]u8 = undefined;
+    const left = try sys.z(&zo, old_p.name);
+    const right = try sys.z(&zn, new_p.name);
+    if (linux.errno(linux.linkat(old_p.fd, left.ptr, new_p.fd, right.ptr, 0)) != .SUCCESS) return error.Unexpected;
+}
+
+fn symlinkAnchored(anchor: Anchor, target: []const u8, path: []const u8) !void {
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zn: [sys.path_max:0]u8 = undefined;
+    const text = try sys.z(&zt, target);
+    const name = try sys.z(&zn, parent.name);
+    if (linux.errno(linux.symlinkat(text.ptr, parent.fd, name.ptr)) != .SUCCESS) return error.Unexpected;
+}
+
+fn fsyncAnchored(anchor: Anchor, path: []const u8) !void {
+    const fd = try openAnchored(anchor, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    try fsyncCloseFd(fd);
+}
+
+fn readlinkAnchored(a: Allocator, anchor: Anchor, path: []const u8) ![]u8 {
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    var zb: [sys.path_max:0]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    const n = try sys.call(linux.readlinkat, .{ parent.fd, (try sys.z(&zb, parent.name)).ptr, &buf, buf.len });
+    if (n == buf.len) return error.NameTooLong;
+    return a.dupe(u8, buf[0..n]);
+}
+
 const Group = struct { dev: u64, ino: u64, nlink: u32, names: std.ArrayList([]const u8) };
 
-fn consider(a: Allocator, groups: *std.ArrayList(Group), path: []const u8, why: *[]const u8) Error!void {
-    const info = fsx.statAt(fsx.cwd, path, false) catch |err| return fail(a, why, err, path);
+fn consider(a: Allocator, anchor: Anchor, groups: *std.ArrayList(Group), path: []const u8, why: *[]const u8) Error!void {
+    const info = statAnchored(anchor, path, false) catch |err| return fail(a, why, err, path);
     if (!info.isReg()) return;
     for (groups.items) |*group| if (group.dev == info.dev and group.ino == info.ino) {
         try group.names.append(a, path);
@@ -442,12 +649,12 @@ fn consider(a: Allocator, groups: *std.ArrayList(Group), path: []const u8, why: 
     try groups.append(a, .{ .dev = info.dev, .ino = info.ino, .nlink = info.nlink, .names = names });
 }
 
-fn collect(a: Allocator, root: []const u8, groups: *std.ArrayList(Group), links: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+fn collect(a: Allocator, anchor: Anchor, root: []const u8, groups: *std.ArrayList(Group), links: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         // the descriptor and the iterator are closed before the walk
         // descends, so one is held at a time whatever the tree's shape
-        const fd = fsx.openDir(fsx.cwd, root, false) catch |err| return fail(a, why, err, root);
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return fail(a, why, err, root);
         defer sys.close(fd);
         var it = fsx.DirIter.init(a, fd) catch |err| return fail(a, why, err, root);
         defer it.deinit(a);
@@ -456,17 +663,17 @@ fn collect(a: Allocator, root: []const u8, groups: *std.ArrayList(Group), links:
             const item = entry orelse break;
             if (ours(item.name)) continue;
             const child = try std.fs.path.join(a, &.{ root, item.name });
-            const kind = main_mod.lstatKind(child);
+            const kind = kindAnchored(anchor, child);
             if (std.mem.eql(u8, kind, "symlink")) {
                 try links.append(a, child);
             } else if (std.mem.eql(u8, kind, "dir")) {
                 try subdirs.append(a, child);
             } else if (std.mem.eql(u8, kind, "file")) {
-                try consider(a, groups, child, why);
+                try consider(a, anchor, groups, child, why);
             }
         }
     }
-    for (subdirs.items) |dir| try collect(a, dir, groups, links, why);
+    for (subdirs.items) |dir| try collect(a, anchor, dir, groups, links, why);
 }
 
 fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
@@ -492,8 +699,8 @@ fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
     }
 }
 
-fn discardPath(a: Allocator, path: []const u8, why: *[]const u8) Error!void {
-    sys.unlinkat(fsx.cwd, path, 0) catch |err| switch (err) {
+fn discardPath(a: Allocator, anchor: Anchor, path: []const u8, why: *[]const u8) Error!void {
+    unlinkAnchored(anchor, path, 0) catch |err| switch (err) {
         error.NotFound => return,
         else => return fail(a, why, err, path),
     };
@@ -507,22 +714,36 @@ fn pathLess(_: void, left: []const u8, right: []const u8) bool {
 /// link temporaries. The inode in the name is the inode that had not yet
 /// been replaced. A `.ebsr-link` is another name for the replacement, and
 /// leaving it makes the link count disagree with the files in the tree.
-fn recoverTree(a: Allocator, root: []const u8, why: *[]const u8) Error!void {
+fn recoverTree(a: Allocator, anchor: Anchor, why: *[]const u8) Error!void {
     var readies: std.ArrayList([]const u8) = .empty;
-    try sweepReady(a, root, &readies, true, why);
+    try sweepReady(a, anchor, anchor.path, &readies, true, why);
     for (readies.items) |ready| {
         const inode = readyInode(ready) orelse continue;
+        const parent = std.fs.path.dirname(ready) orelse ".";
+        var window = try openWritable(a, anchor, parent, why);
+        const defer_dir: ?[]const u8 = if (window.ticket != null) parent else null;
         var names: std.ArrayList([]const u8) = .empty;
-        try namesOnInode(a, root, inode, ready, &names, why);
+        namesOnInode(a, anchor, anchor.path, inode, ready, &names, why) catch |err| {
+            window.finish(parent, why) catch {};
+            return err;
+        };
         if (names.items.len == 0) {
-            try discardPath(a, ready, why);
+            discardPath(a, anchor, ready, why) catch |err| {
+                window.finish(parent, why) catch {};
+                return err;
+            };
+            try window.finish(parent, why);
             continue;
         }
         std.mem.sort([]const u8, names.items, {}, pathLess);
-        try commitNames(a, names.items, ready, why);
+        commitNames(a, anchor, names.items, ready, defer_dir, why) catch |err| {
+            window.finish(parent, why) catch {};
+            return err;
+        };
+        try window.finish(parent, why);
     }
     var gone: std.ArrayList([]const u8) = .empty;
-    try sweepReady(a, root, &gone, false, why);
+    try sweepReady(a, anchor, anchor.path, &gone, false, why);
 }
 
 fn readyInode(ready: []const u8) ?u64 {
@@ -534,11 +755,11 @@ fn readyInode(ready: []const u8) ?u64 {
     return std.fmt.parseInt(u64, rest[0..dot], 10) catch null;
 }
 
-fn sweepReady(a: Allocator, root: []const u8, found: *std.ArrayList([]const u8), keep_ready: bool, why: *[]const u8) Error!void {
+fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayList([]const u8), keep_ready: bool, why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         // closed before the descent, one descriptor at a time
-        const fd = fsx.openDir(fsx.cwd, root, false) catch |err| return fail(a, why, err, root);
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return fail(a, why, err, root);
         defer sys.close(fd);
         var it = fsx.DirIter.init(a, fd) catch |err| return fail(a, why, err, root);
         defer it.deinit(a);
@@ -546,7 +767,7 @@ fn sweepReady(a: Allocator, root: []const u8, found: *std.ArrayList([]const u8),
             const entry = it.next() catch |err| return fail(a, why, err, root);
             const item = entry orelse break;
             const child = try std.fs.path.join(a, &.{ root, item.name });
-            const kind = main_mod.lstatKind(child);
+            const kind = kindAnchored(anchor, child);
             if (std.mem.eql(u8, kind, "symlink")) continue;
             if (std.mem.eql(u8, kind, "dir")) {
                 try subdirs.append(a, child);
@@ -557,21 +778,21 @@ fn sweepReady(a: Allocator, root: []const u8, found: *std.ArrayList([]const u8),
             } else if (!std.mem.endsWith(u8, item.name, ".ebsr-ready")) {
                 for (private_suffixes) |suffix| {
                     if (std.mem.endsWith(u8, item.name, suffix)) {
-                        try discardPath(a, child, why);
+                        try discardPath(a, anchor, child, why);
                         break;
                     }
                 }
             }
         }
     }
-    for (subdirs.items) |dir| try sweepReady(a, dir, found, keep_ready, why);
+    for (subdirs.items) |dir| try sweepReady(a, anchor, dir, found, keep_ready, why);
 }
 
-fn namesOnInode(a: Allocator, root: []const u8, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         // closed before the descent, one descriptor at a time
-        const fd = fsx.openDir(fsx.cwd, root, false) catch |err| return fail(a, why, err, root);
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return fail(a, why, err, root);
         defer sys.close(fd);
         var it = fsx.DirIter.init(a, fd) catch |err| return fail(a, why, err, root);
         defer it.deinit(a);
@@ -581,32 +802,36 @@ fn namesOnInode(a: Allocator, root: []const u8, inode: u64, ready: []const u8, n
             if (ours(item.name)) continue;
             const child = try std.fs.path.join(a, &.{ root, item.name });
             if (std.mem.eql(u8, child, ready)) continue;
-            const kind = main_mod.lstatKind(child);
+            const kind = kindAnchored(anchor, child);
             if (std.mem.eql(u8, kind, "symlink")) continue;
             if (std.mem.eql(u8, kind, "dir")) {
                 try subdirs.append(a, child);
                 continue;
             }
             if (!std.mem.eql(u8, kind, "file")) continue;
-            const info = fsx.statAt(fsx.cwd, child, false) catch continue;
+            const info = statAnchored(anchor, child, false) catch continue;
             if (info.isReg() and info.ino == inode) try names.append(a, child);
         }
     }
-    for (subdirs.items) |dir| try namesOnInode(a, dir, inode, ready, names, why);
+    for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, inode, ready, names, why);
 }
 
-fn rewriteTree(a: Allocator, root: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+fn rewriteAnchored(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+    // A leftover journal is the original mode and access list. Restore it
+    // before a publish flushes the directory, including when the bytes
+    // themselves no longer need a rewrite.
+    try dirseal.finishTree(a, anchor.path, why);
     if (std.mem.eql(u8, old, new)) return;
-    try recoverTree(a, root, why);
+    try recoverTree(a, anchor, why);
     var groups: std.ArrayList(Group) = .empty;
     var links: std.ArrayList([]const u8) = .empty;
-    try collect(a, root, &groups, &links, why);
+    try collect(a, anchor, anchor.path, &groups, &links, why);
     for (groups.items) |group| {
         if (group.nlink != group.names.items.len) {
             why.* = try a.print("{s} has {d} hard links and this tree holds {d}; refusing to split them", .{ group.names.items[0], group.nlink, group.names.items.len });
             return error.Refused;
         }
-        const fd = sys.openat(fsx.cwd, group.names.items[0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return fail(a, why, err, group.names.items[0]);
+        const fd = openAnchored(anchor, group.names.items[0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return fail(a, why, err, group.names.items[0]);
         const info = fsx.fstat(fd) catch |err| {
             sys.close(fd);
             return fail(a, why, err, group.names.items[0]);
@@ -629,15 +854,29 @@ fn rewriteTree(a: Allocator, root: []const u8, old: []const u8, new: []const u8,
         if (std.mem.indexOf(u8, data, old) == null) continue;
         const updated = try transformed(a, data, old, new, group.names.items[0], why);
         if (std.mem.eql(u8, updated, data)) continue;
-        try publish(a, group.names.items, updated, why);
+        try publish(a, anchor, group.names.items, updated, why);
     }
-    for (links.items) |link| if (std.mem.eql(u8, main_mod.lstatKind(link), "symlink")) try rewriteSymlink(a, link, old, new, why);
+    for (links.items) |link| if (std.mem.eql(u8, kindAnchored(anchor, link), "symlink")) try rewriteSymlink(a, anchor, link, old, new, why);
+}
+
+fn rewriteTree(a: Allocator, root: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+    if (std.mem.eql(u8, old, new)) return;
+    const fd = pathwalk.openDir(root, false) catch |err| return fail(a, why, err, root);
+    defer sys.close(fd);
+    try rewriteAnchored(a, .{ .fd = fd, .path = root }, old, new, why);
 }
 
 /// rewrite_install_prefix: files under `staged` name `live`'s prefix.
 pub fn rewriteInstall(a: Allocator, staged: []const u8, live: []const u8, why: *[]const u8) Error!void {
     const pair = try prefixPair(a, staged, live, why);
     try rewriteTree(a, staged, pair.old, pair.new, why);
+}
+
+/// Same rewrite, starting from `dir`, which the caller opened with
+/// `O_DIRECTORY` and `O_NOFOLLOW` on the final component of `staged`.
+pub fn rewriteInstallPinned(a: Allocator, dir: sys.fd_t, staged: []const u8, live: []const u8, why: *[]const u8) Error!void {
+    const pair = try prefixPair(a, staged, live, why);
+    try rewriteAnchored(a, .{ .fd = dir, .path = staged }, pair.old, pair.new, why);
 }
 
 test "a generation prefix becomes the stable prefix, and a tight binary is refused" {
@@ -854,7 +1093,7 @@ test "collect crosses a deep tree under a tight descriptor limit" {
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(gpa);
     var zb: [sys.path_max:0]u8 = undefined;
-    var fd = try fsx.openDir(fsx.cwd, base, false);
+    var fd = try pathwalk.openDir(base, false);
     defer sys.close(fd);
     var depth: usize = 0;
     while (depth < 1300) : (depth += 1) {
@@ -882,7 +1121,9 @@ test "collect crosses a deep tree under a tight descriptor limit" {
     var groups: std.ArrayList(Group) = .empty;
     var links: std.ArrayList([]const u8) = .empty;
     var why: []const u8 = "";
-    collect(a, base, &groups, &links, &why) catch |err| {
+    const root_fd = try pathwalk.openDir(base, false);
+    defer sys.close(root_fd);
+    collect(a, .{ .fd = root_fd, .path = base }, base, &groups, &links, &why) catch |err| {
         std.debug.print("collect walk seed: {d}: gave {s} ({s}) errno E{s}\n", .{ seed, @errorName(err), why, @tagName(sys.last_errno) });
         return err;
     };
@@ -910,4 +1151,596 @@ test "collect crosses a deep tree under a tight descriptor limit" {
         full.shrinkRetainingCapacity(full.items.len - 2);
     }
     _ = try sys.unlinkat(fsx.cwd, try sys.z(&fz, base), linux.AT.REMOVEDIR);
+}
+
+// The tests below emulate a filesystem that replaces an access list when
+// the mode changes. The hooks are installed only in a replaceable build.
+
+const seal_forms = 3;
+const SealSlot = struct {
+    ino: u64 = 0,
+    live: bool = false,
+    bytes: [seal_forms][160]u8 = undefined,
+    len: [seal_forms]usize = .{ 0, 0, 0 },
+    has: [seal_forms]bool = .{ false, false, false },
+};
+
+var seal_slots: [16]SealSlot = undefined;
+var seal_native: usize = 1;
+var seal_views: bool = false;
+var seal_trace: [320]u8 = undefined;
+var seal_trace_len: usize = 0;
+var seal_watch: [2]u64 = .{ 0, 0 };
+var seal_fail_set: usize = 0;
+var seal_sets: usize = 0;
+var seal_fail_sync: bool = false;
+var seal_real: atomic.Ops = .{};
+
+fn sealErrno(e: linux.E) usize {
+    return @as(usize, @bitCast(@as(isize, -@as(isize, @backingInt(e)))));
+}
+
+fn sealIno(fd: sys.fd_t) ?u64 {
+    const st = fsx.fstat(fd) catch return null;
+    return st.ino;
+}
+
+fn sealSlot(fd: sys.fd_t) ?*SealSlot {
+    const ino = sealIno(fd) orelse return null;
+    for (&seal_slots) |*s| if (s.live and s.ino == ino) return s;
+    for (&seal_slots) |*s| if (!s.live) {
+        s.* = .{ .ino = ino, .live = true };
+        return s;
+    };
+    return null;
+}
+
+fn sealFind(fd: sys.fd_t) ?*SealSlot {
+    const ino = sealIno(fd) orelse return null;
+    for (&seal_slots) |*s| if (s.live and s.ino == ino) return s;
+    return null;
+}
+
+fn sealStore(s: *SealSlot, i: usize, value: []const u8) void {
+    const n = @min(value.len, s.bytes[i].len);
+    @memcpy(s.bytes[i][0..n], value[0..n]);
+    s.len[i] = n;
+    s.has[i] = true;
+}
+
+fn sealViews(s: *SealSlot) void {
+    if (!seal_views or seal_native != 0) return;
+    var buf: [160]u8 = undefined;
+    const native = s.bytes[0][0..s.len[0]];
+    const g = std.fmt.bufPrint(&buf, "generic:{s}", .{native}) catch return;
+    sealStore(s, 1, g);
+    const p = std.fmt.bufPrint(&buf, "posix-projection:{s}", .{native}) catch return;
+    sealStore(s, 2, p);
+}
+
+fn sealNote(ino: u64, mark: u8) void {
+    for (seal_watch, 0..) |w, i| {
+        if (w == 0 or w != ino) continue;
+        if (seal_trace_len + 2 >= seal_trace.len) return;
+        seal_trace[seal_trace_len] = if (i == 0) 'o' else 'i';
+        seal_trace[seal_trace_len + 1] = mark;
+        seal_trace_len += 2;
+    }
+}
+
+fn sealIndex(name: [:0]const u8) ?usize {
+    for (atomic.acl_attributes, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    return null;
+}
+
+fn sealList(fd: sys.fd_t, buf: []u8) usize {
+    const s = sealFind(fd) orelse return 0;
+    var n: usize = 0;
+    for (atomic.acl_attributes, 0..) |name, i| if (s.has[i]) {
+        if (n + name.len + 1 > buf.len) return sealErrno(.RANGE);
+        @memcpy(buf[n .. n + name.len], name);
+        buf[n + name.len] = 0;
+        n += name.len + 1;
+    };
+    return n;
+}
+
+fn sealGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
+    const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
+    const s = sealFind(fd) orelse return sealErrno(.NODATA);
+    if (!s.has[i]) return sealErrno(.NODATA);
+    if (s.len[i] > buf.len) return sealErrno(.RANGE);
+    @memcpy(buf[0..s.len[i]], s.bytes[i][0..s.len[i]]);
+    return s.len[i];
+}
+
+fn sealSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+    const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
+    const ino = sealIno(fd) orelse return sealErrno(.IO);
+    if (seal_fail_set != 0 and seal_watch[0] == ino and i == seal_native) {
+        seal_sets += 1;
+        if (seal_sets == seal_fail_set) return sealErrno(.IO);
+    }
+    const s = sealSlot(fd) orelse return sealErrno(.NOMEM);
+    sealStore(s, i, value);
+    if (i == seal_native) sealViews(s);
+    sealNote(ino, 'A');
+    return 0;
+}
+
+fn sealRemove(fd: sys.fd_t, name: [:0]const u8) usize {
+    const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
+    const s = sealFind(fd) orelse return sealErrno(.NODATA);
+    if (!s.has[i]) return sealErrno(.NODATA);
+    s.has[i] = false;
+    s.len[i] = 0;
+    return 0;
+}
+
+fn sealChmod(fd: sys.fd_t, mode: u32) usize {
+    const rc = linux.fchmod(fd, @intCast(mode));
+    if (linux.errno(rc) != .SUCCESS) return rc;
+    const ino = sealIno(fd) orelse return rc;
+    if (sealFind(fd)) |s| if (s.has[seal_native]) {
+        var buf: [160]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "chmod-regenerated:{o}", .{mode & 0o777}) catch return sealErrno(.NOMEM);
+        sealStore(s, seal_native, text);
+        sealViews(s);
+    };
+    if (mode & 0o200 != 0) sealNote(ino, 'W') else sealNote(ino, 'M');
+    return rc;
+}
+
+fn sealSync(fd: sys.fd_t) usize {
+    const ino = sealIno(fd) orelse 0;
+    if (seal_fail_sync and seal_watch[0] != 0 and ino == seal_watch[0]) return sealErrno(.IO);
+    const rc = seal_real.fsync(fd);
+    if (sealFind(fd)) |s| if (s.has[seal_native]) {
+        const cur = s.bytes[seal_native][0..s.len[seal_native]];
+        if (std.mem.startsWith(u8, cur, "chmod-regenerated:")) {
+            sealNote(ino, 'B');
+            return rc;
+        }
+    };
+    const st = fsx.fstat(fd) catch return rc;
+    if (st.perm() & 0o200 == 0) sealNote(ino, 'F') else sealNote(ino, 'X');
+    return rc;
+}
+
+fn sealInstall() void {
+    if (comptime !atomic.replaceable) return;
+    seal_real = atomic.ops.*;
+    atomic.ops.flistxattr = sealList;
+    atomic.ops.fgetxattr = sealGet;
+    atomic.ops.fsetxattr = sealSet;
+    atomic.ops.fremovexattr = sealRemove;
+    atomic.ops.fchmod = sealChmod;
+    atomic.ops.fsync = sealSync;
+}
+
+fn sealReset(native: usize, views: bool) void {
+    for (&seal_slots) |*s| s.* = .{};
+    seal_native = native;
+    seal_views = views;
+    seal_trace_len = 0;
+    seal_watch = .{ 0, 0 };
+    seal_fail_set = 0;
+    seal_sets = 0;
+    seal_fail_sync = false;
+    sealInstall();
+}
+
+fn sealTrace() []const u8 {
+    return seal_trace[0..seal_trace_len];
+}
+
+fn sealPut(path: []const u8, body: []const u8, mode: u32) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o644);
+    try sys.writeAll(fd, body);
+    try std.testing.expect(linux.errno(atomic.ops.fchmod(fd, mode)) == .SUCCESS);
+    sys.close(fd);
+}
+
+fn sealAcl(path: []const u8, value: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[seal_native], value)) == .SUCCESS);
+}
+
+fn sealReadAcl(a: Allocator, path: []const u8) ![]u8 {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var buf: [160]u8 = undefined;
+    const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[seal_native], &buf);
+    try std.testing.expect(linux.errno(n) == .SUCCESS);
+    return a.dupe(u8, buf[0..n]);
+}
+
+fn sealMode(path: []const u8) !u32 {
+    return (try fsx.statAt(fsx.cwd, path, false)).perm();
+}
+
+fn sealJournal(a: Allocator, path: []const u8) ![]u8 {
+    const parent = std.fs.path.dirname(path) orelse "/";
+    const base = std.fs.path.basename(path);
+    return std.fmt.allocPrint(a, "{s}/.{s}.ebsr-seal", .{ parent, base });
+}
+
+fn sealMkdir(path: []const u8) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.mkdirat(fsx.cwd, (try sys.z(&zb, path)).ptr, 0o755)) == .SUCCESS);
+}
+
+fn sealChmodPath(path: []const u8, mode: u32) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, path)).ptr, mode)) == .SUCCESS);
+}
+
+fn sealWipe(a: Allocator, root: []const u8) void {
+    sealChmodPath(root, 0o755) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const journal = sealJournal(a, root) catch return;
+    defer a.free(journal);
+    sys.unlinkat(fsx.cwd, journal, 0) catch {};
+}
+
+test "a sealed directory is flushed after its access list is restored" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-seal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{root});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealChmodPath(root, 0o555);
+    // The mode change above used linux.fchmodat, so the list is still the
+    // one just written. Watch the directory from here.
+    seal_trace_len = 0;
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    var why: []const u8 = "";
+    rewriteTree(a, root, old, "/stable", &why) catch |err| {
+        std.debug.print("seal rewrite {s}: {s} trace {s}\n", .{ @errorName(err), why, sealTrace() });
+        return err;
+    };
+    const trace = sealTrace();
+    if (std.mem.indexOf(u8, trace, "oWoAoMoAoF") == null or std.mem.indexOf(u8, trace, "oB") != null) {
+        std.debug.print("trace {s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    const got = try sealReadAcl(a, root);
+    try std.testing.expectEqualStrings("site-nfs4-acl", got);
+    const fd = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const text = try fsx.readAll(a, fd, 256);
+    try std.testing.expectEqualStrings("prefix /stable end", text);
+    const journal = try sealJournal(a, root);
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a failed flush of a sealed directory refuses the rewrite" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-sealfail-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{root});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealChmodPath(root, 0o555);
+    seal_trace_len = 0;
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    seal_fail_sync = true;
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, old, "/stable", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "Input/output error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, root) != null);
+    try std.testing.expect(std.mem.indexOf(u8, sealTrace(), "oB") == null);
+    const journal = try sealJournal(a, root);
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "file"));
+    seal_fail_sync = false;
+    seal_trace_len = 0;
+    try rewriteTree(a, root, old, "/stable", &why);
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a killed list restore retries from the original journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-sealretry-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{root});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealChmodPath(root, 0o555);
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    seal_sets = 0;
+    seal_fail_set = 2;
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, old, "/stable", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "Input/output error") != null);
+    const during = try sealReadAcl(a, root);
+    try std.testing.expect(std.mem.startsWith(u8, during, "chmod-regenerated:"));
+    const journal = try sealJournal(a, root);
+    const jfd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const jtext = try fsx.readAll(a, jfd, 4096);
+    sys.close(jfd);
+    try std.testing.expect(std.mem.indexOf(u8, jtext, "736974652d6e6673342d61636c") != null);
+    seal_fail_set = 0;
+    try rewriteTree(a, root, old, "/stable", &why);
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a sealed parent is flushed only after its access list is restored" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-nest-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    const inner = try std.fmt.allocPrint(a, "{s}/inner", .{root});
+    try sealMkdir(inner);
+    defer sealWipe(a, inner);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const old = "/state/generations/run1";
+    const file = try std.fmt.allocPrint(a, "{s}/tool", .{inner});
+    try sealPut(file, try std.fmt.allocPrint(a, "prefix {s} end", .{old}), 0o644);
+    try sealAcl(root, "site-nfs4-acl");
+    try sealAcl(inner, "site-nfs4-acl");
+    try sealChmodPath(inner, 0o555);
+    try sealChmodPath(root, 0o555);
+    seal_trace_len = 0;
+    seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
+    seal_watch[1] = (try fsx.statAt(fsx.cwd, inner, false)).ino;
+    var why: []const u8 = "";
+    rewriteTree(a, root, old, "/stable", &why) catch |err| {
+        std.debug.print("nest {s}: {s} trace {s}\n", .{ @errorName(err), why, sealTrace() });
+        return err;
+    };
+    const trace = sealTrace();
+    const parent_flush = std.mem.indexOf(u8, trace, "oF") orelse {
+        std.debug.print("trace {s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    };
+    const child_write = std.mem.indexOf(u8, trace, "iW") orelse {
+        std.debug.print("trace {s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect(parent_flush < child_write);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "oB") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "iB") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "oWoAoMoAoF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "iWiAiMiAiF") != null);
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
+    try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, inner));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(inner));
+}
+
+test "a sealed directory journal with a missing value token is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-badseal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    const journal = try sealJournal(a, root);
+    const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "ebsr-seal 1\nmode 365\n0 -\n1\n2 -\n");
+    sys.close(fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, "/state/generations/run1", "/stable", &why));
+    try std.testing.expectEqualStrings("a sealed directory journal is unreadable", why);
+}
+
+test "a sealed directory journal with an empty value is an empty list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-emptyseal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(1, false);
+    try sealAcl(root, "site-nfs4-acl");
+    const journal = try sealJournal(a, root);
+    const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "ebsr-seal 1\nmode 365\n0 -\n1 \n2 -\n");
+    sys.close(fd);
+    var why: []const u8 = "";
+    try rewriteTree(a, root, "/state/generations/run1", "/stable", &why);
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expectEqual(@as(usize, 0), (try sealReadAcl(a, root)).len);
+    try std.testing.expect(std.mem.eql(u8, main_mod.lstatKind(journal), "missing"));
+}
+
+test "a seal named ....ebsr-seal is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-dotseal-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    const bad = try std.fmt.allocPrint(a, "{s}/....ebsr-seal", .{root});
+    const fd = try sys.openat(fsx.cwd, bad, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "x");
+    sys.close(fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, root, "/state/generations/run1", "/stable", &why));
+    try std.testing.expectEqualStrings("a seal name escapes its directory", why);
+}
+
+test "a symbolic link in place of the directory is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const real = try std.fmt.bufPrint(&pb, "/tmp/prefix-reallink-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, real) catch {};
+    try sealMkdir(real);
+    const marker = try std.fmt.allocPrint(a, "{s}/tool", .{real});
+    {
+        const fd = try sys.openat(fsx.cwd, marker, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+        try sys.writeAll(fd, "prefix /state/generations/run1 end");
+        sys.close(fd);
+    }
+    var lb: [72]u8 = undefined;
+    const link = try std.fmt.bufPrint(&lb, "/tmp/prefix-linkdir-{d}", .{linux.getpid()});
+    var zb: [sys.path_max:0]u8 = undefined;
+    var zt: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.symlinkat((try sys.z(&zt, real)).ptr, fsx.cwd, (try sys.z(&zb, link)).ptr)) == .SUCCESS);
+    defer sys.unlinkat(fsx.cwd, link, 0) catch {};
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteTree(a, link, "/state/generations/run1", "/stable", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, link) != null);
+    const fd = try sys.openat(fsx.cwd, marker, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const text = try fsx.readAll(a, fd, 64);
+    try std.testing.expectEqualStrings("prefix /state/generations/run1 end", text);
+}
+
+test "a sealed restamp keeps the original access lists" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [72]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-restamp-{d}", .{linux.getpid()});
+    defer sealWipe(a, root);
+    try sealMkdir(root);
+    defer {
+        if (comptime atomic.replaceable) atomic.ops.* = seal_real;
+    }
+    sealReset(0, true);
+    const file = try std.fmt.allocPrint(a, "{s}/.eb-staged-rebuild-complete", .{root});
+    try sealPut(file, "old\n", 0o644);
+    try sealAcl(file, "keep-native");
+    try sealAcl(root, "keep-dir");
+    try sealChmodPath(root, 0o555);
+    var why: []const u8 = "";
+    var held = (dirseal.holdDirectory(a, root, &why) catch |err| {
+        std.debug.print("hold {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    }) orelse return error.TestUnexpectedResult;
+    dirseal.writeHeld(a, held.fd, file, "new\n", "stamp:demo", .{}, &why) catch |err| {
+        held.abandon();
+        std.debug.print("write {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    held.finish(root, &why) catch |err| {
+        std.debug.print("finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));
+    try std.testing.expectEqualStrings("keep-dir", try sealReadAcl(a, root));
+    try std.testing.expectEqualStrings("keep-native", try sealReadAcl(a, file));
+    const fd = try sys.openat(fsx.cwd, file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const text = try fsx.readAll(a, fd, 16);
+    try std.testing.expectEqualStrings("new\n", text);
+}
+
+fn sealLink(target: []const u8, path: []const u8) !void {
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zp: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target)).ptr, linux.AT.FDCWD, (try sys.z(&zp, path)).ptr });
+}
+
+test "holding a sealed directory does not follow a symlink" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-hold-link-{d}", .{linux.getpid()});
+    const victim = try std.fmt.allocPrint(a, "{s}/victim", .{root});
+    const link = try std.fmt.allocPrint(a, "{s}/link", .{root});
+    defer {
+        sealChmodPath(victim, 0o755) catch {};
+        sealWipe(a, root);
+    }
+    try sealMkdir(root);
+    try sealMkdir(victim);
+    try sealChmodPath(victim, 0o555);
+    try sealLink("victim", link);
+    var why: []const u8 = "";
+    if (dirseal.holdDirectory(a, link, &why)) |held| {
+        if (held) |got| {
+            var h = got;
+            h.abandon();
+        }
+        std.debug.print("hold followed {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Refused, err);
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(victim));
+}
+
+test "opening a sealed directory for rewrite does not follow a symlink" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/prefix-open-link-{d}", .{linux.getpid()});
+    const victim = try std.fmt.allocPrint(a, "{s}/victim", .{root});
+    const link = try std.fmt.allocPrint(a, "{s}/link", .{root});
+    defer {
+        sealChmodPath(victim, 0o755) catch {};
+        sealWipe(a, root);
+    }
+    try sealMkdir(root);
+    try sealMkdir(victim);
+    try sealChmodPath(victim, 0o555);
+    try sealLink("victim", link);
+    const fd = try pathwalk.openDir(root, false);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    if (openWritable(a, .{ .fd = fd, .path = root }, link, &why)) |got| {
+        var window = got;
+        window.abandon();
+        std.debug.print("open followed {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Refused, err);
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), try sealMode(victim));
 }

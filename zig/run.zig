@@ -4,7 +4,38 @@
 //! verify the stage (verify.zig), then exchange each staged tree with its
 //! live directory and write the module files; with a ledger configuration,
 //! publish.zig records each stage. Every step is journaled before it
-//! happens; a failure while publishing puts the old live trees back.
+//! happens. A failure while publishing puts the old live trees back.
+//! Publish, resume, resume --verify and run --dry-run judge the generation
+//! before any log, journal save, eb, or creation of the runs directory, on
+//! every backend. A symlink above the generation is followed. Each existing
+//! child of the generation is checked without following a link. A symlink
+//! or a special file there is refused, and a regular file is left. software
+//! and modules must be directories. The run refuses a symlink, a fifo, a
+//! socket, or a regular file at each component under software. A dot-named
+//! regular file is left. The walk opens every dot-named directory, up to
+//! 32 components deep. A non-dot directory at version depth stays closed.
+//! `Core`, `Compiler`, and `MPI` stay open through the name directory.
+//! EasyBuild's install lock is left when it is a directory or a regular
+//! file directly under software/.locks and the name ends with .lock. The
+//! refusal exits 2. Every component that cannot be classified is refused.
+//! A real `modules` directory that fits in one system call is opened by
+//! that call. A longer one is opened one component at a time.
+//! A component of a recorded stage path, from the generation through the
+//! install directory, is refused when it is a symlink or a non-directory.
+//! A link inside any install is left. Resume of a complete run reports
+//! that the run is already complete before this judgment. A stage being
+//! rebuilt is removed without following links before eb, at every path
+//! length. A generation counts as complete only when its directory is
+//! classified as a directory and a classified `PAYLOAD` file, a classified
+//! `.eb-staged-rebuild-complete` file, or a classified `easybuild/*.eb`
+//! file is present. An absent path rebuilds only when its existing
+//! ancestors are real directories inside the generation. The
+//! judge keeps at most three directories open at a time and reports too many
+//! open files as a resource error. A swap
+//! exchange or a fallback rename
+//! whose close or flush fails after it landed keeps the new names, every
+//! owning run's journal records that stop, and resume and rollback stop
+//! for intervention.
 //! rollbackTo undoes every run published over an earlier one in one pass,
 //! and newestComplete names the run that rollback --latest undoes.
 const std = @import("std");
@@ -23,6 +54,7 @@ const modulefile = @import("modulefile.zig");
 const builders = @import("builders.zig");
 const publish_mod = @import("publish.zig");
 const prefix_mod = @import("prefix.zig");
+const dirseal = @import("dirseal.zig");
 const faultmount = if (@import("builtin").is_test) @import("faultmount.zig") else struct {};
 const verify_mod = @import("verify.zig");
 
@@ -32,6 +64,7 @@ const json = common.json;
 const atomic = common.atomic;
 const state = common.state;
 const rootlock = @import("rootlock.zig");
+const pathwalk = @import("pathwalk.zig");
 const cli = common.cli;
 const Allocator = std.mem.Allocator;
 const Py = json.Py;
@@ -166,7 +199,7 @@ fn isKind(p: []const u8, k: []const u8) bool {
 const ReadFail = enum { refuse, os_fail };
 
 fn readBytes(r: *R, p: []const u8, fail: ReadFail) E![]const u8 {
-    const f = fsx.openRegular(fsx.cwd, p, true) catch |err| switch (fail) {
+    const f = pathwalk.openFile(p, true) catch |err| switch (fail) {
         .refuse => return r.refuse("{s}", .{main_mod.osError(r.a, err, p)}),
         .os_fail => return r.osFail("{s}", .{main_mod.osError(r.a, err, p)}),
     };
@@ -243,9 +276,11 @@ fn runDir(a: Allocator, state_root: []const u8, run_id: []const u8) []const u8 {
 /// child_env: the install-path and ghost-removal variables replaced, and the
 /// module files of the live module tree, all/ under it unless the eb
 /// arguments or the environment give EasyBuild another suffix, first on
-/// MODULEPATH. Running eb without these would let it install into its
-/// default path, so an allocation failure is an error, never a fallback to
-/// the parent environment.
+/// MODULEPATH. That directory is listed once. A component that is the same
+/// path after lexical normalization is dropped, and every other component
+/// is kept byte for byte, including an empty one. Running eb without these
+/// would let it install into its default path, so an allocation failure is
+/// an error, never a fallback to the parent environment.
 fn childEnv(r: *R, env: probe.Env, software: []const u8, modules: []const u8, live_modules: []const u8) E!common.proc.Envp {
     var b = try childEnvBuilder(r, env, software, modules, live_modules, r.spec.build_dir != null);
     return envpOf(r, &b);
@@ -262,6 +297,17 @@ fn dryRunEnv(r: *R) E!common.proc.Envp {
     return envpOf(r, &b);
 }
 
+/// fsx.absPath, with the error zig-common 0.14.0 added mapped back into E.
+/// OutOfMemory stays OutOfMemory. A removed working directory leaves a
+/// relative path normalized as written, as admin.abspath and
+/// rootlock.acquire do, so that error is not added to E.
+fn lexicalAbs(a: Allocator, path: []const u8) E![]u8 {
+    return fsx.absPath(a, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => fsx.normPath(a, path),
+    };
+}
+
 /// The environment childEnv gives, before it becomes an envp.
 fn childEnvBuilder(r: *R, env: probe.Env, software: []const u8, modules: []const u8, live_modules: []const u8, drop_buildpath: bool) E!common.env.Builder {
     const a = r.a;
@@ -272,17 +318,20 @@ fn childEnvBuilder(r: *R, env: probe.Env, software: []const u8, modules: []const
     try b.set("EASYBUILD_INSTALLPATH_MODULES", modules);
     const live = try engine.modulePath(a, live_modules, engine.modulesSuffix(r.spec.eb_args, b.get("EASYBUILD_SUFFIX_MODULES_PATH")));
     const mp = b.get("MODULEPATH") orelse "";
+    const live_norm = try lexicalAbs(a, live);
     var parts: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, mp, ':');
-    var present = false;
-    while (it.next()) |x| if (x.len > 0) {
-        try parts.append(a, x);
-        if (std.mem.eql(u8, x, live)) present = true;
-    };
-    if (!present) {
-        const joined = if (parts.items.len > 0) try a.print("{s}:{s}", .{ live, try std.mem.join(a, ":", parts.items) }) else live;
-        try b.set("MODULEPATH", joined);
+    // An empty string has no components. Splitting it would yield one empty
+    // component and leave a trailing colon on the live directory.
+    if (mp.len != 0) {
+        var it = std.mem.splitScalar(u8, mp, ':');
+        while (it.next()) |x| {
+            // An empty component is not a spelling of the live directory.
+            if (x.len != 0 and std.mem.eql(u8, try lexicalAbs(a, x), live_norm)) continue;
+            try parts.append(a, x);
+        }
     }
+    const joined = if (parts.items.len > 0) try a.print("{s}:{s}", .{ live, try std.mem.join(a, ":", parts.items) }) else live;
+    try b.set("MODULEPATH", joined);
     return b;
 }
 
@@ -588,26 +637,109 @@ fn contains(list: []const []const u8, x: []const u8) bool {
     return false;
 }
 
-fn symlinkComponent(a: Allocator, path: []const u8) ?[]const u8 {
-    var current = admin.abspath(a, path);
-    while (true) {
-        if (isKind(current, "symlink")) return current;
-        const parent = std.fs.path.dirname(current) orelse return null;
-        if (std.mem.eql(u8, parent, current)) return null;
-        current = parent;
+/// Where `path` sits relative to the recorded `prefix`.
+/// The walk opens `prefix`, following a component above it, then opens each
+/// component below it with `openat` and `O_NOFOLLOW|O_DIRECTORY`.
+const StagePlace = enum { inside, absent, refuse, limit };
+
+/// `err` is EMFILE or ENFILE. Read `last_errno` before another call.
+fn fileLimit(err: sys.Error) bool {
+    return err == error.Unexpected and (sys.last_errno == .MFILE or sys.last_errno == .NFILE);
+}
+
+/// A descriptor limit, named from the errno just recorded. Null for any
+/// other failure, which the caller judges as a path.
+fn limitJudgment(a: Allocator, err: sys.Error, here: []const u8) ?StageJudgment {
+    if (err != error.Unexpected) return null;
+    const errno = sys.last_errno;
+    if (errno != .MFILE and errno != .NFILE) return null;
+    return .{ .place = .limit, .at = here, .why = main_mod.errnoPath(a, errno, here) };
+}
+
+const StageJudgment = struct {
+    place: StagePlace,
+    /// The component the walk stopped on.
+    at: []const u8 = "",
+    /// Set when `place` is `refuse`: what the walk found there.
+    why: []const u8 = "",
+};
+
+fn stageWhy(a: Allocator, here: []const u8, kind_text: []const u8) []const u8 {
+    return a.print("{s} {s}", .{ here, kind_text }) catch kind_text;
+}
+
+fn judgeOpenError(a: Allocator, parent_fd: sys.fd_t, comp: []const u8, here: []const u8, err: sys.Error) StageJudgment {
+    if (err == error.NotFound) return .{ .place = .absent, .at = here };
+    if (limitJudgment(a, err, here)) |limited| return limited;
+    if (err == error.NotDir) {
+        const st = fsx.statAt(parent_fd, comp, false) catch |sterr| {
+            if (limitJudgment(a, sterr, here)) |limited| return limited;
+            return .{ .place = .refuse, .at = here, .why = main_mod.osError(a, sterr, here) };
+        };
+        if (st.isLink()) return .{ .place = .refuse, .at = here, .why = stageWhy(a, here, "is a symlink") };
+        if (st.isReg()) return .{ .place = .refuse, .at = here, .why = stageWhy(a, here, "is a file") };
+        return .{ .place = .refuse, .at = here, .why = stageWhy(a, here, "is a special file") };
+    }
+    return .{ .place = .refuse, .at = here, .why = main_mod.osError(a, err, here) };
+}
+
+/// Judge `path` against the recorded `prefix`. Components above `prefix`
+/// are followed. Each component at or below `prefix` is opened with
+/// `O_NOFOLLOW` and `O_DIRECTORY`. `inside` means every component exists
+/// and is a real directory. `absent` means the walk hit `ENOENT` and every
+/// existing component was a real directory. `refuse` is a symlink, a
+/// non-directory, or any other error at or below the prefix.
+fn judgeStaged(a: Allocator, prefix_in: []const u8, path_in: []const u8) StageJudgment {
+    const prefix_abs = admin.abspath(a, prefix_in);
+    const path_abs = admin.abspath(a, path_in);
+    const prefix = if (prefix_abs.len != 0 and std.mem.trimEnd(u8, prefix_abs, "/").len == 0) "/" else std.mem.trimEnd(u8, prefix_abs, "/");
+    const path = if (path_abs.len != 0 and std.mem.trimEnd(u8, path_abs, "/").len == 0) "/" else std.mem.trimEnd(u8, path_abs, "/");
+    if (prefix.len == 0 or path.len == 0 or !(std.mem.eql(u8, path, prefix) or (path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and (prefix.len == 1 or path[prefix.len] == '/'))))
+        return .{ .place = .refuse, .at = path, .why = stageWhy(a, path, "is outside the recorded prefix") };
+    return finishStaged(a, path, openProtected(path, prefix));
+}
+
+fn finishStaged(a: Allocator, path: []const u8, opened: OpenStop) StageJudgment {
+    switch (opened) {
+        .fd => |fd| {
+            sys.close(fd);
+            return .{ .place = .inside, .at = path };
+        },
+        .root => |err| {
+            if (limitJudgment(a, err, "/")) |limited| return limited;
+            return .{ .place = .refuse, .at = "/", .why = main_mod.osError(a, err, "/") };
+        },
+        .outside => return .{ .place = .refuse, .at = path, .why = stageWhy(a, path, "is outside the recorded prefix") },
+        .blocked => |b| {
+            const judged = judgeOpenError(a, b.parent, b.comp, b.here, b.err);
+            sys.close(b.parent);
+            return judged;
+        },
     }
 }
 
-fn checkInstallDir(r: *R, rel: []const u8) E!void {
+fn guardLiveInstall(r: *R, rel: []const u8) E!void {
     const a = r.a;
     const path = admin.abspath(a, try std.fs.path.join(a, &.{ r.spec.software, rel }));
     if (std.mem.eql(u8, path, admin.abspath(a, r.spec.software)) or !admin.isWithin(a, path, r.spec.software))
         return r.refuse("module path escapes the software root: {s}", .{rel});
-    if (isKind(path, "symlink"))
-        return r.refuse("{s} is a symlink. Name/version must stay a real directory: bubblewrap 0.12 and later refuse to mount on a symlink, and bubblewrap 0.6.3 follows one. This tool depends on neither.", .{path});
-    if (symlinkComponent(a, path)) |c| return r.refuse("{s}: {s} is a symlink. Name/version must stay a real directory", .{ rel, c });
-    const k = kind(path);
-    if (!std.mem.eql(u8, k, "dir")) return r.refuse("{s} is {s}, not an existing rebuild directory", .{ path, notADirectory(k) });
+    const judged = judgeStaged(a, r.spec.software, path);
+    switch (judged.place) {
+        .inside => return,
+        .limit => return r.refuse("{s}", .{judged.why}),
+        .absent => return r.refuse("{s} is missing, not an existing rebuild directory", .{path}),
+        .refuse => {
+            if (std.mem.endsWith(u8, judged.why, "is a symlink") and std.mem.eql(u8, judged.at, path))
+                return r.refuse("{s} is a symlink. Name/version must stay a real directory: bubblewrap 0.12 and later refuse to mount on a symlink, and bubblewrap 0.6.3 follows one. This tool depends on neither.", .{path});
+            if (std.mem.endsWith(u8, judged.why, "is a symlink"))
+                return r.refuse("{s}: {s} is a symlink. Name/version must stay a real directory", .{ rel, judged.at });
+            if (std.mem.endsWith(u8, judged.why, "is a file"))
+                return r.refuse("{s} is a file, not an existing rebuild directory", .{path});
+            if (std.mem.endsWith(u8, judged.why, "is a special file"))
+                return r.refuse("{s} is a special file, not an existing rebuild directory", .{path});
+            return r.refuse("{s}", .{judged.why});
+        },
+    }
 }
 
 /// What a path of the kind `k`, not a directory, is, as a refusal says it.
@@ -622,10 +754,45 @@ fn notADirectory(k: []const u8) []const u8 {
 
 fn removeGenerationModules(r: *R, generation_root: []const u8) E!void {
     const modules = try std.fs.path.join(r.a, &.{ admin.abspath(r.a, generation_root), "modules" });
-    if (isKind(modules, "symlink")) return r.refuse("refusing to clear a symlinked module stage: {s}", .{modules});
+    switch (pathwalk.classify(modules)) {
+        .kind => |k| {
+            if (k == .symlink) return r.refuse("refusing to clear a symlinked module stage: {s}", .{modules});
+            if (k != .dir) return;
+        },
+        .failed => |f| return r.refuse("{s} cannot be classified: {s}", .{ f.here, main_mod.osError(r.a, f.err, f.here) }),
+    }
     // remove_generation_tree: owned directories on one filesystem, each
     // opened 0700 when a sealed build left it without write or search.
-    if (isKind(modules, "dir")) admin.removeTree(r.ctx, modules, admin.abspath(r.a, generation_root));
+    admin.removeTree(r.ctx, modules, admin.abspath(r.a, generation_root));
+}
+
+/// Drop each recorded install directory before eb rebuilds it. `removeTree`
+/// unlinks children and does not follow a link, so an interior symlink
+/// cannot be written through. The software and modules roots stay. A real
+/// directory is removed at every path length. A stat that cannot classify
+/// the directory is refused, and is never treated as absent.
+fn clearRebuiltStages(r: *R) E!void {
+    const gen = r.str("generation_root");
+    if (gen.len == 0) return;
+    const saved = r.why;
+    const roots = stageRootPaths(r, gen);
+    var list: std.ArrayList([]const u8) = .empty;
+    rememberKnownStages(r, roots.software, &list);
+    rememberModuleFiles(r, gen, roots.software, roots.modules, &list) catch {};
+    r.why = saved;
+    const boundary = admin.abspath(r.a, gen);
+    const software = admin.abspath(r.a, roots.software);
+    const modules = admin.abspath(r.a, roots.modules);
+    for (list.items) |path| {
+        const abs = admin.abspath(r.a, path);
+        switch (pathwalk.classify(abs)) {
+            .kind => |k| if (k != .dir) continue,
+            .failed => |f| return r.refuse("{s} cannot be classified: {s}", .{ f.here, main_mod.osError(r.a, f.err, f.here) }),
+        }
+        if (std.mem.eql(u8, abs, boundary) or std.mem.eql(u8, abs, software) or std.mem.eql(u8, abs, modules)) continue;
+        if (!admin.isWithin(r.a, abs, boundary)) continue;
+        admin.removeTree(r.ctx, abs, boundary);
+    }
 }
 
 fn build(r: *R) E!u8 {
@@ -636,6 +803,7 @@ fn build(r: *R) E!u8 {
     const gen = r.str("generation_root");
     atomic.makedirs(gen) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, gen)});
     try removeGenerationModules(r, gen);
+    try clearRebuiltStages(r);
     try hit(r, r.faults(), "build.start");
     const filtered = engine.ensureRebuild(a, engine.filterEbArgsOpts(a, r.spec.eb_args, r.spec.build_dir != null));
     var cmd: std.ArrayList([]const u8) = .empty;
@@ -733,10 +901,427 @@ fn enforceManifest(r: *R) E!void {
 
 // ---- plan ---------------------------------------------------------------
 
+/// The software and modules paths `build` passes to eb, for every backend.
+/// `bwrap_info.json` must not replace or narrow them.
+fn stageRootPaths(r: *R, gen: []const u8) struct { software: []const u8, modules: []const u8 } {
+    const a = r.a;
+    return .{
+        .software = std.fs.path.join(a, &.{ gen, "software" }) catch gen,
+        .modules = std.fs.path.join(a, &.{ gen, "modules" }) catch gen,
+    };
+}
+
+fn refuseStageRoot(r: *R, gen: []const u8, path: []const u8, label: []const u8) E!void {
+    const judged = judgeStaged(r.a, gen, path);
+    if (judged.place == .limit) return r.refuse("{s}", .{judged.why});
+    if (judged.place != .refuse) return;
+    return r.refuse("stage {s} path escapes this run: {s}: {s}", .{ label, path, judged.why });
+}
+
+fn rememberStage(a: Allocator, list: *std.ArrayList([]const u8), path: []const u8) void {
+    if (path.len == 0) return;
+    const abs = admin.abspath(a, path);
+    if (abs.len == 0) return;
+    for (list.items) |have| if (std.mem.eql(u8, have, abs)) return;
+    list.append(a, abs) catch oom();
+}
+
+/// Software installs for every `module_rels` entry, every `modules_plan`
+/// staged path, and every path recorded when eb returned.
+fn rememberKnownStages(r: *R, stage_software: []const u8, list: *std.ArrayList([]const u8)) void {
+    const a = r.a;
+    if (stage_software.len != 0) {
+        var from_journal = false;
+        if (r.get("module_rels")) |v| if (v == .list) {
+            from_journal = true;
+            for (v.list) |x| if (x == .str and x.str.len != 0) {
+                const path = std.fs.path.join(a, &.{ stage_software, x.str }) catch continue;
+                rememberStage(a, list, path);
+            };
+        };
+        if (!from_journal) for (r.spec.module_rels) |rel| {
+            if (rel.len == 0) continue;
+            const path = std.fs.path.join(a, &.{ stage_software, rel }) catch continue;
+            rememberStage(a, list, path);
+        };
+    }
+    for (r.list("modules_plan")) |m| rememberStage(a, list, s(pyfmt.get(m, "staged")));
+    if (r.get("staged_paths")) |v| if (v == .list) for (v.list) |x| if (x == .str) rememberStage(a, list, x.str);
+}
+
+/// Staged installs named by module files under a real modules directory.
+/// An absent modules root adds nothing. Every readable file is recorded.
+/// The first file that cannot be read, or is not UTF-8, is reported after
+/// those paths are kept.
+fn rememberModuleFiles(r: *R, gen: []const u8, stage_software: []const u8, modules: []const u8, list: *std.ArrayList([]const u8)) E!void {
+    if (gen.len == 0 or modules.len == 0 or stage_software.len == 0) return;
+    const judged = judgeStaged(r.a, gen, modules);
+    if (judged.place == .limit) return r.refuse("{s}", .{judged.why});
+    if (judged.place == .absent) return;
+    if (judged.place == .refuse) return r.refuse("stage modules path escapes this run: {s}: {s}", .{ modules, judged.why });
+    var why: []const u8 = "";
+    const tree = discover.walkModuleTree(r.a, modules, &why) catch |err| switch (err) {
+        error.Refused => return r.refuse("{s}", .{why}),
+        else => |e| return e,
+    };
+    if (tree.files.len == 0) return;
+    const read = discover.readModuleTexts(r.a, tree.files) catch |err| return err;
+    var parse_why: []const u8 = "";
+    for (read.files) |path| {
+        const text = read.texts.get(path) orelse continue;
+        const found = discover.stagedInstallPath(r.a, text, stage_software, r.spec.software, &why) catch |err| switch (err) {
+            error.Refused => {
+                if (parse_why.len == 0) parse_why = why;
+                continue;
+            },
+            else => |e| return e,
+        };
+        rememberStage(r.a, list, found.staged);
+    }
+    if (read.why.len != 0) return r.refuse("{s}", .{read.why});
+    if (parse_why.len != 0) return r.refuse("{s}", .{parse_why});
+}
+
+/// Write the staged-path list into the journal. Called as soon as eb
+/// returns, including from `failRun`, so a later resume can judge the
+/// paths after the module files are gone. A scan failure is kept on the
+/// journal after every path that could be named.
+fn recordStagedPaths(r: *R) E!void {
+    const gen = r.str("generation_root");
+    if (gen.len == 0) return;
+    const roots = stageRootPaths(r, gen);
+    var list: std.ArrayList([]const u8) = .empty;
+    rememberKnownStages(r, roots.software, &list);
+    const scanned = rememberModuleFiles(r, gen, roots.software, roots.modules, &list);
+    r.set("staged_paths", pyList(r.a, list.items));
+    scanned catch |err| switch (err) {
+        error.Refused => {
+            r.set("stage_scan_error", Py.s(r.why));
+            return err;
+        },
+        else => |e| return e,
+    };
+}
+
+/// An open or a directory read that ran out of descriptors is the errno
+/// text. Any other failure of that call is the same kind of operating-system
+/// error. Neither is a stage escape.
+fn resourceOrOs(r: *R, err: sys.Error, path: []const u8) E {
+    if (fileLimit(err)) {
+        const errno = sys.last_errno;
+        return r.refuse("{s}", .{main_mod.errnoPath(r.a, errno, path)});
+    }
+    return r.refuse("{s}", .{main_mod.osError(r.a, err, path)});
+}
+
+fn dotName(name: []const u8) bool {
+    return name.len > 0 and name[0] == '.';
+}
+
+/// Components under `software` the walk will list. A deeper chain is refused.
+const software_walk_depth: usize = 32;
+
+/// EasyBuild hierarchy roots. The version directory is the third component
+/// under one of these, and the second component under any other name.
+fn hierarchyRoot(name: []const u8) bool {
+    return std.mem.eql(u8, name, "Core") or std.mem.eql(u8, name, "Compiler") or std.mem.eql(u8, name, "MPI");
+}
+
+/// `non_dot` is the non-dot components under `software`, including this
+/// directory. A name/version install closes the second component. Core,
+/// Compiler, and MPI close the third.
+fn atVersionDepth(non_dot: []const []const u8) bool {
+    if (non_dot.len < 2) return false;
+    if (hierarchyRoot(non_dot[0])) return non_dot.len >= 3;
+    return true;
+}
+
+const SoftwareChild = struct {
+    name: []const u8,
+    st: fsx.Stat,
+};
+
+/// Classify `st` from the parent descriptor. A directory is left to the
+/// caller. A dot-named regular file is left. Any other symlink, fifo,
+/// socket, or regular file is refused.
+fn refuseClassified(r: *R, path: []const u8, name: []const u8, st: fsx.Stat) E!void {
+    if (st.isLink())
+        return r.refuse("staged installation escapes this run: {s}: {s}", .{ path, stageWhy(r.a, path, "is a symlink") });
+    if (st.isReg()) {
+        if (dotName(name)) return;
+        return r.refuse("staged installation escapes this run: {s}: {s}", .{ path, stageWhy(r.a, path, "is a file") });
+    }
+    if (st.isDir()) return;
+    return r.refuse("staged installation escapes this run: {s}: {s}", .{ path, stageWhy(r.a, path, "is a special file") });
+}
+
+fn refuseStat(r: *R, path: []const u8, err: sys.Error) E {
+    if (limitJudgment(r.a, err, path)) |limited| return r.refuse("{s}", .{limited.why});
+    return r.refuse("staged installation escapes this run: {s}: {s}", .{ path, main_mod.osError(r.a, err, path) });
+}
+
+/// EasyBuild's install lock: a directory or a regular file directly under
+/// `software/.locks` whose name ends with `.lock`. A symlink, a fifo, or a
+/// socket with that name is not a lock. `st` comes from the parent descriptor.
+fn easybuildLock(in_software_locks: bool, child: []const u8, st: fsx.Stat) bool {
+    if (!in_software_locks) return false;
+    if (!std.mem.endsWith(u8, child, ".lock")) return false;
+    return st.isDir() or st.isReg();
+}
+
+/// Children of `fd`, classified with `statAt` on that descriptor. A failed
+/// stat refuses: the component cannot be classified.
+fn readSoftwareChildren(r: *R, fd: sys.fd_t, dir: []const u8) E![]const SoftwareChild {
+    var it = fsx.DirIter.init(r.a, fd) catch return error.OutOfMemory;
+    defer it.deinit(r.a);
+    var kids: std.ArrayList(SoftwareChild) = .empty;
+    while (it.next() catch |err| return resourceOrOs(r, err, dir)) |e| {
+        if (e.name.len == 0) continue;
+        const name = r.a.dupe(u8, e.name) catch return error.OutOfMemory;
+        const here = try std.fs.path.join(r.a, &.{ dir, name });
+        const st = fsx.statAt(fd, name, false) catch |err| return refuseStat(r, here, err);
+        kids.append(r.a, .{ .name = name, .st = st }) catch return error.OutOfMemory;
+    }
+    return kids.items;
+}
+
+fn openSoftwareRel(r: *R, software_fd: sys.fd_t, rel: []const u8, path: []const u8) E!sys.fd_t {
+    return prefix_mod.openDirComponents(software_fd, rel) catch |err| switch (err) {
+        error.Outside => return r.refuse("staged installation escapes this run: {s}: {s}", .{ path, stageWhy(r.a, path, "is outside the recorded prefix") }),
+        else => |e| return refuseStat(r, path, e),
+    };
+}
+
+/// One walk on directory descriptors. `software_fd` stays open. Each listed
+/// directory is opened from it with `openDirComponents`, which opens the next
+/// component before it closes the current one. A known rel does the same from
+/// `software_fd`. Three descriptors are open across that call. A dot-named
+/// directory is opened at any depth. A non-dot directory at version depth
+/// stays closed: the node was judged from the parent descriptor. Core,
+/// Compiler, and MPI stay open through the name directory, so a symlink at
+/// `Core/GCC/13` or `Compiler/GCCcore/system` is refused. A link inside the
+/// closed install is left.
+fn guardInstallComponents(r: *R, software: []const u8) E!void {
+    const abs = admin.abspath(r.a, software);
+    const protected = std.fs.path.dirname(abs) orelse abs;
+    const fd = switch (openProtected(abs, protected)) {
+        .fd => |opened| opened,
+        .root => |err| return refuseStat(r, abs, err),
+        .outside => return r.refuse("staged installation escapes this run: {s}: {s}", .{ abs, stageWhy(r.a, abs, "is outside the recorded prefix") }),
+        .blocked => |b| {
+            const judged = judgeOpenError(r.a, b.parent, b.comp, b.here, b.err);
+            sys.close(b.parent);
+            if (judged.place == .limit) return r.refuse("{s}", .{judged.why});
+            if (judged.place == .absent) return;
+            return r.refuse("staged installation escapes this run: {s}: {s}", .{ abs, judged.why });
+        },
+    };
+    defer sys.close(fd);
+    try guardSoftwareTree(r, fd, abs, "", &.{}, 0, true, false);
+    try guardKnownRels(r, fd, abs);
+}
+
+fn guardSoftwareTree(
+    r: *R,
+    software_fd: sys.fd_t,
+    dir_path: []const u8,
+    rel: []const u8,
+    non_dot: []const []const u8,
+    depth: usize,
+    is_software: bool,
+    in_software_locks: bool,
+) E!void {
+    if (depth > software_walk_depth)
+        return r.refuse("staged installation escapes this run: {s}: the path has more than {d} components under software", .{ dir_path, software_walk_depth });
+    const owned = rel.len != 0;
+    const fd = if (!owned) software_fd else try openSoftwareRel(r, software_fd, rel, dir_path);
+    const kids = readSoftwareChildren(r, fd, dir_path) catch |err| {
+        if (owned) sys.close(fd);
+        return err;
+    };
+    if (owned) sys.close(fd);
+    for (kids) |kid| {
+        const here = try std.fs.path.join(r.a, &.{ dir_path, kid.name });
+        if (easybuildLock(in_software_locks, kid.name, kid.st)) continue;
+        try refuseClassified(r, here, kid.name, kid.st);
+        if (!kid.st.isDir()) continue;
+        if (depth + 1 > software_walk_depth)
+            return r.refuse("staged installation escapes this run: {s}: the path has more than {d} components under software", .{ here, software_walk_depth });
+        const child_rel = if (rel.len == 0) kid.name else try std.fs.path.join(r.a, &.{ rel, kid.name });
+        if (dotName(kid.name)) {
+            const next_locks = is_software and std.mem.eql(u8, kid.name, ".locks");
+            try guardSoftwareTree(r, software_fd, here, child_rel, non_dot, depth + 1, false, next_locks);
+            continue;
+        }
+        if (non_dot.len >= software_walk_depth)
+            return r.refuse("staged installation escapes this run: {s}: the path has more than {d} components under software", .{ here, software_walk_depth });
+        var next_names: [software_walk_depth][]const u8 = undefined;
+        for (non_dot, 0..) |part, i| next_names[i] = part;
+        next_names[non_dot.len] = kid.name;
+        const next_non_dot = next_names[0 .. non_dot.len + 1];
+        if (atVersionDepth(next_non_dot)) continue;
+        try guardSoftwareTree(r, software_fd, here, child_rel, next_non_dot, depth + 1, false, false);
+    }
+}
+
+/// Each component of a known module rel, classified from the parent
+/// descriptor. The final component is left closed when it is a real directory.
+/// A stat that cannot classify the component refuses. An absent component stops
+/// the walk.
+fn guardKnownRels(r: *R, software_fd: sys.fd_t, software: []const u8) E!void {
+    if (r.get("module_rels")) |v| if (v == .list) {
+        for (v.list) |x| if (x == .str and x.str.len != 0) try guardOneRel(r, software_fd, software, x.str);
+        return;
+    };
+    for (r.spec.module_rels) |rel| if (rel.len != 0) try guardOneRel(r, software_fd, software, rel);
+}
+
+fn guardOneRel(r: *R, software_fd: sys.fd_t, software: []const u8, rel: []const u8) E!void {
+    var fd = software_fd;
+    var owned = false;
+    defer if (owned) sys.close(fd);
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| parts.append(r.a, part) catch return error.OutOfMemory;
+    var acc = software;
+    for (parts.items, 0..) |part, i| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
+            return r.refuse("staged installation escapes this run: {s}: {s}", .{ rel, stageWhy(r.a, rel, "is outside the recorded prefix") });
+        if (i >= software_walk_depth)
+            return r.refuse("staged installation escapes this run: {s}: the path has more than {d} components under software", .{ rel, software_walk_depth });
+        acc = try std.fs.path.join(r.a, &.{ acc, part });
+        const st = fsx.statAt(fd, part, false) catch |err| switch (err) {
+            error.NotFound => return,
+            else => |e| return refuseStat(r, acc, e),
+        };
+        try refuseClassified(r, acc, part, st);
+        const last = i + 1 == parts.items.len;
+        if (last or !st.isDir()) return;
+        const next = fsx.openDir(fd, part, false) catch |err| return refuseStat(r, acc, err);
+        if (owned) sys.close(fd);
+        fd = next;
+        owned = true;
+    }
+}
+
+const GenDir = union(enum) { absent, stop: StageJudgment, fd: sys.fd_t };
+
+/// Open the generation. Components above it are followed. The generation
+/// itself is opened with `O_NOFOLLOW`. An absent generation is allowed.
+/// The caller closes the returned descriptor.
+fn openGenerationDir(a: Allocator, gen_in: []const u8) GenDir {
+    const gen_abs = admin.abspath(a, gen_in);
+    const trimmed = std.mem.trimEnd(u8, gen_abs, "/");
+    const gen = if (gen_abs.len != 0 and trimmed.len == 0) "/" else trimmed;
+    if (gen.len == 0) return .{ .stop = .{ .place = .refuse, .at = gen, .why = stageWhy(a, gen, "is outside the recorded prefix") } };
+    switch (openProtected(gen, gen)) {
+        .fd => |fd| return .{ .fd = fd },
+        .root => |err| {
+            if (limitJudgment(a, err, "/")) |limited| return .{ .stop = limited };
+            return .{ .stop = .{ .place = .refuse, .at = "/", .why = main_mod.osError(a, err, "/") } };
+        },
+        .outside => return .{ .stop = .{ .place = .refuse, .at = gen, .why = stageWhy(a, gen, "is outside the recorded prefix") } },
+        .blocked => |b| {
+            const judged = judgeOpenError(a, b.parent, b.comp, b.here, b.err);
+            sys.close(b.parent);
+            if (judged.place == .absent) return .absent;
+            return .{ .stop = judged };
+        },
+    }
+}
+
+/// Every existing child of the generation, checked with `lstat` from the
+/// generation descriptor. A symlink or a special file is refused. A
+/// regular file is left, including `bwrap_info.json`. A directory is left
+/// for the software and modules checks.
+fn guardGenerationChildren(r: *R) E!void {
+    const gen = admin.abspath(r.a, r.str("generation_root"));
+    if (gen.len == 0) return;
+    const fd = switch (openGenerationDir(r.a, gen)) {
+        .absent => return,
+        .stop => |j| {
+            if (j.place == .limit) return r.refuse("{s}", .{j.why});
+            return r.refuse("generation entry escapes this run: {s}: {s}", .{ j.at, j.why });
+        },
+        .fd => |opened| opened,
+    };
+    defer sys.close(fd);
+    var it = fsx.DirIter.init(r.a, fd) catch return error.OutOfMemory;
+    defer it.deinit(r.a);
+    var bad_path: []const u8 = "";
+    var bad_why: []const u8 = "";
+    while (it.next() catch |err| return resourceOrOs(r, err, gen)) |e| {
+        if (e.name.len == 0) continue;
+        const here = try std.fs.path.join(r.a, &.{ gen, e.name });
+        const st = fsx.statAt(fd, e.name, false) catch |err| return resourceOrOs(r, err, here);
+        if (st.isLink() or (!st.isDir() and !st.isReg())) {
+            if (bad_path.len != 0) continue;
+            bad_path = here;
+            bad_why = stageWhy(r.a, here, if (st.isLink()) "is a symlink" else "is a special file");
+        }
+    }
+    if (bad_path.len == 0) return;
+    return r.refuse("generation entry escapes this run: {s}: {s}", .{ bad_path, bad_why });
+}
+
+/// Judge the software root, the modules root, each child of the generation,
+/// and every recorded stage path. One call, before a journal save, a log
+/// line, or eb. A link inside any install is left. A component that cannot
+/// be classified is refused.
+/// Only an absent path, whose existing ancestors are real directories
+/// inside the generation, may be rebuilt. A module file that cannot be
+/// read is reported ahead of an install component.
+fn guardRecordedStage(r: *R) E!void {
+    const a = r.a;
+    const gen = r.str("generation_root");
+    if (gen.len == 0) return;
+    const roots = stageRootPaths(r, gen);
+    try refuseStageRoot(r, gen, roots.software, "software");
+    try refuseStageRoot(r, gen, roots.modules, "modules");
+    try guardGenerationChildren(r);
+    var component_why: []const u8 = "";
+    guardInstallComponents(r, roots.software) catch |err| switch (err) {
+        error.Refused => component_why = r.why,
+        else => |e| return e,
+    };
+    var list: std.ArrayList([]const u8) = .empty;
+    rememberKnownStages(r, roots.software, &list);
+    var file_why: []const u8 = "";
+    var file_err = false;
+    rememberModuleFiles(r, gen, roots.software, roots.modules, &list) catch |err| switch (err) {
+        error.Refused => {
+            file_err = true;
+            file_why = r.why;
+        },
+        else => |e| return e,
+    };
+    var stage_why: []const u8 = "";
+    var stage_err = false;
+    for (list.items) |path| {
+        if (stage_err) break;
+        const judged = judgeStaged(a, gen, path);
+        if (judged.place == .limit) {
+            stage_err = true;
+            stage_why = judged.why;
+        } else if (judged.place == .refuse) {
+            stage_err = true;
+            stage_why = a.print("staged installation escapes this run: {s}: {s}", .{ path, judged.why }) catch judged.why;
+        }
+    }
+    if (file_err) return r.refuse("{s}", .{file_why});
+    if (component_why.len != 0) return r.refuse("{s}", .{component_why});
+    if (stage_err) return r.refuse("{s}", .{stage_why});
+}
+
 fn stageRoots(r: *R, gen: []const u8) E!struct { software: []const u8, modules: []const u8, how: []const u8 } {
     const a = r.a;
-    if (!std.mem.eql(u8, r.spec.backend, "bwrap"))
-        return .{ .software = try std.fs.path.join(a, &.{ gen, "software" }), .modules = try std.fs.path.join(a, &.{ gen, "modules" }), .how = "installpath" };
+    if (!std.mem.eql(u8, r.spec.backend, "bwrap")) {
+        const software = try std.fs.path.join(a, &.{ gen, "software" });
+        const modules = try std.fs.path.join(a, &.{ gen, "modules" });
+        try refuseStageRoot(r, gen, software, "software");
+        try refuseStageRoot(r, gen, modules, "modules");
+        return .{ .software = software, .modules = modules, .how = "installpath" };
+    }
     const info_path = try std.fs.path.join(a, &.{ gen, "bwrap_info.json" });
     if (!isKind(info_path, "file")) return r.refuse("bwrap backend finished without {s}; nothing was published", .{info_path});
     const raw = try readBytes(r, info_path, .refuse);
@@ -775,25 +1360,28 @@ fn stageRoots(r: *R, gen: []const u8) E!struct { software: []const u8, modules: 
         how = "easybuild-5.3-layout";
     }
     for ([_][2][]const u8{ .{ "software", software }, .{ "modules", modules } }) |p| {
-        if (!admin.isWithin(a, p[1], gen)) return r.refuse("bwrap stage {s} path escapes this run: {s}", .{ p[0], p[1] });
+        try refuseStageRoot(r, gen, p[1], p[0]);
     }
     return .{ .software = software, .modules = modules, .how = how };
 }
 
-fn withWritableDir(r: *R, dir: []const u8) E!?u32 {
-    const st = fsx.statAt(fsx.cwd, dir, true) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, dir)});
-    const mode = st.perm();
-    if (mode & 0o200 != 0) return null;
-    chmod(dir, mode | 0o300) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, dir)});
-    return mode;
+fn mapSeal(r: *R, err: dirseal.Error, why: []const u8) E {
+    return switch (err) {
+        error.Refused => r.refuse("{s}", .{why}),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+fn chmodAt(dir: sys.fd_t, name: []const u8, mode: u32) sys.Error!void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = try sys.z(&zb, name);
+    while (true) {
+        if (try sys.result(linux.fchmodat(dir, z.ptr, @intCast(mode)))) |_| return;
+    }
 }
 
 fn chmod(p: []const u8, mode: u32) sys.Error!void {
-    var zb: [sys.path_max:0]u8 = undefined;
-    const z = try sys.z(&zb, p);
-    while (true) {
-        if (try sys.result(linux.fchmodat(linux.AT.FDCWD, z.ptr, @intCast(mode)))) |_| return;
-    }
+    return chmodAt(linux.AT.FDCWD, p, mode);
 }
 
 fn plan(r: *R) E!void {
@@ -814,6 +1402,9 @@ fn plan(r: *R) E!void {
     for (ordered.order) |path| {
         const rel = modulefile.relpath(a, path, roots.modules);
         const inst = discover.swapInstallFor(a, ordered.texts.get(path).?, roots.software, r.spec.software, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
+        const staged_place = judgeStaged(a, gen, inst.staged);
+        if (staged_place.place == .limit) return r.refuse("{s}", .{staged_place.why});
+        if (staged_place.place == .refuse) return r.refuse("staged installation escapes this run: {s}: {s}", .{ inst.staged, staged_place.why });
         if (!generationComplete(a, inst.staged)) return r.refuse("{s} is not a complete staged installation", .{inst.staged});
         if (isKind(inst.staged, "symlink")) return r.refuse("staged installation {s} is a symlink", .{inst.staged});
         if (isKind(inst.live, "symlink")) return r.refuse("{s} is a symlink. Name/version must stay a real directory", .{inst.live});
@@ -823,7 +1414,13 @@ fn plan(r: *R) E!void {
         const live_module = try std.fs.path.join(a, &.{ r.spec.modules, rel });
         if (!admin.isWithin(a, live_module, r.spec.modules)) return r.refuse("module path escapes the module root: {s}", .{rel});
         if (isKind(live_module, "symlink")) return r.refuse("refusing to replace module symlink {s}. The module file that is the pointer must be a regular file", .{live_module});
-        if (symlinkComponent(a, live_module)) |c| return r.refuse("{s} is a symlink", .{c});
+        const module_parent = std.fs.path.dirname(live_module) orelse "/";
+        const module_place = judgeStaged(a, r.spec.modules, module_parent);
+        if (module_place.place == .limit) return r.refuse("{s}", .{module_place.why});
+        if (module_place.place == .refuse) {
+            if (std.mem.endsWith(u8, module_place.why, "is a symlink")) return r.refuse("{s} is a symlink", .{module_place.at});
+            return r.refuse("{s}", .{module_place.why});
+        }
         const lk = kind(live_module);
         if (!std.mem.eql(u8, lk, "missing") and !std.mem.eql(u8, lk, "file")) return r.refuse("{s} is not a regular file", .{live_module});
         try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = inst.text, .live_module = live_module, .path = path });
@@ -842,9 +1439,18 @@ fn plan(r: *R) E!void {
             .{ .key = "sha256", .value = Py.s(sha(a, d.text)) },
         } };
         const stamp_text = try a.print("{s}\n", .{try json.dumps(a, stamp, 2, true)});
-        const sealed = try withWritableDir(r, d.staged);
-        const res = write(r, try std.fs.path.join(a, &.{ d.staged, ".eb-staged-rebuild-complete" }), stamp_text, try a.print("stamp:{s}", .{d.rel}), null, r.faults());
-        if (sealed) |m| chmod(d.staged, m) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, d.staged)});
+        const stamp_path = try std.fs.path.join(a, &.{ d.staged, ".eb-staged-rebuild-complete" });
+        const stamp_step = try a.print("stamp:{s}", .{d.rel});
+        var seal_why: []const u8 = "";
+        var held = dirseal.holdDirectory(a, d.staged, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+        // atomicWrite flushes the parent. A held directory is still in the
+        // replaced mode, so the completion file is written without that
+        // flush and the directory is flushed after the lists are restored.
+        const res: E!void = if (held == null)
+            write(r, stamp_path, stamp_text, stamp_step, null, r.faults())
+        else
+            dirseal.writeHeld(a, held.?.fd, stamp_path, stamp_text, stamp_step, r.faults(), &seal_why) catch |err| mapSeal(r, err, seal_why);
+        if (held) |*h| dirseal.Hold.finish(h, d.staged, &seal_why) catch |err| return mapSeal(r, err, seal_why);
         try res;
         const existed = isKind(d.live_module, "file");
         var old_hash: Py = .null;
@@ -892,18 +1498,23 @@ fn plan(r: *R) E!void {
 
 fn generationComplete(a: Allocator, path: []const u8) bool {
     if (!isKind(path, "dir")) return false;
-    for ([_][]const u8{ "PAYLOAD", ".eb-staged-rebuild-complete" }) |n| if (isKind(std.fs.path.join(a, &.{ path, n }) catch return false, "file")) return true;
+    for ([_][]const u8{ "PAYLOAD", ".eb-staged-rebuild-complete" }) |n| {
+        const child = std.fs.path.join(a, &.{ path, n }) catch return false;
+        if (isKind(child, "file")) return true;
+    }
     return installCompleteMeta(a, path);
 }
 
 fn installCompleteMeta(a: Allocator, path: []const u8) bool {
     const meta = std.fs.path.join(a, &.{ path, "easybuild" }) catch return false;
     if (!isKind(meta, "dir")) return false;
-    const fd = fsx.openDir(fsx.cwd, meta, false) catch return false;
+    const fd = pathwalk.openDir(meta, false) catch return false;
     defer sys.close(fd);
     var it = fsx.DirIter.init(a, fd) catch return false;
     while (it.next() catch null) |e| {
-        if (std.mem.endsWith(u8, e.name, ".eb") and isKind(std.fs.path.join(a, &.{ meta, e.name }) catch continue, "file")) return true;
+        if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
+        const child = std.fs.path.join(a, &.{ meta, e.name }) catch continue;
+        if (isKind(child, "file")) return true;
     }
     return false;
 }
@@ -912,7 +1523,8 @@ fn installCompleteMeta(a: Allocator, path: []const u8) bool {
 /// stamp is not build evidence.
 fn installComplete(a: Allocator, path: []const u8) bool {
     if (!isKind(path, "dir")) return false;
-    if (isKind(std.fs.path.join(a, &.{ path, "PAYLOAD" }) catch return false, "file")) return true;
+    const payload = std.fs.path.join(a, &.{ path, "PAYLOAD" }) catch return false;
+    if (isKind(payload, "file")) return true;
     return installCompleteMeta(a, path);
 }
 
@@ -923,7 +1535,7 @@ fn installComplete(a: Allocator, path: []const u8) bool {
 pub fn treeRunId(a: Allocator, path: []const u8) ?[]const u8 {
     const stamp = std.fs.path.join(a, &.{ path, ".eb-staged-rebuild-complete" }) catch return null;
     if (!isKind(stamp, "file")) return null;
-    const f = fsx.openRegular(fsx.cwd, stamp, true) catch return null;
+    const f = pathwalk.openFile(stamp, true) catch return null;
     defer sys.close(f.fd);
     const raw = fsx.readAll(a, f.fd, 1 << 20) catch return null;
     const v = json.toPy(a, json.parse(a, raw) catch return null) catch return null;
@@ -942,20 +1554,30 @@ fn requireExchange(r: *R) bool {
 }
 
 fn swapPair(r: *R, live: []const u8, retired: []const u8, faults: atomic.Faults, step: []const u8) E![]const u8 {
+    try stopIfLanded(r);
+    armRun(r);
     var why: swap.Why = .{};
-    const m = swap.swapDirectories(r.a, live, retired, allowExchange(r), !requireExchange(r), faults, step, &why) catch |err| return switch (err) {
-        error.Refused => r.refuse("{s}", .{why.msg}),
-        error.NeedsIntervention => r.intervene("{s}", .{why.msg}),
-        error.Failed => r.refuse("{s}", .{why.msg}),
+    const m = swap.swapDirectories(r.a, live, retired, allowExchange(r), !requireExchange(r), faults, step, &why) catch |err| switch (err) {
+        error.Refused => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => {
+            if (swap.landedStop() and ownsEither(r, live, retired)) try persistLandedStop(r);
+            return r.intervene("{s}", .{why.msg});
+        },
+        error.Failed => return r.refuse("{s}", .{why.msg}),
     };
     return @tagName(m);
 }
 
 fn recoverPair(r: *R, live: []const u8, retired: []const u8) E!void {
+    try stopIfLanded(r);
+    armRun(r);
     var why: swap.Why = .{};
-    swap.recoverInterrupted(r.a, live, retired, &why) catch |err| return switch (err) {
-        error.Refused, error.Failed => r.refuse("{s}", .{why.msg}),
-        error.NeedsIntervention => r.intervene("{s}", .{why.msg}),
+    swap.recoverInterrupted(r.a, live, retired, &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => {
+            if (swap.landedStop() and ownsEither(r, live, retired)) try persistLandedStop(r);
+            return r.intervene("{s}", .{why.msg});
+        },
     };
 }
 
@@ -998,49 +1620,504 @@ fn prepareBackup(r: *R, m: Py) E!void {
     }
 }
 
-fn moveSealed(r: *R, source: []const u8, destination: []const u8) E!void {
-    const st = fsx.statAt(fsx.cwd, source, true) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
-    const mode = st.perm();
-    if (mode & 0o200 == 0) chmod(source, mode | 0o300) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
-    sys.renameat(fsx.cwd, source, fsx.cwd, destination) catch |err| {
-        if (mode & 0o200 == 0) chmod(source, mode) catch |restore| return r.refuse("{s}", .{main_mod.osError(r.a, restore, source)});
+pub const StageParent = struct { fd: sys.fd_t, name: []const u8 };
+
+/// The parent of `path`, opened from `/` one component at a time.
+/// `root` is only the lexical bound: `path` must name a child of `root`.
+/// A symlink above the recorded software prefix or state root is followed.
+/// A symlink inside either tree is `error.NotDir`. With nothing recorded,
+/// every symlink is `error.NotDir`, including one above `root`.
+pub fn pinStageParent(root: []const u8, path: []const u8) (sys.Error || error{Outside})!StageParent {
+    const trimmed = std.mem.trimEnd(u8, root, "/");
+    const base = if (trimmed.len == 0 and root.len != 0) "/" else trimmed;
+    if (base.len == 0) return error.Outside;
+    const rest = if (std.mem.eql(u8, base, "/")) blk: {
+        if (path.len < 2 or path[0] != '/') return error.Outside;
+        break :blk path[1..];
+    } else blk: {
+        if (path.len <= base.len or !std.mem.startsWith(u8, path, base) or path[base.len] != '/') return error.Outside;
+        break :blk path[base.len + 1 ..];
+    };
+    const cut = std.mem.findScalarLast(u8, rest, '/');
+    const name = if (cut) |i| rest[i + 1 ..] else rest;
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.Outside;
+    // The parent is a slice of `path`. Opening it does not copy the path
+    // into a PATH_MAX buffer, so a parent of any length still yields a
+    // descriptor for renameat.
+    const parent_path = if (cut == null) base else blk: {
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.Outside;
+        break :blk if (slash == 0) "/" else path[0..slash];
+    };
+    const fd = try openFollowing(parent_path, protectedFor(parent_path));
+    return .{ .fd = fd, .name = name };
+}
+
+/// Software prefixes and state roots whose interior is opened with
+/// `O_NOFOLLOW`. Components above those paths are followed. A command
+/// records the paths it is publishing or rolling back; tests that never
+/// record one keep the old refusal of every symlink. The bytes are copied
+/// so a caller's arena can be freed while the pins remain.
+const pin_slots = 8;
+threadlocal var pin_store: [pin_slots][sys.path_max]u8 = undefined;
+threadlocal var pin_len: [pin_slots]usize = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+
+fn pinAt(i: usize) []const u8 {
+    return pin_store[i][0..pin_len[i]];
+}
+
+fn pinCount() usize {
+    var n: usize = 0;
+    for (pin_len) |len| if (len != 0) {
+        n += 1;
+    };
+    return n;
+}
+
+fn pinHolds(path: []const u8) bool {
+    if (path.len == 0) return false;
+    for (0..pin_slots) |i| if (pin_len[i] == path.len and std.mem.eql(u8, pinAt(i), path)) return true;
+    return false;
+}
+
+fn clearPinRoots() void {
+    pin_len = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+}
+
+fn rememberPin(path: []const u8) void {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0 or trimmed.len >= sys.path_max) return;
+    if (pinHolds(trimmed)) return;
+    for (0..pin_slots) |i| if (pin_len[i] == 0) {
+        @memcpy(pin_store[i][0..trimmed.len], trimmed);
+        pin_len[i] = trimmed.len;
+        return;
+    };
+}
+
+fn armRun(r: *R) void {
+    const software = if (r.spec.software.len != 0) r.spec.software else r.str("software");
+    const state_root = if (r.spec.state_root.len != 0) r.spec.state_root else r.str("state_root");
+    const sw = std.mem.trimEnd(u8, software, "/");
+    const st = std.mem.trimEnd(u8, state_root, "/");
+    if (sw.len == 0 and st.len == 0) return;
+    // Pins left by another command in this process name other trees.
+    if (!pinHolds(sw) and !pinHolds(st) and pinCount() != 0) clearPinRoots();
+    rememberPin(sw);
+    rememberPin(st);
+}
+
+fn underPath(path: []const u8, root: []const u8) bool {
+    if (root.len == 0) return false;
+    if (std.mem.eql(u8, path, root)) return true;
+    return path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/';
+}
+
+fn protectedFor(path: []const u8) []const u8 {
+    var best: []const u8 = "";
+    for (0..pin_slots) |i| {
+        const root = pinAt(i);
+        if (underPath(path, root) and root.len > best.len) best = root;
+    }
+    return best;
+}
+
+const OpenStop = pathwalk.OpenStop;
+
+/// Open `path` from `/`, one component at a time. `pathwalk.openProtected`
+/// follows a component while its parent is strictly above `protected` and
+/// refuses `..`. Two descriptors are open across that call.
+fn openProtected(path: []const u8, protected: []const u8) OpenStop {
+    return pathwalk.openProtected(path, protected);
+}
+
+fn openFollowing(path: []const u8, protected: []const u8) (sys.Error || error{Outside})!sys.fd_t {
+    switch (openProtected(path, protected)) {
+        .fd => |fd| return fd,
+        .root => |err| return err,
+        .outside => return error.Outside,
+        .blocked => |b| {
+            sys.close(b.parent);
+            return b.err;
+        },
+    }
+}
+
+/// Open `path` itself. A symlink above a recorded prefix is followed.
+/// A symlink inside the software tree or the state root is `error.NotDir`.
+pub fn openPinnedDir(path: []const u8) sys.Error!sys.fd_t {
+    return openFollowing(path, protectedFor(path)) catch |err| switch (err) {
+        error.Outside => error.NotDir,
+        else => |e| e,
+    };
+}
+
+fn openStageParent(r: *R, staged: []const u8) E!StageParent {
+    armRun(r);
+    return pinStageParent(r.str("generation_root"), staged) catch |err| switch (err) {
+        error.Outside => r.refuse("staged installation escapes this run: {s}", .{staged}),
+        else => r.refuse("{s}", .{main_mod.osError(r.a, err, staged)}),
+    };
+}
+
+fn closeFd(fd: sys.fd_t) sys.Error!void {
+    return prefix_mod.closeChecked(fd);
+}
+
+fn fsyncClose(r: *R, fd: sys.fd_t, path: []const u8) E!void {
+    if (comptime atomic.replaceable) {
+        if (test_fsync_close_fail.len != 0 and std.mem.eql(u8, path, test_fsync_close_fail)) {
+            sys.close(fd);
+            sys.last_errno = .IO;
+            return r.refuse("{s}", .{main_mod.osError(r.a, error.Unexpected, path)});
+        }
+    }
+    prefix_mod.fsyncCloseFd(fd) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, path)});
+}
+
+/// Write back a journal that names `path`. The journal stays, and `fd` stays
+/// open. The live mode stays. False when there is no journal.
+fn restoreParentJournal(r: *R, fd: sys.fd_t, path: []const u8) E!bool {
+    var why: []const u8 = "";
+    const holder = pinStageParent("/", path) catch |err| switch (err) {
+        error.Outside => return r.refuse("parent escapes the prefix: {s}", .{path}),
+        else => return r.refuse("{s}", .{main_mod.osError(r.a, err, path)}),
+    };
+    defer sys.close(holder.fd);
+    // The list goes back. The live mode stays, so the kernel does not refuse a
+    // later rename or journal unlink in this parent with EACCES when the
+    // journal recorded mode 0555.
+    return dirseal.restoreOwnJournal(r.a, fd, path, &why) catch |err| mapSeal(r, err, why);
+}
+
+/// Put a journal that names `path` back onto the open directory, then flush
+/// and close it. The journal stays when the flush fails, so a retry can put
+/// the list back again. `fd` is closed on every path.
+fn fsyncParentRestored(r: *R, fd: sys.fd_t, path: []const u8) E!void {
+    var why: []const u8 = "";
+    const holder = pinStageParent("/", path) catch |err| {
+        sys.close(fd);
+        return switch (err) {
+            error.Outside => r.refuse("parent escapes the prefix: {s}", .{path}),
+            else => r.refuse("{s}", .{main_mod.osError(r.a, err, path)}),
+        };
+    };
+    defer sys.close(holder.fd);
+    const restored = dirseal.restoreNamed(r.a, fd, holder.fd, holder.name, path, &why) catch |err| {
+        sys.close(fd);
+        return mapSeal(r, err, why);
+    };
+    try fsyncClose(r, fd, path);
+    if (!restored) return;
+    const parent_path = std.fs.path.dirname(path) orelse "/";
+    dirseal.dropNamed(r.a, holder.fd, holder.name, parent_path, &why) catch |err| return mapSeal(r, err, why);
+}
+
+fn moveSealed(r: *R, parent: StageParent, source: []const u8, destination: []const u8) E!sys.fd_t {
+    const fd = fsx.openDir(parent.fd, parent.name, false) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+    const dest_fd = moveSealedOpened(r, parent, fd, source, destination) catch |err| {
+        sys.close(fd);
+        return err;
+    };
+    closeFd(fd) catch |err| {
+        sys.close(dest_fd);
+        return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)});
+    };
+    return dest_fd;
+}
+
+/// Test-only: force the same-file check to fail, fail the mode restore,
+/// fail the reverse rename, and fail the Nth flush of the undo (1 is the
+/// directory, then each pinned parent). `test_fsync_close_fail` is a
+/// directory path whose fsyncClose fails after closing the descriptor.
+var test_mismatch: bool = false;
+var test_restore_mode_fail: bool = false;
+var test_restore_list_fail: bool = false;
+var test_reverse_rename_fail: bool = false;
+var undo_flush_fail_at: usize = 0;
+var undo_flush_count: usize = 0;
+var test_fsync_close_fail: []const u8 = "";
+
+fn mismatchInjected() bool {
+    if (comptime !atomic.replaceable) return false;
+    return test_mismatch;
+}
+
+fn flushFd(fd: sys.fd_t) sys.Error!void {
+    if (comptime atomic.replaceable) {
+        undo_flush_count += 1;
+        if (undo_flush_fail_at != 0 and undo_flush_count == undo_flush_fail_at) {
+            sys.last_errno = .IO;
+            return error.Unexpected;
+        }
+    }
+    // The same fsync a test replaces, so a parent flush records the access
+    // list that was durable at that call. A release build's ops are the
+    // real call.
+    while (true) {
+        if (try sys.result(atomic.ops.fsync(fd))) |_| return;
+    }
+}
+
+fn reverseBlocked() bool {
+    if (comptime !atomic.replaceable) return false;
+    return test_reverse_rename_fail;
+}
+
+fn restoreMode(fd: sys.fd_t, mode: u32) sys.Error!void {
+    if (comptime atomic.replaceable) {
+        if (test_restore_mode_fail) {
+            sys.last_errno = .IO;
+            return error.Unexpected;
+        }
+    }
+    return sys.fchmod(fd, @intCast(mode));
+}
+
+fn sealIntervene(r: *R, comptime f: []const u8, args: anytype) E {
+    r.set("seal_stopped", .{ .bool = true });
+    if (r.path.len != 0) try r.save("journal.seal_stopped");
+    return r.intervene(f, args);
+}
+
+fn landedStopped(r: *R) bool {
+    return pyfmt.truthy(r.get("landed_stopped"));
+}
+
+/// The in-memory stop dies with the process. The journal keeps it, the
+/// same way `seal_stopped` is kept.
+fn persistLandedStop(r: *R) E!void {
+    if (landedStopped(r)) return;
+    r.set("landed_stopped", .{ .bool = true });
+    if (r.path.len != 0) try r.save("journal.landed_stopped");
+}
+
+fn stopIfLanded(r: *R) E!void {
+    if (!landedStopped(r)) return;
+    return r.intervene("the run stops for intervention and keeps the landed names", .{});
+}
+
+fn moveSealedOpened(r: *R, parent: StageParent, fd: sys.fd_t, source: []const u8, destination: []const u8) E!sys.fd_t {
+    armRun(r);
+    const st = fsx.fstat(fd) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+    // Pin the destination parent from the root, one component at a time.
+    // A path rename would follow a symlink in any parent and land the tree there.
+    const dest_parent = pinStageParent("/", destination) catch |err| switch (err) {
+        error.Outside => return r.refuse("live destination escapes the prefix: {s}", .{destination}),
+        else => return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)}),
+    };
+    errdefer sys.close(dest_parent.fd);
+    var seal_why: []const u8 = "";
+    var ticket = dirseal.arm(r.a, fd, parent.fd, parent.name, source, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+    defer if (ticket) |*t| t.deinit();
+    const source_parent = std.fs.path.dirname(source) orelse "/";
+    sys.renameat(parent.fd, parent.name, dest_parent.fd, dest_parent.name) catch |err| {
+        if (ticket) |*t| {
+            dirseal.restore(r.a, fd, t, source, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
+            dirseal.syncFd(fd, source, &seal_why) catch |sync_err| return mapSeal(r, sync_err, seal_why);
+            dirseal.dropNamed(r.a, parent.fd, parent.name, source_parent, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
+        }
         if (err == error.CrossDevice) return r.refuse("the stage and live software tree are on different filesystems; place --state-root beside the software tree", .{});
         return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
     };
-    if (mode & 0o200 == 0) chmod(destination, mode) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)});
+    const dest = fsx.statAt(dest_parent.fd, dest_parent.name, false) catch |err| {
+        if (ticket) |*t| dirseal.restore(r.a, fd, t, destination, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
+        return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)});
+    };
+    if (dest.dev != st.dev or dest.ino != st.ino or mismatchInjected()) {
+        if (reverseBlocked()) {
+            if (ticket) |*t| dirseal.restore(r.a, fd, t, source, &seal_why) catch return sealIntervene(r, "{s}", .{seal_why});
+            sys.last_errno = .IO;
+            return sealIntervene(r, "{s}", .{main_mod.osError(r.a, error.Unexpected, destination)});
+        }
+        sys.renameat(dest_parent.fd, dest_parent.name, parent.fd, parent.name) catch |back| {
+            if (ticket) |*t| dirseal.restore(r.a, fd, t, source, &seal_why) catch return sealIntervene(r, "{s}", .{seal_why});
+            return sealIntervene(r, "{s}", .{main_mod.osError(r.a, back, destination)});
+        };
+        // Put the mode and the access list back before any flush. The
+        // directory and both parents are flushed even when that restore
+        // fails, and even when the first flush fails. A parent that has
+        // its own journal is written back before that parent's flush. A
+        // failed write-back skips the flush and leaves the seal journal.
+        var mode_err: ?sys.Error = null;
+        var list_err = false;
+        if (ticket) |*t| {
+            const skip_list = if (comptime atomic.replaceable) test_restore_list_fail else false;
+            if (skip_list) {
+                list_err = true;
+            } else if (dirseal.writeListsBack(r.a, fd, t.acls, source, &seal_why)) |_| {} else |_| {
+                list_err = true;
+            }
+            restoreMode(fd, t.mode) catch |restore| {
+                mode_err = restore;
+            };
+            if (skip_list) {
+                list_err = true;
+            } else if (dirseal.writeListsBack(r.a, fd, t.acls, source, &seal_why)) |_| {} else |_| {
+                list_err = true;
+            }
+        }
+        var flush_err: ?sys.Error = null;
+        var flush_path: []const u8 = source;
+        flushFd(fd) catch |err| {
+            if (flush_err == null) {
+                flush_err = err;
+                flush_path = source;
+            }
+        };
+        _ = restoreParentJournal(r, parent.fd, source_parent) catch |err| return err;
+        flushFd(parent.fd) catch |err| {
+            if (flush_err == null) {
+                flush_err = err;
+                flush_path = source;
+            }
+        };
+        const dest_dir = std.fs.path.dirname(destination) orelse "/";
+        _ = restoreParentJournal(r, dest_parent.fd, dest_dir) catch |err| return err;
+        flushFd(dest_parent.fd) catch |err| {
+            if (flush_err == null) {
+                flush_err = err;
+                flush_path = destination;
+            }
+        };
+        if (flush_err == null and mode_err == null and !list_err) {
+            if (ticket != null) {
+                dirseal.dropNamed(r.a, parent.fd, parent.name, source_parent, &seal_why) catch {
+                    return sealIntervene(r, "{s}", .{seal_why});
+                };
+            }
+        }
+        if (flush_err) |err| return sealIntervene(r, "{s}", .{main_mod.osError(r.a, err, flush_path)});
+        if (mode_err) |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+        if (list_err) return r.refuse("{s}", .{seal_why});
+        return r.refuse("staged directory {s} changed before the rename", .{source});
+    }
+    if (ticket) |*t| {
+        dirseal.restore(r.a, fd, t, destination, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+        dirseal.syncFd(fd, destination, &seal_why) catch |err| return mapSeal(r, err, seal_why);
+    }
+    return dest_parent.fd;
+}
+
+fn flushStageParent(r: *R, staged: []const u8) E!void {
+    const parent = try openStageParent(r, staged);
+    const source = std.fs.path.dirname(staged) orelse "/";
+    try fsyncClose(r, parent.fd, source);
 }
 
 fn prepareSwapSource(r: *R, m: Py, run_id: []const u8) E!void {
+    armRun(r);
+    if (pyfmt.truthy(r.get("seal_stopped")))
+        return r.intervene("staged directory {s} needs intervention", .{s(pyfmt.get(m, "rel"))});
     const staged = s(pyfmt.get(m, "staged"));
     const retired = s(pyfmt.get(m, "retired"));
     const sk = kind(staged);
     const rk = kind(retired);
     // The staged tree still holds the generation path. Rewrite it before the
     // directory moves, so the bytes that land at the stable path name that path.
-    if (std.mem.eql(u8, sk, "dir")) {
-        var why: []const u8 = "";
-        prefix_mod.rewriteInstall(r.a, staged, s(pyfmt.get(m, "live_software")), &why) catch |err| switch (err) {
-            error.Refused => return r.refuse("{s}", .{why}),
-            else => return err,
-        };
+    if (staged.len != 0) {
+        const staged_place = judgeStaged(r.a, r.str("generation_root"), staged);
+        if (staged_place.place == .limit) return r.refuse("{s}", .{staged_place.why});
+        if (staged_place.place == .refuse) return r.refuse("staged installation escapes this run: {s}: {s}", .{ staged, staged_place.why });
     }
-    if (std.mem.eql(u8, sk, "dir") and std.mem.eql(u8, rk, "missing")) {
-        try hit(r, r.faults(), try r.a.print("stage.move:{s}", .{s(pyfmt.get(m, "rel"))}));
-        try moveSealed(r, staged, retired);
+    if (std.mem.eql(u8, sk, "dir")) {
+        const held = try openStageParent(r, staged);
+        const opened = fsx.openDir(held.fd, held.name, false) catch |err| {
+            sys.close(held.fd);
+            return r.refuse("{s}", .{main_mod.osError(r.a, err, staged)});
+        };
+        var why: []const u8 = "";
+        prefix_mod.rewriteInstallPinned(r.a, opened, staged, s(pyfmt.get(m, "live_software")), &why) catch |err| {
+            sys.close(opened);
+            sys.close(held.fd);
+            return switch (err) {
+                error.Refused => r.refuse("{s}", .{why}),
+                else => err,
+            };
+        };
+        sys.close(opened);
+        if (!std.mem.eql(u8, rk, "missing")) {
+            sys.close(held.fd);
+            return r.intervene("cannot prepare {s}: staged={s}, retired={s}", .{ s(pyfmt.get(m, "rel")), sk, rk });
+        }
+        const step = r.a.print("stage.move:{s}", .{s(pyfmt.get(m, "rel"))}) catch |err| {
+            sys.close(held.fd);
+            return err;
+        };
+        hit(r, r.faults(), step) catch |err| {
+            sys.close(held.fd);
+            return err;
+        };
+        const dest_fd = moveSealed(r, held, staged, retired) catch |err| {
+            sys.close(held.fd);
+            return err;
+        };
         // A cross-directory rename is durable only after both parents are
         // flushed: the destination gained the retired name, and the source
-        // lost the staged name.
+        // lost the staged name. Flush the pinned destination descriptor so
+        // a symlink in that path cannot redirect the flush.
         const parent = std.fs.path.dirname(retired) orelse "/";
-        atomic.fsyncDir(parent) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, parent)});
+        fsyncParentRestored(r, dest_fd, parent) catch |err| {
+            sys.close(held.fd);
+            return err;
+        };
+        // The seal journal still names the staged directory. Remove it only
+        // after the destination parent has the restored tree, then flush the
+        // source parent that lost the journal.
         const source = std.fs.path.dirname(staged) orelse "/";
-        atomic.fsyncDir(source) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+        var seal_why: []const u8 = "";
+        // dropNamed flushes the source parent. Put its list back first.
+        _ = restoreParentJournal(r, held.fd, source) catch |err| {
+            sys.close(held.fd);
+            return err;
+        };
+        dirseal.dropNamed(r.a, held.fd, held.name, source, &seal_why) catch |err| {
+            sys.close(held.fd);
+            return mapSeal(r, err, seal_why);
+        };
+        try fsyncParentRestored(r, held.fd, source);
     } else if (std.mem.eql(u8, sk, "missing") and std.mem.eql(u8, rk, "dir")) {
         // The rename already happened. A failed flush left it uncommitted,
-        // so a retry flushes both parents again before publishing.
+        // so a retry flushes both parents again before publishing. Pin the
+        // retired parent from `/` and flush that descriptor; reopening the
+        // path would follow a symlink planted on a parent.
+        const pinned = pinStageParent("/", retired) catch |err| switch (err) {
+            error.Outside => return r.refuse("live destination escapes the prefix: {s}", .{retired}),
+            else => return r.refuse("{s}", .{main_mod.osError(r.a, err, retired)}),
+        };
         const parent = std.fs.path.dirname(retired) orelse "/";
-        atomic.fsyncDir(parent) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, parent)});
+        const source_parent = openStageParent(r, staged) catch |err| {
+            sys.close(pinned.fd);
+            return err;
+        };
+        const retired_fd = sys.openat(pinned.fd, pinned.name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
+            sys.close(pinned.fd);
+            sys.close(source_parent.fd);
+            return r.refuse("{s}", .{main_mod.osError(r.a, err, retired)});
+        };
+        var seal_why: []const u8 = "";
+        _ = dirseal.restoreNamed(r.a, retired_fd, source_parent.fd, source_parent.name, retired, &seal_why) catch |err| {
+            sys.close(retired_fd);
+            sys.close(pinned.fd);
+            sys.close(source_parent.fd);
+            return mapSeal(r, err, seal_why);
+        };
+        sys.close(retired_fd);
+        fsyncParentRestored(r, pinned.fd, parent) catch |err| {
+            sys.close(source_parent.fd);
+            return err;
+        };
         const source = std.fs.path.dirname(staged) orelse "/";
-        atomic.fsyncDir(source) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
+        // dropNamed flushes the source parent. The destination parent was
+        // flushed above. Put this parent's list back before that flush.
+        _ = restoreParentJournal(r, source_parent.fd, source) catch |err| {
+            sys.close(source_parent.fd);
+            return err;
+        };
+        dirseal.dropNamed(r.a, source_parent.fd, source_parent.name, source, &seal_why) catch |err| {
+            sys.close(source_parent.fd);
+            return mapSeal(r, err, seal_why);
+        };
+        try fsyncParentRestored(r, source_parent.fd, source);
     } else {
         return r.intervene("cannot prepare {s}: staged={s}, retired={s}", .{ s(pyfmt.get(m, "rel")), sk, rk });
     }
@@ -1130,7 +2207,15 @@ fn createLinks(r: *R, faults: atomic.Faults) E!void {
             continue;
         }
         const parent = std.fs.path.dirname(path) orelse "/";
-        if (symlinkComponent(a, parent)) |c| return r.refuse("{s} is a symlink", .{c});
+        // Rollback records the live modules directory on the journal and
+        // leaves the spec's modules root empty.
+        const modules_root = if (r.spec.modules.len != 0) r.spec.modules else r.str("modules");
+        const parent_place = judgeStaged(a, modules_root, parent);
+        if (parent_place.place == .limit) return r.refuse("{s}", .{parent_place.why});
+        if (parent_place.place == .refuse) {
+            if (std.mem.endsWith(u8, parent_place.why, "is a symlink")) return r.refuse("{s} is a symlink", .{parent_place.at});
+            return r.refuse("{s}", .{parent_place.why});
+        }
         atomic.makedirs(parent) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, parent)});
         try hit(r, faults, try a.print("links.create:{s}", .{s(pyfmt.get(l, "rel"))}));
         var zt: [sys.path_max:0]u8 = undefined;
@@ -1164,6 +2249,7 @@ fn removeCreatedLinks(r: *R) E!void {
 }
 
 fn normalizeBaseline(r: *R) E!void {
+    try stopIfLanded(r);
     const run_id = r.str("run_id");
     const mods = r.list("modules_plan");
     var i = mods.len;
@@ -1178,6 +2264,7 @@ fn normalizeBaseline(r: *R) E!void {
         const live_is = lr != null and std.mem.eql(u8, lr.?, run_id);
         const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
         if (live_is and !retired_is) {
+            if (swap.landedStop()) return r.intervene("{s}", .{r.why});
             _ = try swapPair(r, live, retired, .{}, try r.a.print("recover:{s}", .{s(pyfmt.get(m, "rel"))}));
         } else if (!(!live_is and retired_is)) {
             return r.intervene("cannot identify old and staged trees for {s}: live run={s}, retired run={s}", .{ s(pyfmt.get(m, "rel")), reprOpt(r.a, lr), reprOpt(r.a, rr) });
@@ -1213,7 +2300,7 @@ fn validatePublicationSet(r: *R) E!void {
         const rel = s(pyfmt.get(m, "rel"));
         const prepared = s(pyfmt.get(m, "prepared"));
         const new_hash = s(pyfmt.get(m, "new_hash"));
-        const f = fsx.openRegular(fsx.cwd, prepared, true) catch |err| return r.refuse("cannot validate publication for {s}: {s}", .{ rel, main_mod.osError(r.a, err, prepared) });
+        const f = pathwalk.openFile(prepared, true) catch |err| return r.refuse("cannot validate publication for {s}: {s}", .{ rel, main_mod.osError(r.a, err, prepared) });
         defer sys.close(f.fd);
         const bytes = fsx.readAll(r.a, f.fd, 1 << 30) catch |err| return r.refuse("cannot validate publication for {s}: {s}", .{ rel, main_mod.osError(r.a, err, prepared) });
         if (!std.mem.eql(u8, sha(r.a, bytes), new_hash)) return r.intervene("prepared module bytes for {s} changed", .{rel});
@@ -1222,13 +2309,72 @@ fn validatePublicationSet(r: *R) E!void {
     }
 }
 
+/// One recorded manifest against the directory at `path`. A stamp of
+/// this run, or the same contents, is the tree resume may still publish.
+/// Another run's stamp is refused, and so is any other change. Device
+/// and inode are not the match.
+fn refuseStaleAt(r: *R, key: []const u8, recorded: Py, path: []const u8) E!void {
+    if (!livecheck.validSnapshot(recorded))
+        return r.intervene("journal manifest for {s} is malformed", .{key});
+    const run_id = r.str("run_id");
+    if (treeRunId(r.a, path)) |id| if (std.mem.eql(u8, id, run_id)) return;
+    const after = livecheck.snapshot(r.a, path) catch return r.refuse("cannot snapshot {s}", .{key});
+    if (livecheck.contentsSame(r.a, recorded, after)) return;
+    const recorded_ino = pyfmt.get(recorded, "inode");
+    const now_ino = pyfmt.get(after, "inode");
+    const replaced = recorded_ino != null and recorded_ino.? == .int and now_ino != null and now_ino.? == .int and recorded_ino.?.int != now_ino.?.int;
+    if (replaced) if (treeRunId(r.a, path)) |other| {
+        return r.refuse("run {s} cannot publish {s}: {s} holds the tree of run {s}; roll back {s} before resuming {s}", .{ run_id, key, path, other, other, run_id });
+    };
+    return r.refuse("live software directory changed after run {s} was built; not published: {s}", .{ run_id, key });
+}
+
+/// The live tree recorded at the start must still match, or this run
+/// must already have exchanged it. A later run's tree is refused before
+/// any directory moves, and so is any other change. Device and inode are
+/// not the match. The module-file hash can match either tree.
+fn refuseStaleLive(r: *R) E!void {
+    if (r.spec.skip_live_check) return;
+    const manifests = r.get("manifests") orelse return;
+    if (manifests != .dict) return;
+    for (manifests.dict) |e| {
+        const path = try std.fs.path.join(r.a, &.{ r.spec.software, e.key });
+        try refuseStaleAt(r, e.key, e.value, path);
+    }
+}
+
+/// Recovery renames an existing live directory away when the fallback
+/// hold exists and the retired path is missing. Refuse first when that
+/// directory's stamp or recorded manifest names another run. The manifest
+/// key is the software path of the live tree, the same path the recorder
+/// stores. A missing live directory is left alone, so recovery can still
+/// restore it from the hold.
+fn refuseStaleBeforeRecovery(r: *R, live: []const u8, retired: []const u8) E!void {
+    if (r.spec.skip_live_check) return;
+    if (!isKind(live, "dir")) return;
+    if (!isKind(retired, "missing")) return;
+    const hold = try r.a.print("{s}" ++ swap.fallback_hold_suffix, .{retired});
+    if (!isKind(hold, "dir")) return;
+    const manifests = r.get("manifests") orelse return;
+    if (manifests != .dict) return;
+    const key = modulefile.relpath(r.a, admin.abspath(r.a, live), admin.abspath(r.a, r.spec.software));
+    const recorded = pyfmt.get(manifests, key) orelse return;
+    try refuseStaleAt(r, key, recorded, live);
+}
+
 fn publish(r: *R) E!void {
     const a = r.a;
+    try stopIfLanded(r);
+    swap.clearLandedStop();
     for (r.list("modules_plan")) |m| {
         const live = s(pyfmt.get(m, "live_software"));
         const retired = s(pyfmt.get(m, "retired"));
-        if (live.len > 0 and retired.len > 0) try recoverPair(r, live, retired);
+        if (live.len > 0 and retired.len > 0) {
+            try refuseStaleBeforeRecovery(r, live, retired);
+            try recoverPair(r, live, retired);
+        }
     }
+    try refuseStaleLive(r);
     try validatePublicationSet(r);
     const run_id = r.str("run_id");
     for (r.list("modules_plan")) |m| {
@@ -1239,6 +2385,7 @@ fn publish(r: *R) E!void {
     r.set("state", Py.s("publishing"));
     try r.save("journal.publishing");
     publishSteps(r) catch |err| {
+        if (err == error.NeedsIntervention and (swap.landedStop() or landedStopped(r))) return err;
         const first = r.why;
         const kind_err = err;
         removeCreatedLinks(r) catch {
@@ -1342,11 +2489,16 @@ fn preparePublication(r: *R) E!u8 {
 }
 
 fn failRun(r: *R, message: []const u8, code: u8) E!Result {
+    const recorded = recordStagedPaths(r);
     r.set("state", Py.s("failed"));
     r.set("message", Py.s(message));
     r.set("updated_at", .{ .float = now() });
     try r.save("journal.failed");
     log("{s}", .{message});
+    recorded catch |err| switch (err) {
+        error.Refused => log("{s}", .{r.str("stage_scan_error")}),
+        else => |e| return e,
+    };
     return .{ .code = code, .message = message };
 }
 
@@ -1508,6 +2660,13 @@ fn runLocked(r: *R, fresh_build: bool) E!Result {
             error.Refused => return failRun(r, r.why, 2),
             else => |e| return e,
         };
+        // After the module walk that refuses an unreadable tree. A scan
+        // error stays on the journal for resume, and this run has already
+        // named the modules it will publish.
+        recordStagedPaths(r) catch |err| switch (err) {
+            error.Refused => {},
+            else => |e| return e,
+        };
         r.set("state", Py.s("built"));
         r.set("updated_at", .{ .float = now() });
         try r.save("journal.built");
@@ -1595,17 +2754,8 @@ pub fn run(r: *R, probes: Py, ledger_policy: Py) E!Result {
     const policy: Py = ledger_policy;
     const learned = try learnRels(r);
     const rels = learned.rels;
-    for (rels) |rel| try checkInstallDir(r, rel);
-    var run_id: []const u8 = r.spec.run_id orelse "";
-    if (run_id.len == 0) {
-        const base = try a.print("{s}-{d}", .{ nowStampRunId(a), linux.getpid() });
-        run_id = base;
-        var n: usize = 0;
-        while (fsx.statAt(fsx.cwd, runDir(a, r.spec.state_root, run_id), true)) |_| {
-            n += 1;
-            run_id = try a.print("{s}-{d}", .{ base, n });
-        } else |_| {}
-    }
+    for (rels) |rel| try guardLiveInstall(r, rel);
+    const run_id = chooseRunId(a, r.spec);
     const l = try lockRoot(r);
     return released(r, l, startLocked(r, learned, run_id, probes, policy));
 }
@@ -1623,6 +2773,50 @@ fn released(r: *R, l: state.RootLock, outcome: E!Result) E!Result {
     return res;
 }
 
+/// The run id publish will use. A caller that already chose one, including
+/// the judge that runs before eb, keeps it.
+pub fn chooseRunId(a: Allocator, spec: engine.Spec) []const u8 {
+    if (spec.run_id) |id| if (id.len != 0) return id;
+    const base = a.print("{s}-{d}", .{ nowStampRunId(a), linux.getpid() }) catch oom();
+    var run_id = base;
+    var n: usize = 0;
+    while (fsx.statAt(fsx.cwd, runDir(a, spec.state_root, run_id), true)) |_| {
+        n += 1;
+        run_id = a.print("{s}-{d}", .{ base, n }) catch oom();
+    } else |_| {}
+    return run_id;
+}
+
+/// Judge the generation `run_id` names before probeAll or learnRels. An
+/// absent generation is allowed. `why` receives the refusal text.
+pub fn judgeKnownGeneration(a: Allocator, env: probe.Env, spec: engine.Spec, run_id: []const u8, why: *[]const u8) E!void {
+    const gen = admin.abspath(a, std.fs.path.join(a, &.{ spec.state_root, "generations", run_id }) catch oom());
+    var spec_now = spec;
+    spec_now.run_id = run_id;
+    const entries = a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "run_id", .value = Py.s(run_id) },
+        .{ .key = "backend", .value = Py.s(spec.backend) },
+        .{ .key = "software", .value = Py.s(spec.software) },
+        .{ .key = "modules", .value = Py.s(spec.modules) },
+        .{ .key = "state_root", .value = Py.s(spec.state_root) },
+        .{ .key = "module_rels", .value = pyList(a, spec.module_rels) },
+        .{ .key = "modules_plan", .value = .{ .list = &.{} } },
+    }) catch return error.OutOfMemory;
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var judged: R = .{
+        .a = a,
+        .env = env,
+        .ctx = &ctx,
+        .spec = spec_now,
+        .journal = .{ .dict = entries },
+    };
+    guardRecordedStage(&judged) catch |err| {
+        why.* = judged.why;
+        return err;
+    };
+}
+
 /// run under the state root's lock: write the new journal, then build and
 /// publish.
 fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: Py) E!Result {
@@ -1632,7 +2826,6 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
     try checkFreeSpace(r);
     r.path = try std.fs.path.join(a, &.{ runDir(a, r.spec.state_root, run_id), "journal.json" });
     if (fsx.statAt(fsx.cwd, r.path, true)) |_| return r.refuse("run {s} already exists; resume it or choose another --run-id", .{run_id}) else |_| {}
-    atomic.makedirs(runDir(a, r.spec.state_root, run_id)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
     const t = now();
     var manifests: std.ArrayList(Py.Entry) = .empty;
     if (!r.spec.skip_live_check) for (rels) |rel| {
@@ -1677,6 +2870,8 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
     });
     if (r.spec.build_dir) |bd| try j_entries.append(a, .{ .key = "build_dir", .value = Py.s(admin.abspath(a, bd)) });
     r.journal = .{ .dict = j_entries.items };
+    try guardRecordedStage(r);
+    atomic.makedirs(runDir(a, r.spec.state_root, run_id)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
     if (r.spec.verify) {
         r.set("verify_before_swap", .{ .bool = true });
         r.set("verify_context", verify_mod.context(a, r.spec.eb_args, r.env));
@@ -1750,9 +2945,26 @@ fn resumeLocked(r: *R, run_id: []const u8, verify: bool, force: bool) E!Result {
     const state_root = r.spec.state_root;
     const j = admin.loadRunJournal(a, state_root, run_id).journal;
     r.journal = j;
+    try stopIfLanded(r);
     const state_name = r.str("state");
     const gated = pyfmt.truthy(r.get("verify_before_swap"));
     if (force and !(verify or gated)) return r.refuse("--force needs --verify; run {s} does not check its stage before the swap", .{run_id});
+    // Before any judgment of the generation. A complete run stays complete
+    // when its module tree holds a file symlink.
+    if (std.mem.eql(u8, state_name, "complete")) {
+        for (r.list("modules_plan")) |m| {
+            if (std.mem.eql(u8, s(pyfmt.get(m, "status")), "restoring")) {
+                return r.refuse("run {s} has an interrupted rollback; run rollback again", .{run_id});
+            }
+        }
+        const m = try a.print("run {s} is already complete", .{run_id});
+        return recordFinished(r, try publisher(r), m);
+    }
+    // A scan that could not name every staged path must not rebuild.
+    if ((std.mem.eql(u8, state_name, "created") or std.mem.eql(u8, state_name, "building") or std.mem.eql(u8, state_name, "failed")) and r.str("stage_scan_error").len != 0)
+        return r.refuse("{s}", .{r.str("stage_scan_error")});
+    // Before a journal save, a log line, or eb. Only an absent path may rebuild.
+    try guardRecordedStage(r);
     if ((verify or gated) and (std.mem.eql(u8, state_name, "built") or std.mem.eql(u8, state_name, "publishing"))) admin.requireStageModules(env, j);
     if (verify and !gated) for ([_][]const u8{ "created", "building", "failed", "built" }) |unpublished| {
         if (!std.mem.eql(u8, state_name, unpublished)) continue;
@@ -1766,15 +2978,6 @@ fn resumeLocked(r: *R, run_id: []const u8, verify: bool, force: bool) E!Result {
     for (r.list("modules_plan")) |m| if (std.mem.eql(u8, s(pyfmt.get(m, "status")), "published")) {
         published = true;
     };
-    if (std.mem.eql(u8, state_name, "complete")) {
-        for (r.list("modules_plan")) |m| {
-            if (std.mem.eql(u8, s(pyfmt.get(m, "status")), "restoring")) {
-                return r.refuse("run {s} has an interrupted rollback; run rollback again", .{run_id});
-            }
-        }
-        const m = try a.print("run {s} is already complete", .{run_id});
-        return recordFinished(r, try publisher(r), m);
-    }
     if (std.mem.eql(u8, state_name, "rolled_back")) return r.refuse("run {s} was rolled back; start a new run", .{run_id});
     if (std.mem.eql(u8, state_name, "rolling_back")) return r.refuse("{s}", .{rollingBack(a, j)});
     if (std.mem.eql(u8, state_name, "created") or std.mem.eql(u8, state_name, "building") or std.mem.eql(u8, state_name, "failed")) {
@@ -1791,6 +2994,7 @@ fn resumeLocked(r: *R, run_id: []const u8, verify: bool, force: bool) E!Result {
 
 /// rollback of a complete run journal, without a ledger.
 pub fn rollbackRun(r: *R) E!Result {
+    try stopIfLanded(r);
     const a = r.a;
     const run_id = r.str("run_id");
     if (std.mem.eql(u8, r.str("state"), "rolling_back")) return r.refuse("{s}", .{rollingBack(a, r.journal)});
@@ -1842,6 +3046,7 @@ pub fn rollbackRun(r: *R) E!Result {
         }
     };
     rollbackSteps(r) catch |err| {
+        if (swap.landedStop() or landedStopped(r)) return err;
         const first = r.why;
         restorePublished(r) catch return r.intervene("rollback failed and the published tree could not be restored: {s}", .{r.why});
         r.set("state", Py.s("complete"));
@@ -1900,6 +3105,7 @@ fn recordRollback(r: *R, config: ?Py, finished: *const publish_mod.Corrects, sta
 }
 
 fn rollbackSteps(r: *R) E!void {
+    try stopIfLanded(r);
     const a = r.a;
     const mods = r.list("modules_plan");
     var i = mods.len;
@@ -1910,12 +3116,21 @@ fn rollbackSteps(r: *R) E!void {
         const live = s(pyfmt.get(m, "live_software"));
         const retired = s(pyfmt.get(m, "retired"));
         try recoverPair(r, live, retired);
+        // A landed exchange that was not flushed is not done. Recording it
+        // would leave the journal ahead of the names.
+        if (landedStopped(r)) return r.intervene("the run stops for intervention and keeps the landed names", .{});
         // An exchange the journal did not record already put the old tree
         // back: this run's tree is at the retired name.
         const lr = treeRunId(a, live);
         const rr = treeRunId(a, retired);
         const run_id = r.str("run_id");
         const done_already = !(lr != null and std.mem.eql(u8, lr.?, run_id)) and (rr != null and std.mem.eql(u8, rr.?, run_id));
+        // The status is durable before the directories move, and state stays
+        // complete. rollback --to saves rolling_back the same way.
+        if (!done_already) {
+            r.setItem("modules_plan", i, "status", Py.s("restoring"));
+            try r.save(try a.print("journal.restoring:{s}", .{rel}));
+        }
         const method = if (done_already)
             (if (s(pyfmt.get(m, "rollback_method")).len > 0) s(pyfmt.get(m, "rollback_method")) else "recovered")
         else
@@ -1953,6 +3168,7 @@ fn rollbackSteps(r: *R) E!void {
 }
 
 fn restorePublished(r: *R) E!void {
+    try stopIfLanded(r);
     const run_id = r.str("run_id");
     for (r.list("modules_plan"), 0..) |m, i| {
         const live = s(pyfmt.get(m, "live_software"));
@@ -2094,8 +3310,27 @@ fn rotationStage(r: *R, gen: []const u8, live: []const u8, chain: []const Link, 
     const a = r.a;
     const n = chain.len;
     var i: usize = 0;
-    while (i + 1 < n) : (i += 1) try recoverPair(r, s(pyfmt.get(planItem(runs, chain[i + 1]), "retired")), s(pyfmt.get(planItem(runs, chain[i]), "retired")));
-    try recoverPair(r, live, s(pyfmt.get(planItem(runs, chain[n - 1]), "retired")));
+    // Recovery reads the chain's newest journal. selectOwners does not
+    // change that. A flush that lands is saved on every run that owns the pair.
+    if (n != 0) select(r, &runs[chain[n - 1].run]);
+    while (i + 1 < n) : (i += 1) {
+        const newer = s(pyfmt.get(planItem(runs, chain[i + 1]), "retired"));
+        const older = s(pyfmt.get(planItem(runs, chain[i]), "retired"));
+        const owners = selectOwners(r, runs, newer, older);
+        select(r, &runs[chain[n - 1].run]);
+        recoverPair(r, newer, older) catch |err| {
+            if (err == error.NeedsIntervention) try saveOwnerStop(r, runs, owners);
+            return err;
+        };
+    }
+    const last = chain[n - 1];
+    const last_retired = s(pyfmt.get(planItem(runs, last), "retired"));
+    const last_owners = selectOwners(r, runs, live, last_retired);
+    select(r, &runs[last.run]);
+    recoverPair(r, live, last_retired) catch |err| {
+        if (err == error.NeedsIntervention) try saveOwnerStop(r, runs, last_owners);
+        return err;
+    };
     var kept: std.ArrayList([]const u8) = .empty;
     for (chain) |l| kept.append(a, s(pyfmt.get(planItem(runs, l), "retired"))) catch oom();
     kept.append(a, live) catch oom();
@@ -2131,6 +3366,56 @@ fn select(r: *R, undo: *const Run) void {
     r.path = undo.path;
 }
 
+fn ownsPath(a: Allocator, journal: Py, path: []const u8) bool {
+    const want = admin.abspath(a, path);
+    if (want.len == 0) return false;
+    const mods = pyfmt.get(journal, "modules_plan") orelse return false;
+    if (mods != .list) return false;
+    for (mods.list) |m| {
+        const live = admin.abspath(a, s(pyfmt.get(m, "live_software")));
+        const retired = admin.abspath(a, s(pyfmt.get(m, "retired")));
+        if (live.len != 0 and std.mem.eql(u8, want, live)) return true;
+        if (retired.len != 0 and std.mem.eql(u8, want, retired)) return true;
+        if (retired.len != 0) {
+            const hold = a.print("{s}{s}", .{ retired, swap.fallback_hold_suffix }) catch continue;
+            if (std.mem.eql(u8, want, hold)) return true;
+        }
+    }
+    return false;
+}
+
+/// Every run in `runs` whose journal owns `p` or `q`, including the run
+/// whose retired path holds the `.fallback-old` hold.
+fn pairOwners(a: Allocator, runs: []const Run, p: []const u8, q: []const u8) []const usize {
+    var out: std.ArrayList(usize) = .empty;
+    for (runs, 0..) |undo, i| {
+        if (ownsPath(a, undo.journal, p) or ownsPath(a, undo.journal, q)) out.append(a, i) catch oom();
+    }
+    return out.items;
+}
+
+fn ownsEither(r: *R, p: []const u8, q: []const u8) bool {
+    return ownsPath(r.a, r.journal, p) or ownsPath(r.a, r.journal, q);
+}
+
+fn selectOwners(r: *R, runs: []const Run, p: []const u8, q: []const u8) []const usize {
+    // The list is only for saveOwnerStop. swapPair and recoverPair keep
+    // reading the chain's newest journal.
+    return pairOwners(r.a, runs, p, q);
+}
+
+fn saveOwnerStop(r: *R, runs: []const Run, owners: []const usize) E!void {
+    if (!swap.landedStop()) return;
+    if (owners.len == 0) {
+        try persistLandedStop(r);
+        return;
+    }
+    for (owners) |i| {
+        select(r, &runs[i]);
+        try persistLandedStop(r);
+    }
+}
+
 /// _rollback_to: undo every run published over generation `gen`. Each
 /// install path switches once, straight to the tree `gen` left there, and
 /// each undone run's tree ends at its own retired path. The runs are marked
@@ -2162,6 +3447,15 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
         r.journal = loaded.journal;
         return rollbackRun(r);
     }
+    // A landed stop already saved on a chosen run stops before recovery.
+    // rotationStage selects the owning run before it recovers, so a flush
+    // that fails after a fallback rename lands is saved on that journal.
+    for (runs) |undo| if (pyfmt.truthy(pyfmt.get(undo.journal, "landed_stopped")))
+        return r.intervene("the run stops for intervention and keeps the landed names", .{});
+    clearPinRoots();
+    for (runs) |undo| rememberPin(s(pyfmt.get(undo.journal, "software")));
+    rememberPin(s(pyfmt.get(target, "software")));
+    rememberPin(state_root);
     var ledgered: std.ArrayList([]const u8) = .empty;
     for (runs) |undo| if (pyfmt.truthy(pyfmt.get(undo.journal, "ledger_config"))) ledgered.append(a, s(pyfmt.get(undo.journal, "run_id"))) catch oom();
     if (ledgered.items.len > 0) return r.refuse("rollback --to {s} would pass over runs that record to a ledger ({s}); roll them back one at a time", .{ gen, std.mem.join(a, ", ", ledgered.items) catch oom() });
@@ -2183,6 +3477,12 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
     }
     const stages = a.alloc(usize, chains.count()) catch oom();
     for (chains.keys(), chains.values(), 0..) |live, chain, k| stages[k] = try rotationStage(r, gen, live, chain.items, runs, holds(ours, live));
+    // The chain's newest journal decides require_exchange, before any save.
+    for (chains.values()) |chain| {
+        if (chain.items.len == 0) continue;
+        select(r, &runs[chain.items[chain.items.len - 1].run]);
+        if (requireExchange(r) and !allowExchange(r)) return r.refuse("RENAME_EXCHANGE is required", .{});
+    }
     for (runs) |*undo| {
         if (admin.eqlStr(pyfmt.get(undo.journal, "state"), "rolling_back")) continue;
         select(r, undo);
@@ -2195,14 +3495,24 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
     var methods: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (chains.keys(), chains.values(), 0..) |live, chain, k| {
         const items = chain.items;
-        select(r, &runs[items[items.len - 1].run]);
         for (stages[k]..items.len) |index| {
             const m = planItem(runs, items[index]);
             const rel = s(pyfmt.get(m, "rel"));
-            const method = if (index + 1 < items.len)
-                try swapPair(r, s(pyfmt.get(planItem(runs, items[index + 1]), "retired")), s(pyfmt.get(m, "retired")), r.faults(), try a.print("rollback.rotate:{s}:{s}", .{ rel, runId(runs, items[index]) }))
+            const left = if (index + 1 < items.len)
+                s(pyfmt.get(planItem(runs, items[index + 1]), "retired"))
             else
-                try swapPair(r, live, s(pyfmt.get(m, "retired")), r.faults(), try a.print("rollback.swap:{s}", .{rel}));
+                live;
+            const right = s(pyfmt.get(m, "retired"));
+            const owners = selectOwners(r, runs, left, right);
+            select(r, &runs[items[items.len - 1].run]);
+            const step = if (index + 1 < items.len)
+                try a.print("rollback.rotate:{s}:{s}", .{ rel, runId(runs, items[index]) })
+            else
+                try a.print("rollback.swap:{s}", .{rel});
+            const method = swapPair(r, left, right, r.faults(), step) catch |err| {
+                if (err == error.NeedsIntervention) try saveOwnerStop(r, runs, owners);
+                return err;
+            };
             methods.put(a, try a.print("{s}\x00{s}", .{ runId(runs, items[index]), live }), method) catch oom();
         }
         const first = planItem(runs, items[0]);
@@ -2593,12 +3903,53 @@ test "childEnv puts the live module files first on MODULEPATH" {
     try expect("/live/modules/all:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{"MODULEPATH=/m"}, &.{"demo-1.eb"})).?);
     try expect("/live/modules/all", (try T.modulepath(a, &[_:null]?[*:0]const u8{"PATH=/bin"}, &.{})).?);
     try expect("/live/modules/all:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{"MODULEPATH=/live/modules/all:/m"}, &.{})).?);
+    // The live directory is already on MODULEPATH, but a directory listed
+    // earlier is searched first. The live entry moves to the front.
+    try expect("/live/modules/all:/m:/other", (try T.modulepath(a, &[_:null]?[*:0]const u8{"MODULEPATH=/m:/live/modules/all:/other"}, &.{})).?);
+    try expect("/live/modules/mods:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{ "MODULEPATH=/m:/live/modules/mods", "EASYBUILD_SUFFIX_MODULES_PATH=mods" }, &.{})).?);
     try expect("/live/modules/mods:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{ "MODULEPATH=/m", "EASYBUILD_SUFFIX_MODULES_PATH=mods" }, &.{})).?);
     try expect("/live/modules:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{ "MODULEPATH=/m", "EASYBUILD_SUFFIX_MODULES_PATH=" }, &.{})).?);
     try expect("/abs/two:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{ "MODULEPATH=/m", "EASYBUILD_SUFFIX_MODULES_PATH=mods" }, &.{ "demo-1.eb", "--suffix-modules-path", "one", "--suffix-modules-path=/abs/two" })).?);
     try expect("/live/modules/one:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{"MODULEPATH=/m"}, &.{ "--suffix-modules-path", "one" })).?);
     // EasyBuild never sees this one: filter_eb_args drops it as the value of --prefix.
     try expect("/live/modules/all:/m", (try T.modulepath(a, &[_:null]?[*:0]const u8{"MODULEPATH=/m"}, &.{ "--prefix", "--suffix-modules-path=x" })).?);
+}
+
+test "childEnv drops every live MODULEPATH copy and keeps empty components" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const T = struct {
+        fn modulepath(alloc: Allocator, parent: common.proc.Envp) !?[]const u8 {
+            const env: probe.Env = .{ .envp = parent };
+            var ctx: admin.Ctx = .{ .a = alloc, .env = env, .pause = .{ .env = env } };
+            var r: R = .{ .a = alloc, .env = env, .ctx = &ctx, .spec = .{ .software = "/s", .modules = "/live/modules", .state_root = "/st", .eb_args = &.{} } };
+            const envp = try childEnv(&r, env, "/gen/software", "/gen/modules", "/live/modules");
+            var i: usize = 0;
+            while (envp[i]) |entry| : (i += 1) {
+                const line = std.mem.span(entry);
+                if (std.mem.startsWith(u8, line, "MODULEPATH=")) return line["MODULEPATH=".len..];
+            }
+            return null;
+        }
+    };
+    const cases = [_]struct { line: [:0]const u8, want: []const u8 }{
+        .{ .line = "MODULEPATH=/live/modules/all:/m:/live/modules/all", .want = "/live/modules/all:/m" },
+        .{ .line = "MODULEPATH=/m:/live/modules/./all", .want = "/live/modules/all:/m" },
+        .{ .line = "MODULEPATH=/live/modules/all/:/other", .want = "/live/modules/all:/other" },
+        .{ .line = "MODULEPATH=a::b:", .want = "/live/modules/all:a::b:" },
+        .{ .line = "MODULEPATH=/m/./x:", .want = "/live/modules/all:/m/./x:" },
+    };
+    var bad: usize = 0;
+    for (cases) |c| {
+        var entry = [_:null]?[*:0]const u8{c.line.ptr};
+        const got = (try T.modulepath(a, &entry)).?;
+        if (!std.mem.eql(u8, got, c.want)) {
+            std.debug.print("MODULEPATH {s}\n  got  {s}\n  want {s}\n", .{ c.line, got, c.want });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
 test "childEnv fails rather than fall back to the parent environment" {
@@ -2761,7 +4112,10 @@ test "a failed directory flush after a staged tree is renamed is reported" {
         .{ .key = "retired", .value = Py.s(retired) },
         .{ .key = "live_software", .value = Py.s(live) },
     }) };
-    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const gen = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(staged).?).?).?;
+    var r = testRun(a, &ctx, env, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+    }) });
     try std.testing.expectError(error.Refused, prepareSwapSource(&r, item, "r1"));
     try expectFlush(r.why, std.fs.path.dirname(retired).?);
     try std.testing.expect(isKind(staged, "missing"));
@@ -2789,7 +4143,10 @@ test "a failed flush of the source parent after a cross-directory rename is repo
         .{ .key = "retired", .value = Py.s(retired) },
         .{ .key = "live_software", .value = Py.s(live) },
     }) };
-    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const gen = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(staged).?).?).?;
+    var r = testRun(a, &ctx, env, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+    }) });
     const source = std.fs.path.dirname(staged).?;
     try std.testing.expectError(error.Refused, prepareSwapSource(&r, item, "r1"));
     try expectFlush(r.why, source);
@@ -2892,7 +4249,10 @@ test "a retry flushes the source parent again after the rename" {
         .{ .key = "retired", .value = Py.s(retired) },
         .{ .key = "live_software", .value = Py.s(live) },
     }) };
-    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const gen = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(staged).?).?).?;
+    var r = testRun(a, &ctx, env, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+    }) });
     const source = std.fs.path.dirname(staged).?;
     try std.testing.expectError(error.Refused, prepareSwapSource(&r, item, "r1"));
     try expectFlush(r.why, source);
@@ -2935,4 +4295,3601 @@ test "a retry flushes the parent of a created link that is already gone" {
     try std.testing.expectError(error.Os, removeCreatedLinks(&removing));
     try expectFlush(removing.why, dir);
     try std.testing.expect(pyfmt.truthy(pyfmt.get(removing.list("links_plan")[0], "created")));
+}
+
+const ResumePaths = struct {
+    root: []const u8,
+    software: []const u8,
+    live: []const u8,
+    staged: []const u8,
+    retired: []const u8,
+    modules: []const u8,
+};
+
+fn resumePaths(a: Allocator, label: []const u8) !ResumePaths {
+    const root = try a.print("/tmp/esr-resume-{s}-{d}", .{ label, linux.getpid() });
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    return .{
+        .root = root,
+        .software = software,
+        .live = try std.fs.path.join(a, &.{ software, "demo", "1" }),
+        .staged = try std.fs.path.join(a, &.{ root, "generations", "r1", "software", "demo", "1" }),
+        .retired = try std.fs.path.join(a, &.{ software, "demo", ".1.r1" }),
+        .modules = try std.fs.path.join(a, &.{ root, "modules" }),
+    };
+}
+
+test "an undone sealed rename restores the mode and flushes both parents" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-undo-flush-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    defer {
+        chmod(staged, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        test_mismatch = false;
+        test_restore_mode_fail = false;
+        test_reverse_rename_fail = false;
+        undo_flush_fail_at = 0;
+        undo_flush_count = 0;
+    }
+    try atomic.makedirs(staged);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    try chmod(staged, 0o555);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_fail_at = 1;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, staged, dest);
+    const st = try fsx.statAt(fsx.cwd, staged, false);
+    try std.testing.expectEqual(@as(u32, 0o555), st.perm());
+    try std.testing.expect(isKind(dest, "missing"));
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+}
+
+test "a failed mode restore still flushes and a failed reverse rename does not publish" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    defer {
+        test_mismatch = false;
+        test_restore_mode_fail = false;
+        test_reverse_rename_fail = false;
+        undo_flush_fail_at = 0;
+        undo_flush_count = 0;
+    }
+
+    {
+        const root = try a.print("/tmp/esr-mode-flush-{d}", .{linux.getpid()});
+        const gen = try std.fs.path.join(a, &.{ root, "gen" });
+        const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+        const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+        defer {
+            chmod(staged, 0o755) catch {};
+            chmod(dest, 0o755) catch {};
+            fsx.deleteTree(a, fsx.cwd, root) catch {};
+        }
+        try atomic.makedirs(staged);
+        try atomic.makedirs(std.fs.path.dirname(dest).?);
+        try chmod(staged, 0o555);
+        const env = testEnv();
+        var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+        var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+        const held = try pinStageParent(gen, staged);
+        defer sys.close(held.fd);
+        test_mismatch = true;
+        test_restore_mode_fail = true;
+        undo_flush_count = 0;
+        const failed = moveSealed(&r, held, staged, dest);
+        const st = try fsx.statAt(fsx.cwd, staged, false);
+        try std.testing.expectEqual(@as(u32, 0o755), st.perm());
+        try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+        try std.testing.expect(isKind(dest, "missing"));
+        try std.testing.expect(isKind(staged, "dir"));
+        try std.testing.expectError(error.Refused, failed);
+        test_mismatch = false;
+        test_restore_mode_fail = false;
+    }
+
+    {
+        const root = try a.print("/tmp/esr-rev-rename-{d}", .{linux.getpid()});
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const gen = try std.fs.path.join(a, &.{ root, "gen" });
+        const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+        const live = try std.fs.path.join(a, &.{ root, "software", "demo", "1" });
+        const retired = try std.fs.path.join(a, &.{ root, "software", ".1.retired" });
+        try atomic.makedirs(staged);
+        try atomic.makedirs(std.fs.path.dirname(live).?);
+        try atomic.makedirs(std.fs.path.dirname(retired).?);
+        try writeBytes(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+        try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "staged\n");
+        const env = testEnv();
+        var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+        const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "rel", .value = Py.s("demo/1") },
+            .{ .key = "staged", .value = Py.s(staged) },
+            .{ .key = "retired", .value = Py.s(retired) },
+            .{ .key = "live_software", .value = Py.s(live) },
+        }) };
+        var r = testRun(a, &ctx, env, .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "generation_root", .value = Py.s(gen) },
+        }) });
+        test_mismatch = true;
+        test_reverse_rename_fail = true;
+        try std.testing.expectError(error.NeedsIntervention, prepareSwapSource(&r, item, "r1"));
+        try std.testing.expect(isKind(staged, "missing"));
+        try std.testing.expect(isKind(retired, "dir"));
+        try std.testing.expect(isKind(live, "missing"));
+        r.why = "";
+        try std.testing.expectError(error.NeedsIntervention, prepareSwapSource(&r, item, "r1"));
+        try std.testing.expect(isKind(live, "missing"));
+        try std.testing.expect(isKind(retired, "dir"));
+        try std.testing.expect(isKind(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "file"));
+    }
+}
+
+test "a final name swapped for a symlink leaves the outside directory mode unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-final-link-{d}", .{linux.getpid()});
+    const victim = try std.fs.path.join(a, &.{ root, "outside", "victim" });
+    defer {
+        chmod(victim, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    try atomic.makedirs(std.fs.path.dirname(staged).?);
+    try atomic.makedirs(victim);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    try chmod(victim, 0o555);
+    // From software/demo, this names root/outside/victim. After the rename
+    // the same relative text is resolved from root/dest and misses victim.
+    try linkTo("../../../outside/victim", staged);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, staged);
+    defer sys.close(held.fd);
+    const failed = moveSealed(&r, held, staged, dest);
+    const st = try fsx.statAt(fsx.cwd, victim, false);
+    try std.testing.expectEqual(@as(u32, 0o555), st.perm());
+    try std.testing.expectError(error.Refused, failed);
+}
+
+test "pinStageParent does not follow a symlink above the generation" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-pin-gen-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const staged = try std.fs.path.join(a, &.{ root, "outside", "r1", "software", "demo", "1" });
+    try atomic.makedirs(staged);
+    try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "outside\n");
+    const state_dir = try std.fs.path.join(a, &.{ root, "state" });
+    try atomic.makedirs(state_dir);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    const generations = try std.fs.path.join(a, &.{ state_dir, "generations" });
+    try linkTo(outside, generations);
+    const gen = try std.fs.path.join(a, &.{ generations, "r1" });
+    const through = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    try std.testing.expectError(error.NotDir, pinStageParent(gen, through));
+    try std.testing.expect(isKind(staged, "dir"));
+    try std.testing.expect(isKind(generations, "symlink"));
+}
+
+fn fileText(a: Allocator, path: []const u8) ![]const u8 {
+    const f = try pathwalk.openFile(path, true);
+    defer sys.close(f.fd);
+    return fsx.readAll(a, f.fd, 1 << 20);
+}
+
+test "a landed stop reloaded from the journal stops resume and rollback" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-landed-stop-{d}", .{linux.getpid()});
+    defer {
+        swap.clearLandedStop();
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const gen = try std.fs.path.join(a, &.{ state_root, "generations", "r1" });
+    const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
+    const retired = try std.fs.path.join(a, &.{ software, "demo", ".1.r1" });
+    const journal_path = try std.fs.path.join(a, &.{ state_root, "runs", "r1", "journal.json" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try atomic.makedirs(modules);
+    try atomic.makedirs(gen);
+    try atomic.makedirs(std.fs.path.dirname(journal_path).?);
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "new\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "old\n");
+    const exchange = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "ok", .value = .{ .bool = true } },
+    }) };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "live_module", .value = Py.s(try std.fs.path.join(a, &.{ modules, "demo", "1.lua" })) },
+        .{ .key = "prepared", .value = Py.s(try std.fs.path.join(a, &.{ state_root, "runs", "r1", "prepared.lua" })) },
+        .{ .key = "staged", .value = Py.s(try std.fs.path.join(a, &.{ gen, "software", "demo", "1" })) },
+        .{ .key = "live_software", .value = Py.s(live) },
+        .{ .key = "retired", .value = Py.s(retired) },
+        .{ .key = "status", .value = Py.s("published") },
+    }) };
+    const journal = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "run_id", .value = Py.s("r1") },
+        .{ .key = "state", .value = Py.s("complete") },
+        .{ .key = "backend", .value = Py.s("installpath") },
+        .{ .key = "software", .value = Py.s(software) },
+        .{ .key = "modules", .value = Py.s(modules) },
+        .{ .key = "state_root", .value = Py.s(state_root) },
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "probes", .value = .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "rename_exchange", .value = exchange },
+        }) } },
+        .{ .key = "modules_plan", .value = .{ .list = try a.dupe(Py, &.{item}) } },
+        .{ .key = "links_plan", .value = .{ .list = &.{} } },
+    }) };
+    var fail_env = [_:null]?[*:0]const u8{"EB_STAGED_REBUILD_FAIL_AT=rollback.swap:demo/1.exchange.after"};
+    const env: probe.Env = .{ .envp = &fail_env };
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, journal);
+    rolling.path = journal_path;
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackRun(&rolling));
+    const live_payload = try std.fs.path.join(a, &.{ live, "PAYLOAD" });
+    const retired_payload = try std.fs.path.join(a, &.{ retired, "PAYLOAD" });
+    try std.testing.expectEqualStrings("old\n", try fileText(a, live_payload));
+    try std.testing.expectEqualStrings("new\n", try fileText(a, retired_payload));
+    swap.clearLandedStop();
+    const quiet_env: probe.Env = .{ .envp = empty_envp };
+    ctx.env = quiet_env;
+    ctx.pause = .{ .env = quiet_env };
+    const loaded = admin.loadRunJournal(a, state_root, "r1");
+    try std.testing.expect(pyfmt.truthy(pyfmt.get(loaded.journal, "landed_stopped")));
+    const mods = pyfmt.get(loaded.journal, "modules_plan").?;
+    try std.testing.expectEqualStrings("restoring", s(pyfmt.get(mods.list[0], "status")));
+    try std.testing.expectError(error.NeedsIntervention, resumeRun(a, quiet_env, &ctx, state_root, "r1", null, false, false));
+    try std.testing.expectEqualStrings("old\n", try fileText(a, live_payload));
+    try std.testing.expectEqualStrings("new\n", try fileText(a, retired_payload));
+    var again = testRun(a, &ctx, quiet_env, admin.loadRunJournal(a, state_root, "r1").journal);
+    again.path = journal_path;
+    again.spec.state_root = state_root;
+    again.spec.software = software;
+    again.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackRun(&again));
+    try std.testing.expectEqualStrings("old\n", try fileText(a, live_payload));
+    try std.testing.expectEqualStrings("new\n", try fileText(a, retired_payload));
+}
+
+fn multiJournal(
+    a: Allocator,
+    run_id: []const u8,
+    state_root: []const u8,
+    software: []const u8,
+    modules: []const u8,
+    live: []const u8,
+    retired: []const u8,
+    module: []const u8,
+    completed: i64,
+    landed: bool,
+) ![]const u8 {
+    return a.print(
+        \\{{
+        \\  "schema": 2,
+        \\  "publication": "directory-swap",
+        \\  "run_id": "{s}",
+        \\  "state": "complete",
+        \\  "state_root": "{s}",
+        \\  "software": "{s}",
+        \\  "modules": "{s}",
+        \\  "generation_root": "{s}/generations/{s}",
+        \\  "backend": "installpath",
+        \\  "completed_at": {d},
+        \\  "landed_stopped": {s},
+        \\  "modules_plan": [{{
+        \\    "rel": "demo/1",
+        \\    "live_module": "{s}",
+        \\    "prepared": "{s}/runs/{s}/prepared.lua",
+        \\    "staged": "{s}/generations/{s}/software/demo/1",
+        \\    "live_software": "{s}",
+        \\    "retired": "{s}",
+        \\    "status": "published"
+        \\  }}],
+        \\  "links_plan": []
+        \\}}
+        \\
+    , .{
+        run_id,                          state_root, software,   modules, state_root, run_id, completed,
+        if (landed) "true" else "false", module,     state_root, run_id,  state_root, run_id, live,
+        retired,
+    });
+}
+
+test "rollback --to stops before it undoes a landed stop across runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-rollback-to-landed-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
+    const retired_a = try std.fs.path.join(a, &.{ software, "demo", ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ software, "demo", ".1.b" });
+    const module = try std.fs.path.join(a, &.{ modules, "all", "demo", "1.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired_a);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(std.fs.path.dirname(module).?);
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "old\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"t\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_a, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"a\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"b\"}\n");
+    const runs = [_]struct { id: []const u8, retired: []const u8, completed: i64, landed: bool }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ software, "demo", ".1.t" }), .completed = 1, .landed = false },
+        .{ .id = "a", .retired = retired_a, .completed = 2, .landed = true },
+        .{ .id = "b", .retired = retired_b, .completed = 3, .landed = false },
+    };
+    var before_a: []const u8 = "";
+    for (runs) |one| {
+        const path = try std.fs.path.join(a, &.{ state_root, "runs", one.id, "journal.json" });
+        try atomic.makedirs(std.fs.path.dirname(path).?);
+        const text = try multiJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, one.landed);
+        try writeBytes(path, text);
+        if (std.mem.eql(u8, one.id, "a")) before_a = text;
+    }
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackTo(&rolling, "t"));
+    try std.testing.expect(std.mem.indexOf(u8, rolling.why, "stops for intervention") != null);
+    const kept = try fileText(a, try std.fs.path.join(a, &.{ state_root, "runs", "a", "journal.json" }));
+    try std.testing.expectEqualStrings(before_a, kept);
+    try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    try std.testing.expect(isKind(retired_a, "dir"));
+    try std.testing.expect(isKind(retired_b, "dir"));
+}
+
+test "a landed fallback rename saves the stop on the owning run" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-fallback-landed-{d}", .{linux.getpid()});
+    defer {
+        swap.disarmLandedFault();
+        swap.clearLandedStop();
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    swap.armLandedRenameFlush(1);
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired_a = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ demo, ".1.b" });
+    const hold = try a.print("{s}.fallback-old", .{retired_b});
+    const module = try std.fs.path.join(a, &.{ modules, "all", "demo", "1.lua" });
+    try atomic.makedirs(demo);
+    try atomic.makedirs(retired_a);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(hold);
+    try atomic.makedirs(std.fs.path.dirname(module).?);
+    try writeBytes(try std.fs.path.join(a, &.{ hold, "PAYLOAD" }), "held\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" }), "bee\n");
+    const runs = [_]struct { id: []const u8, retired: []const u8, completed: i64 }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1 },
+        .{ .id = "a", .retired = retired_a, .completed = 2 },
+        .{ .id = "b", .retired = retired_b, .completed = 3 },
+    };
+    for (runs) |one| {
+        const path = try std.fs.path.join(a, &.{ state_root, "runs", one.id, "journal.json" });
+        try atomic.makedirs(std.fs.path.dirname(path).?);
+        try writeBytes(path, try multiJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, false));
+    }
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackTo(&rolling, "t"));
+    const saved = admin.loadRunJournal(a, state_root, "b");
+    try std.testing.expect(pyfmt.truthy(pyfmt.get(saved.journal, "landed_stopped")));
+    const other = admin.loadRunJournal(a, state_root, "a");
+    try std.testing.expect(pyfmt.truthy(pyfmt.get(other.journal, "landed_stopped")));
+    const payload = try std.fs.path.join(a, &.{ live, "PAYLOAD" });
+    try std.testing.expectEqualStrings("held\n", try fileText(a, payload));
+    try std.testing.expectEqualStrings("bee\n", try fileText(a, try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" })));
+    swap.clearLandedStop();
+    var again = testRun(a, &ctx, env, .{ .dict = &.{} });
+    again.spec.state_root = state_root;
+    again.spec.software = software;
+    again.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackTo(&again, "t"));
+    try std.testing.expect(std.mem.indexOf(u8, again.why, "stops for intervention") != null);
+    try std.testing.expectEqualStrings("held\n", try fileText(a, payload));
+    try std.testing.expectEqualStrings("bee\n", try fileText(a, try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" })));
+    try std.testing.expect(isKind(hold, "missing"));
+}
+
+test "rollback --to keeps the newest run's require_exchange" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-require-newest-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired_a = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ demo, ".1.b" });
+    const retired_c = try std.fs.path.join(a, &.{ demo, ".1.c" });
+    const module_parent = try std.fs.path.join(a, &.{ modules, "all", "demo" });
+    const module = try std.fs.path.join(a, &.{ module_parent, "1.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired_a);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(retired_c);
+    try atomic.makedirs(module_parent);
+    try atomic.makedirs(outside);
+    try stampRun(a, retired_a, "t");
+    try stampRun(a, retired_b, "a");
+    try stampRun(a, retired_c, "b");
+    try stampRun(a, live, "c");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" }), "ta\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" }), "ay\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" }), "be\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "ce\n");
+    const ids = [_]struct { id: []const u8, retired: []const u8, completed: i64, require: bool }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1, .require = false },
+        .{ .id = "a", .retired = retired_a, .completed = 2, .require = false },
+        .{ .id = "b", .retired = retired_b, .completed = 3, .require = false },
+        .{ .id = "c", .retired = retired_c, .completed = 4, .require = true },
+    };
+    for (ids) |one| try writeRunJournal(a, state_root, one.id, try ownerJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, 0, one.require));
+    var before: [4][]const u8 = undefined;
+    for (ids, 0..) |one, i| before[i] = try fileText(a, try std.fs.path.join(a, &.{ state_root, "runs", one.id, "journal.json" }));
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    const log_path = try std.fs.path.join(a, &.{ root, "rollback.log" });
+    const log_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+    const failed = rollbackTo(&rolling, "t");
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+    _ = linux.close(@intCast(saved_out));
+    sys.close(log_fd);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqualStrings("RENAME_EXCHANGE is required", rolling.why);
+    try std.testing.expectEqual(@as(usize, 0), (try fileText(a, log_path)).len);
+    for (ids, 0..) |one, i| {
+        const now_text = try fileText(a, try std.fs.path.join(a, &.{ state_root, "runs", one.id, "journal.json" }));
+        try std.testing.expectEqualStrings(before[i], now_text);
+    }
+    try std.testing.expectEqualStrings("ce\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("ta\n", try fileText(a, try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("ay\n", try fileText(a, try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("be\n", try fileText(a, try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" })));
+    const outside_fd = try pathwalk.openDir(outside, false);
+    defer sys.close(outside_fd);
+    var outside_it = try fsx.DirIter.init(a, outside_fd);
+    try std.testing.expect((try outside_it.next()) == null);
+}
+
+fn ownerJournal(
+    a: Allocator,
+    run_id: []const u8,
+    state_root: []const u8,
+    software: []const u8,
+    modules: []const u8,
+    live: []const u8,
+    retired: []const u8,
+    module: []const u8,
+    completed: i64,
+    published: i64,
+    require_exchange: bool,
+) ![]const u8 {
+    return a.print(
+        \\{{
+        \\  "schema": 2,
+        \\  "publication": "directory-swap",
+        \\  "run_id": "{s}",
+        \\  "state": "complete",
+        \\  "state_root": "{s}",
+        \\  "software": "{s}",
+        \\  "modules": "{s}",
+        \\  "generation_root": "{s}/generations/{s}",
+        \\  "backend": "installpath",
+        \\  "completed_at": {d},
+        \\  "require_exchange": {s},
+        \\  "probes": {{"rename_exchange": {{"ok": false}}}},
+        \\  "modules_plan": [{{
+        \\    "rel": "demo/1",
+        \\    "live_module": "{s}",
+        \\    "prepared": "{s}/runs/{s}/prepared.lua",
+        \\    "staged": "{s}/generations/{s}/software/demo/1",
+        \\    "live_software": "{s}",
+        \\    "retired": "{s}",
+        \\    "status": "published",
+        \\    "published_at": {d}
+        \\  }}],
+        \\  "links_plan": []
+        \\}}
+        \\
+    , .{
+        run_id,                                    state_root, software,   modules, state_root, run_id, completed,
+        if (require_exchange) "true" else "false", module,     state_root, run_id,  state_root, run_id, live,
+        retired,                                   published,
+    });
+}
+
+fn writeRunJournal(a: Allocator, state_root: []const u8, run_id: []const u8, text: []const u8) !void {
+    const path = try std.fs.path.join(a, &.{ state_root, "runs", run_id, "journal.json" });
+    try atomic.makedirs(std.fs.path.dirname(path).?);
+    try writeBytes(path, text);
+}
+
+fn stampRun(a: Allocator, dir: []const u8, run_id: []const u8) !void {
+    try writeBytes(try std.fs.path.join(a, &.{ dir, ".eb-staged-rebuild-complete" }), try a.print("{{\"run_id\":\"{s}\"}}\n", .{run_id}));
+}
+
+/// A built run whose manifest is `manifest`, ready for `publish`.
+fn builtResume(a: Allocator, ctx: *admin.Ctx, env: probe.Env, p: ResumePaths, manifest: Py) !R {
+    const live_module = try std.fs.path.join(a, &.{ p.modules, "all", "demo", "1.lua" });
+    const prepared = try std.fs.path.join(a, &.{ p.root, "state", "runs", "r1", "prepared", "all", "demo", "1.lua" });
+    const journal = try std.fs.path.join(a, &.{ p.root, "state", "runs", "r1", "journal.json" });
+    const gen = try std.fs.path.join(a, &.{ p.root, "generations", "r1" });
+    const module_text = "module\n";
+    try atomic.makedirs(std.fs.path.dirname(prepared).?);
+    try writeBytes(prepared, module_text);
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("all/demo/1.lua") },
+        .{ .key = "live_module", .value = Py.s(live_module) },
+        .{ .key = "prepared", .value = Py.s(prepared) },
+        .{ .key = "staged", .value = Py.s(p.staged) },
+        .{ .key = "live_software", .value = Py.s(p.live) },
+        .{ .key = "retired", .value = Py.s(p.retired) },
+        .{ .key = "backup", .value = Py.s(try std.fs.path.join(a, &.{ p.root, "state", "runs", "r1", "backups", "demo", "1.lua" })) },
+        .{ .key = "new_hash", .value = Py.s(sha(a, module_text)) },
+        .{ .key = "old_hash", .value = .null },
+        .{ .key = "previous_root", .value = .null },
+        .{ .key = "existed", .value = .{ .bool = false } },
+        .{ .key = "status", .value = Py.s("pending") },
+        .{ .key = "swap_method", .value = .null },
+        .{ .key = "published_at", .value = .null },
+    }) };
+    var r = testRun(a, ctx, env, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "run_id", .value = Py.s("r1") },
+        .{ .key = "state", .value = Py.s("built") },
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "backend", .value = Py.s("installpath") },
+        .{ .key = "manifests", .value = .{ .dict = try a.dupe(Py.Entry, &.{.{ .key = "demo/1", .value = manifest }}) } },
+        .{ .key = "module_rels", .value = .{ .list = try a.dupe(Py, &.{Py.s("demo/1")}) } },
+        .{ .key = "modules_plan", .value = .{ .list = try a.dupe(Py, &.{item}) } },
+        .{ .key = "links_plan", .value = .{ .list = &.{} } },
+        .{ .key = "skip_live_check", .value = .{ .bool = false } },
+    }) });
+    r.spec.software = p.software;
+    r.spec.modules = p.modules;
+    r.spec.state_root = try std.fs.path.join(a, &.{ p.root, "state" });
+    r.path = journal;
+    return r;
+}
+
+fn expectPublished(a: Allocator, r: *R, live: []const u8, payload: []const u8) !void {
+    // Status lines go to stdout. The test runner's protocol uses that
+    // descriptor, so the lines for this call go to /dev/null.
+    const saved_rc = linux.dup(1);
+    if (linux.errno(saved_rc) != .SUCCESS) return error.Unexpected;
+    const saved: linux.fd_t = @intCast(saved_rc);
+    const null_rc = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(null_rc) != .SUCCESS) {
+        _ = linux.close(saved);
+        return error.Unexpected;
+    }
+    const null_fd: linux.fd_t = @intCast(null_rc);
+    if (linux.errno(linux.dup2(null_fd, 1)) != .SUCCESS) return error.Unexpected;
+    _ = linux.close(null_fd);
+    defer {
+        _ = linux.dup2(saved, 1);
+        _ = linux.close(saved);
+    }
+    publish(r) catch |err| {
+        std.debug.print("resume publish: {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqualStrings("complete", r.str("state"));
+    try std.testing.expectEqualStrings(payload, try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+}
+
+fn manifestDevice(a: Allocator, snap: Py, device: i64) !Py {
+    const entries = try a.dupe(Py.Entry, snap.dict);
+    var found = false;
+    for (entries) |*e| if (std.mem.eql(u8, e.key, "device")) {
+        e.value = .{ .int = device };
+        found = true;
+    };
+    if (!found) return error.TestUnexpectedResult;
+    return .{ .dict = entries };
+}
+
+test "resume publishes when the live stamp is this run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try resumePaths(a, "stamp");
+    defer fsx.deleteTree(a, fsx.cwd, p.root) catch {};
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "baseline\n");
+    const baseline = try livecheck.snapshot(a, p.live);
+    sys.renameat(fsx.cwd, p.live, fsx.cwd, p.retired) catch return error.Unexpected;
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "staged\n");
+    try stampRun(a, p.live, "r1");
+    try atomic.makedirs(std.fs.path.dirname(p.staged).?);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = try builtResume(a, &ctx, env, p, baseline);
+    try std.testing.expectEqualStrings("r1", treeRunId(a, p.live).?);
+    try expectPublished(a, &r, p.live, "staged\n");
+}
+
+test "resume publishes when the manifest device id differs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try resumePaths(a, "device");
+    defer fsx.deleteTree(a, fsx.cwd, p.root) catch {};
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "baseline\n");
+    const baseline = try livecheck.snapshot(a, p.live);
+    const recorded = (pyfmt.get(baseline, "device") orelse return error.TestUnexpectedResult).int;
+    const other: i64 = if (recorded == 7) 8 else 7;
+    const manifest = try manifestDevice(a, baseline, other);
+    try std.testing.expect(!livecheck.same(a, baseline, manifest));
+    try atomic.makedirs(p.staged);
+    try writeBytes(try std.fs.path.join(a, &.{ p.staged, "PAYLOAD" }), "staged\n");
+    try stampRun(a, p.staged, "r1");
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = try builtResume(a, &ctx, env, p, manifest);
+    try std.testing.expect(treeRunId(a, p.live) == null);
+    try expectPublished(a, &r, p.live, "staged\n");
+}
+
+test "resume refuses to publish over a later run's tree" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try resumePaths(a, "later");
+    defer fsx.deleteTree(a, fsx.cwd, p.root) catch {};
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "baseline\n");
+    const baseline = try livecheck.snapshot(a, p.live);
+    const held = try std.fs.path.join(a, &.{ p.software, "demo", ".1.held" });
+    sys.renameat(fsx.cwd, p.live, fsx.cwd, held) catch return error.Unexpected;
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "later\n");
+    try stampRun(a, p.live, "later");
+    try atomic.makedirs(p.staged);
+    try writeBytes(try std.fs.path.join(a, &.{ p.staged, "PAYLOAD" }), "staged\n");
+    try stampRun(a, p.staged, "r1");
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = try builtResume(a, &ctx, env, p, baseline);
+    // Status lines go to stdout. The test runner's protocol uses that
+    // descriptor, so the lines for this call go to /dev/null.
+    const saved_rc = linux.dup(1);
+    if (linux.errno(saved_rc) != .SUCCESS) return error.Unexpected;
+    const saved: linux.fd_t = @intCast(saved_rc);
+    const null_rc = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(null_rc) != .SUCCESS) {
+        _ = linux.close(saved);
+        return error.Unexpected;
+    }
+    const null_fd: linux.fd_t = @intCast(null_rc);
+    if (linux.errno(linux.dup2(null_fd, 1)) != .SUCCESS) return error.Unexpected;
+    _ = linux.close(null_fd);
+    defer {
+        _ = linux.dup2(saved, 1);
+        _ = linux.close(saved);
+    }
+    try std.testing.expectError(error.Refused, publish(&r));
+    try std.testing.expect(std.mem.indexOf(u8, r.why, "holds the tree of run later") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.why, "roll back later before resuming r1") != null);
+    try std.testing.expectEqualStrings("later\n", try fileText(a, try std.fs.path.join(a, &.{ p.live, "PAYLOAD" })));
+    try std.testing.expect(std.mem.eql(u8, kind(p.staged), "dir"));
+}
+
+test "resume refuses to recover a fallback hold over a later run's tree" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try resumePaths(a, "hold");
+    defer fsx.deleteTree(a, fsx.cwd, p.root) catch {};
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "baseline\n");
+    const baseline = try livecheck.snapshot(a, p.live);
+    const hold = try a.print("{s}" ++ swap.fallback_hold_suffix, .{p.retired});
+    sys.renameat(fsx.cwd, p.live, fsx.cwd, hold) catch return error.Unexpected;
+    try atomic.makedirs(p.live);
+    try writeBytes(try std.fs.path.join(a, &.{ p.live, "PAYLOAD" }), "later\n");
+    try stampRun(a, p.live, "later");
+    try atomic.makedirs(p.staged);
+    try writeBytes(try std.fs.path.join(a, &.{ p.staged, "PAYLOAD" }), "staged\n");
+    try stampRun(a, p.staged, "r1");
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = try builtResume(a, &ctx, env, p, baseline);
+    const live_ino = (try fsx.statAt(fsx.cwd, p.live, false)).ino;
+    // Status lines go to stdout. The test runner's protocol uses that
+    // descriptor, so the lines for this call go to /dev/null.
+    const saved_rc = linux.dup(1);
+    if (linux.errno(saved_rc) != .SUCCESS) return error.Unexpected;
+    const saved: linux.fd_t = @intCast(saved_rc);
+    const null_rc = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(null_rc) != .SUCCESS) {
+        _ = linux.close(saved);
+        return error.Unexpected;
+    }
+    const null_fd: linux.fd_t = @intCast(null_rc);
+    if (linux.errno(linux.dup2(null_fd, 1)) != .SUCCESS) return error.Unexpected;
+    _ = linux.close(null_fd);
+    defer {
+        _ = linux.dup2(saved, 1);
+        _ = linux.close(saved);
+    }
+    try std.testing.expectError(error.Refused, publish(&r));
+    try std.testing.expect(std.mem.indexOf(u8, r.why, "holds the tree of run later") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.why, "roll back later before resuming r1") != null);
+    try std.testing.expectEqualStrings("later\n", try fileText(a, try std.fs.path.join(a, &.{ p.live, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("later", treeRunId(a, p.live).?);
+    try std.testing.expectEqual(live_ino, (try fsx.statAt(fsx.cwd, p.live, false)).ino);
+    try std.testing.expect(isKind(p.retired, "missing"));
+    try std.testing.expect(isKind(hold, "dir"));
+    try std.testing.expectEqualStrings("baseline\n", try fileText(a, try std.fs.path.join(a, &.{ hold, "PAYLOAD" })));
+}
+
+// A kill during rollbackSteps leaves state complete. These counters and
+// hooks belong to the test below: the first exchange or the first three
+// fallback renames succeed, and the undo that follows a failed flush does
+// not, so the names stay exchanged when the command exits.
+var kill_exchanges: usize = 0;
+var kill_renames: usize = 0;
+var kill_syncs: usize = 0;
+
+fn killExchangeOnce(first: [:0]const u8, second: [:0]const u8) linux.E {
+    kill_exchanges += 1;
+    if (kill_exchanges == 1) return linux.errno(linux.renameat2(linux.AT.FDCWD, first.ptr, linux.AT.FDCWD, second.ptr, .{ .EXCHANGE = true }));
+    return .PERM;
+}
+
+fn killDenySync(_: []const u8) sys.Error!void {
+    return error.Unexpected;
+}
+
+fn killRenameFailUndo(from: []const u8, to: []const u8) sys.Error!void {
+    kill_renames += 1;
+    if (kill_renames >= 4) return error.Unexpected;
+    return sys.renameat(fsx.cwd, from, fsx.cwd, to);
+}
+
+fn killSyncFailFirst(path: []const u8) sys.Error!void {
+    kill_syncs += 1;
+    if (kill_syncs == 1) return error.Unexpected;
+    return atomic.fsyncDir(path);
+}
+
+fn zEnv(a: Allocator, comptime fmt: []const u8, args: anytype) [*:0]const u8 {
+    const text = std.fmt.allocPrint(a, fmt, args) catch linux.exit_group(2);
+    const mem = a.allocSentinel(u8, text.len, 0) catch linux.exit_group(2);
+    @memcpy(mem[0..text.len], text);
+    return mem.ptr;
+}
+
+fn pauseMs(ms: u64) void {
+    var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn silenceStdout() void {
+    const sink = sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch linux.exit_group(2);
+    _ = linux.dup2(@intCast(sink), 1);
+    _ = linux.dup2(@intCast(sink), 2);
+    sys.close(sink);
+}
+
+const KillPoint = enum {
+    exchange_after,
+    journal_write,
+    journal_fsync,
+    journal_rename,
+    fallback_staged_to_live,
+    exchange_undo,
+    fallback_undo,
+
+    fn pauseAt(self: KillPoint) ?[]const u8 {
+        return switch (self) {
+            .exchange_after => "rollback.swap:all/demo/1.lua.exchange.after",
+            .journal_write => "journal.rollback-swap:all/demo/1.lua.write",
+            .journal_fsync => "journal.rollback-swap:all/demo/1.lua.fsync",
+            .journal_rename => "journal.rollback-swap:all/demo/1.lua.rename",
+            .fallback_staged_to_live => "rollback.swap:all/demo/1.lua.fallback.staged-to-live",
+            .exchange_undo, .fallback_undo => null,
+        };
+    }
+
+    fn usesFallback(self: KillPoint) bool {
+        return self == .fallback_staged_to_live or self == .fallback_undo;
+    }
+};
+
+fn childRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: []const u8) void {
+    _ = linux.setsid();
+    silenceStdout();
+    switch (point) {
+        .exchange_undo => {
+            kill_exchanges = 0;
+            swap.ops.exchange = killExchangeOnce;
+            swap.ops.sync_dir = killDenySync;
+        },
+        .fallback_undo => {
+            kill_renames = 0;
+            kill_syncs = 0;
+            swap.ops.rename = killRenameFailUndo;
+            swap.ops.sync_dir = killSyncFailFirst;
+        },
+        else => {},
+    }
+    var ctx: admin.Ctx = undefined;
+    if (point.pauseAt()) |step| {
+        const at = zEnv(a, "EB_STAGED_REBUILD_PAUSE_AT={s}", .{step});
+        const rd = zEnv(a, "EB_STAGED_REBUILD_PAUSE_READY={s}", .{ready});
+        const secs = zEnv(a, "EB_STAGED_REBUILD_PAUSE_SECONDS=60", .{});
+        var items = [_:null]?[*:0]const u8{ at, rd, secs };
+        const env: probe.Env = .{ .envp = &items };
+        ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+        linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null));
+    }
+    const env = testEnv();
+    ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null));
+}
+
+fn reap(child: linux.pid_t, status: *i32) !void {
+    var spins: usize = 0;
+    while (spins < 4000) : (spins += 1) {
+        const wr = linux.waitpid(child, status, linux.W.NOHANG);
+        if (wr == child) return;
+        if (wr != 0) return error.Wait;
+        pauseMs(10);
+    }
+    _ = linux.kill(child, linux.SIG.KILL);
+    _ = linux.waitpid(child, status, 0);
+    return error.ChildHung;
+}
+
+fn forkRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: []const u8) !void {
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.Fork;
+    if (pid_rc == 0) childRollback(a, state_root, point, ready);
+    const child: linux.pid_t = @intCast(pid_rc);
+    var status: i32 = 0;
+    if (point.pauseAt() != null) {
+        var spins: usize = 0;
+        const paused = while (spins < 4000) : (spins += 1) {
+            if (std.mem.eql(u8, kind(ready), "file")) break true;
+            const wr = linux.waitpid(child, &status, linux.W.NOHANG);
+            if (wr == child) break false;
+            if (wr != 0) return error.Wait;
+            pauseMs(10);
+        } else false;
+        if (!paused) {
+            _ = linux.kill(child, linux.SIG.KILL);
+            _ = linux.waitpid(child, &status, 0);
+            std.debug.print("{s}: rollback never paused\n", .{@tagName(point)});
+            return error.NeverPaused;
+        }
+        _ = linux.kill(child, linux.SIG.KILL);
+        if (linux.errno(linux.waitpid(child, &status, 0)) != .SUCCESS) return error.Wait;
+        const bits: u32 = @bitCast(status);
+        if (bits & 0x7f != @backingInt(linux.SIG.KILL)) return error.NotKilled;
+        return;
+    }
+    try reap(child, &status);
+    const bits: u32 = @bitCast(status);
+    if (bits & 0x7f != 0) return error.Signaled;
+    if ((bits >> 8) & 0xff != 2) {
+        std.debug.print("{s}: exit {d}\n", .{ @tagName(point), (bits >> 8) & 0xff });
+        return error.ExitCode;
+    }
+}
+
+fn expectKind(path: []const u8, want: []const u8) !void {
+    const got = kind(path);
+    if (std.mem.eql(u8, got, want)) return;
+    std.debug.print("{s}: expected {s}, found {s}\n", .{ path, want, got });
+    return error.Kind;
+}
+
+fn modulePlan(a: Allocator, rel: []const u8, live_module: []const u8, staged: []const u8, live: []const u8, retired: []const u8, hash: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"rel":"{s}","live_module":"{s}","prepared":"{s}","staged":"{s}","live_software":"{s}","retired":"{s}","status":"published","existed":false,"new_hash":"{s}","published_at":1}}
+    , .{ rel, live_module, live_module, staged, live, retired, hash });
+}
+
+/// `swapped_demo` plants the directories a crash after the exchange leaves:
+/// this run's tree is already at demo's retired path and the journal still
+/// says published.
+fn plantRun(a: Allocator, root: []const u8, exchange_ok: bool, swapped_demo: bool) !struct { state: []const u8, demo_live: []const u8, demo_retired: []const u8, lib_retired: []const u8, hold: []const u8, generation: []const u8 } {
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo_live = try std.fs.path.join(a, &.{ software, "demo/1" });
+    const demo_retired = try std.fs.path.join(a, &.{ software, "demo/.1.r1" });
+    const lib_live = try std.fs.path.join(a, &.{ software, "lib/1" });
+    const lib_retired = try std.fs.path.join(a, &.{ software, "lib/.1.r1" });
+    const generation = try std.fs.path.join(a, &.{ state_root, "generations/r1" });
+    const hold = try std.fmt.allocPrint(a, "{s}.fallback-old", .{demo_retired});
+    try atomic.makedirs(demo_live);
+    try atomic.makedirs(demo_retired);
+    try atomic.makedirs(lib_live);
+    try atomic.makedirs(lib_retired);
+    try atomic.makedirs(generation);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "all/demo" }));
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "all/lib" }));
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs/r1" }));
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "staged" }));
+    const demo_ours = if (swapped_demo) demo_retired else demo_live;
+    const demo_prev = if (swapped_demo) demo_live else demo_retired;
+    try writeBytes(try std.fs.path.join(a, &.{ demo_ours, "PAYLOAD" }), "ours\n");
+    try writeBytes(try std.fs.path.join(a, &.{ demo_ours, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ demo_prev, "PAYLOAD" }), "prev\n");
+    // swapped_demo is the stamp test: both trees already sit at the retired
+    // names. The run id is on those directories only, so a gc that read the
+    // live path would not keep them.
+    const lib_ours = if (swapped_demo) lib_retired else lib_live;
+    const lib_prev = if (swapped_demo) lib_live else lib_retired;
+    try writeBytes(try std.fs.path.join(a, &.{ lib_ours, "PAYLOAD" }), "ours\n");
+    try writeBytes(try std.fs.path.join(a, &.{ lib_ours, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ lib_prev, "PAYLOAD" }), "prev\n");
+    const demo_mod = try std.fs.path.join(a, &.{ modules, "all/demo/1.lua" });
+    const lib_mod = try std.fs.path.join(a, &.{ modules, "all/lib/1.lua" });
+    // The module root stays a directory the swap does not rename, so gc can
+    // decide the hidden trees when a fallback rename has taken the live name.
+    const demo_text = try std.fmt.allocPrint(a, "local root = \"{s}\"\n", .{software});
+    const lib_text = try std.fmt.allocPrint(a, "local root = \"{s}\"\n", .{software});
+    try writeBytes(demo_mod, demo_text);
+    try writeBytes(lib_mod, lib_text);
+    var draw: [32]u8 = undefined;
+    var lraw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(demo_text, &draw, .{});
+    std.crypto.hash.sha2.Sha256.hash(lib_text, &lraw, .{});
+    const dhash = std.fmt.bytesToHex(draw, .lower);
+    const lhash = std.fmt.bytesToHex(lraw, .lower);
+    const demo_staged = try std.fs.path.join(a, &.{ state_root, "staged/demo" });
+    const lib_staged = try std.fs.path.join(a, &.{ state_root, "staged/lib" });
+    const demo = try modulePlan(a, "all/demo/1.lua", demo_mod, demo_staged, demo_live, demo_retired, &dhash);
+    const lib = try modulePlan(a, "all/lib/1.lua", lib_mod, lib_staged, lib_live, lib_retired, &lhash);
+    const body = try std.fmt.allocPrint(a,
+        \\{{"schema":2,"publication":"directory-swap","run_id":"r1","state":"complete","state_root":"{s}","software":"{s}","modules":"{s}","generation_root":"{s}","backend":"installpath","grace_hours":144,"probes":{{"rename_exchange":{{"ok":{s}}}}},"links_plan":[],"modules_plan":[{s},{s}]}}
+        \\
+    , .{ state_root, software, modules, generation, if (exchange_ok) "true" else "false", lib, demo });
+    try writeBytes(try std.fs.path.join(a, &.{ state_root, "runs/r1/journal.json" }), body);
+    return .{ .state = state_root, .demo_live = demo_live, .demo_retired = demo_retired, .lib_retired = lib_retired, .hold = hold, .generation = generation };
+}
+
+fn quiet(command: *const fn (*admin.Ctx) u8, ctx: *admin.Ctx) !u8 {
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    const saved = linux.dup(1);
+    try std.testing.expect(linux.errno(saved) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(sink), 1)) == .SUCCESS);
+    defer {
+        _ = linux.dup2(@intCast(saved), 1);
+        _ = linux.close(@intCast(saved));
+        sys.close(sink);
+    }
+    return command(ctx);
+}
+
+fn runGc(ctx: *admin.Ctx) u8 {
+    return admin.gc(ctx, gc_state, 0, false, false, null, false, null, "eb-keep-logs", null, false, null, false);
+}
+
+fn runRollback(ctx: *admin.Ctx) u8 {
+    return admin.rollback(ctx, gc_state, "r1", null, false, null);
+}
+
+var gc_state: []const u8 = "";
+
+fn gcKeeps(a: Allocator, point: KillPoint) !void {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-gc-kill-{s}-{d}", .{ @tagName(point), linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const site = try plantRun(a, root, !point.usesFallback(), false);
+    const ready = try std.fs.path.join(a, &.{ root, "ready" });
+    try forkRollback(a, site.state, point, ready);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    gc_state = site.state;
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runGc, &ctx));
+    try expectKind(site.demo_retired, "dir");
+    try expectKind(site.lib_retired, "dir");
+    try expectKind(site.generation, "dir");
+    if (point == .fallback_staged_to_live) {
+        try std.testing.expectEqualStrings("prev\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+        try expectKind(site.hold, "dir");
+        try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.hold, "PAYLOAD" })));
+    } else {
+        try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+    }
+    try std.testing.expectEqualStrings("prev\n", try fileText(a, try std.fs.path.join(a, &.{ site.lib_retired, "PAYLOAD" })));
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runRollback, &ctx));
+    const loaded = admin.loadRunJournal(a, site.state, "r1");
+    try std.testing.expect(admin.eqlStr(pyfmt.get(loaded.journal, "state"), "rolled_back"));
+    try expectKind(site.generation, "dir");
+    try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+}
+
+test "gc keeps the hidden trees when rollback is killed before it records rolled_back" {
+    const points = [_]KillPoint{
+        .exchange_after,
+        .journal_write,
+        .journal_fsync,
+        .journal_rename,
+        .fallback_staged_to_live,
+        .exchange_undo,
+        .fallback_undo,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for (points) |point| {
+        gcKeeps(a, point) catch |err| {
+            std.debug.print("FAIL {s}: {s}\n", .{ @tagName(point), @errorName(err) });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// A retired stamp that does not name this run expires at grace 0, including
+/// when the live tree's stamp does. `linked` makes the stamp a symlink to a
+/// file that names this run.
+fn gcDropsStamp(a: Allocator, label: []const u8, stamp: []const u8, linked: bool) !void {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-gc-bad-{s}-{d}", .{ label, linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/demo/.1.r1" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const generation = try std.fs.path.join(a, &.{ state_root, "generations/r1" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try atomic.makedirs(generation);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs/r1" }));
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "live\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "prev\n");
+    const stamp_path = try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" });
+    if (linked) {
+        const target = try std.fs.path.join(a, &.{ root, "stamp-target" });
+        try writeBytes(target, "{\"run_id\":\"r1\"}\n");
+        try linkTo(target, stamp_path);
+    } else try writeBytes(stamp_path, stamp);
+    const body = try std.fmt.allocPrint(a,
+        \\{{"schema":2,"run_id":"r1","state":"complete","modules_plan":[{{"rel":"demo/1","live_software":"{s}","retired":"{s}","status":"published","published_at":1}}]}}
+        \\
+    , .{ live, retired });
+    try writeBytes(try std.fs.path.join(a, &.{ state_root, "runs/r1/journal.json" }), body);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    gc_state = state_root;
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runGc, &ctx));
+    try expectKind(retired, "missing");
+    try expectKind(generation, "missing");
+    try expectKind(live, "dir");
+    try std.testing.expectEqualStrings("live\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+}
+
+test "gc keeps every hidden tree when a retired completion stamp names the run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try gcDropsStamp(a, "foreign", "{\"run_id\":\"other\"}\n", false);
+    try gcDropsStamp(a, "corrupt", "not-json\n", false);
+    try gcDropsStamp(a, "empty", "", false);
+    try gcDropsStamp(a, "blank", "   \n", false);
+    try gcDropsStamp(a, "symlink", "", true);
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-gc-stamp-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const site = try plantRun(a, root, true, true);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    gc_state = site.state;
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runGc, &ctx));
+    try expectKind(site.demo_retired, "dir");
+    try expectKind(site.lib_retired, "dir");
+    try expectKind(site.generation, "dir");
+    try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.demo_retired, "PAYLOAD" })));
+    try std.testing.expectEqual(@as(u8, 0), try quiet(runRollback, &ctx));
+    const loaded = admin.loadRunJournal(a, site.state, "r1");
+    try std.testing.expect(admin.eqlStr(pyfmt.get(loaded.journal, "state"), "rolled_back"));
+    try expectKind(site.generation, "dir");
+    try std.testing.expectEqualStrings("ours\n", try fileText(a, try std.fs.path.join(a, &.{ site.lib_retired, "PAYLOAD" })));
+}
+
+fn expectLandedStop(a: Allocator, state_root: []const u8, run_id: []const u8) !void {
+    const loaded = admin.loadRunJournal(a, state_root, run_id);
+    try std.testing.expect(pyfmt.truthy(pyfmt.get(loaded.journal, "landed_stopped")));
+}
+
+fn rollbackStops(a: Allocator, ctx: *admin.Ctx, env: probe.Env, state_root: []const u8, run_id: []const u8, software: []const u8, modules: []const u8) !void {
+    swap.clearLandedStop();
+    const loaded = admin.loadRunJournal(a, state_root, run_id);
+    var again = testRun(a, ctx, env, loaded.journal);
+    again.path = loaded.path;
+    again.spec.state_root = state_root;
+    again.spec.software = software;
+    again.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackRun(&again));
+    try std.testing.expect(std.mem.indexOf(u8, again.why, "stops for intervention") != null);
+}
+
+fn stageGcKeeps(a: Allocator, ctx: *admin.Ctx, state_root: []const u8, retired: []const []const u8) !void {
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    const saved = linux.dup(1);
+    try std.testing.expect(linux.errno(saved) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(sink), 1)) == .SUCCESS);
+    defer {
+        _ = linux.dup2(@intCast(saved), 1);
+        _ = linux.close(@intCast(saved));
+        sys.close(sink);
+    }
+    try std.testing.expectEqual(@as(u8, 0), admin.gc(ctx, state_root, 0, false, false, null, false, null, "eb-keep-logs", null, false, null, false));
+    for (retired) |path| try std.testing.expect(isKind(path, "dir"));
+    _ = a;
+}
+
+test "rotationStage saves a landed flush on both owners" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-rotate-owners-{d}", .{linux.getpid()});
+    defer {
+        swap.disarmLandedFault();
+        swap.clearLandedStop();
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired_a = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ demo, ".1.b" });
+    const retired_c = try std.fs.path.join(a, &.{ demo, ".1.c" });
+    const hold = try a.print("{s}.fallback-old", .{retired_a});
+    const module = try std.fs.path.join(a, &.{ modules, "all", "demo", "1.lua" });
+    try atomic.makedirs(demo);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(retired_c);
+    try atomic.makedirs(live);
+    try atomic.makedirs(hold);
+    try atomic.makedirs(std.fs.path.dirname(module).?);
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" }), "bee\n");
+    try writeBytes(try std.fs.path.join(a, &.{ hold, "PAYLOAD" }), "held\n");
+    try writeBytes(module, try a.print("local root = \"{s}\"\n", .{live}));
+    const ids = [_]struct { id: []const u8, retired: []const u8, completed: i64, published: i64 }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1, .published = 0 },
+        .{ .id = "a", .retired = retired_a, .completed = 2, .published = 0 },
+        .{ .id = "b", .retired = retired_b, .completed = 3, .published = 0 },
+        .{ .id = "c", .retired = retired_c, .completed = 4, .published = 4_000_000_000 },
+    };
+    for (ids) |one| try writeRunJournal(a, state_root, one.id, try ownerJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, one.published, false));
+    swap.armLandedRenameFlush(2);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackTo(&rolling, "t"));
+    try expectLandedStop(a, state_root, "a");
+    try expectLandedStop(a, state_root, "b");
+    const newest = admin.loadRunJournal(a, state_root, "c");
+    try std.testing.expect(!pyfmt.truthy(pyfmt.get(newest.journal, "landed_stopped")));
+    try rollbackStops(a, &ctx, env, state_root, "a", software, modules);
+    try rollbackStops(a, &ctx, env, state_root, "b", software, modules);
+    try std.testing.expect(isKind(retired_a, "dir"));
+    try std.testing.expect(isKind(retired_b, "dir"));
+    try stageGcKeeps(a, &ctx, state_root, &.{ retired_a, retired_b, retired_c });
+    try std.testing.expect(isKind(retired_a, "dir"));
+    try std.testing.expect(isKind(retired_b, "dir"));
+    try std.testing.expectEqualStrings("bee\n", try fileText(a, try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("held\n", try fileText(a, try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" })));
+}
+
+test "rollback --to saves a landed flush on the older pair's owners" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-rollback-owners-{d}", .{linux.getpid()});
+    defer {
+        swap.disarmLandedFault();
+        swap.clearLandedStop();
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired_a = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ demo, ".1.b" });
+    const retired_c = try std.fs.path.join(a, &.{ demo, ".1.c" });
+    const module = try std.fs.path.join(a, &.{ modules, "all", "demo", "1.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired_a);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(retired_c);
+    try atomic.makedirs(std.fs.path.dirname(module).?);
+    try stampRun(a, retired_a, "t");
+    try stampRun(a, retired_b, "a");
+    try stampRun(a, retired_c, "b");
+    try stampRun(a, live, "c");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" }), "ta\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" }), "ay\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" }), "be\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "ce\n");
+    try writeBytes(module, try a.print("local root = \"{s}\"\n", .{live}));
+    const ids = [_]struct { id: []const u8, retired: []const u8, completed: i64 }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1 },
+        .{ .id = "a", .retired = retired_a, .completed = 2 },
+        .{ .id = "b", .retired = retired_b, .completed = 3 },
+        .{ .id = "c", .retired = retired_c, .completed = 4 },
+    };
+    for (ids) |one| try writeRunJournal(a, state_root, one.id, try ownerJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, 0, false));
+    swap.armLandedRenameFlush(2);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, rollbackTo(&rolling, "t"));
+    try expectLandedStop(a, state_root, "a");
+    try expectLandedStop(a, state_root, "b");
+    const newest = admin.loadRunJournal(a, state_root, "c");
+    try std.testing.expect(!pyfmt.truthy(pyfmt.get(newest.journal, "landed_stopped")));
+    try rollbackStops(a, &ctx, env, state_root, "a", software, modules);
+    try rollbackStops(a, &ctx, env, state_root, "b", software, modules);
+    try stageGcKeeps(a, &ctx, state_root, &.{ retired_b, retired_c });
+    try std.testing.expect(isKind(retired_b, "dir"));
+    try std.testing.expect(isKind(retired_c, "dir"));
+    try std.testing.expectEqualStrings("ta\n", try fileText(a, try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" })));
+}
+
+test "a symlink ancestor of the software prefix is followed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-prefix-link-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const real = try std.fs.path.join(a, &.{ root, "real" });
+    const software = try std.fs.path.join(a, &.{ root, "link", "software" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const gen = try std.fs.path.join(a, &.{ state_root, "generations", "r1" });
+    const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
+    const retired = try std.fs.path.join(a, &.{ software, "demo", ".1.r1" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    try atomic.makedirs(try std.fs.path.join(a, &.{ real, "software", "demo", "1" }));
+    try atomic.makedirs(staged);
+    try atomic.makedirs(outside);
+    try linkTo(real, try std.fs.path.join(a, &.{ root, "link" }));
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "old\n");
+    try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "new\n");
+    try writeBytes(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(staged) },
+        .{ .key = "retired", .value = Py.s(retired) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+    var r = testRun(a, &ctx, env, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "software", .value = Py.s(software) },
+        .{ .key = "state_root", .value = Py.s(state_root) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    r.spec.software = software;
+    r.spec.state_root = state_root;
+    try prepareSwapSource(&r, item, "r1");
+    try std.testing.expectEqualStrings("new\n", try fileText(a, try std.fs.path.join(a, &.{ retired, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    const escape = try std.fs.path.join(a, &.{ software, "escape" });
+    try linkTo(outside, escape);
+    try std.testing.expectError(error.NotDir, pinStageParent("/", try std.fs.path.join(a, &.{ escape, "child" })));
+    const hole = try std.fs.path.join(a, &.{ state_root, "hole" });
+    try linkTo(outside, hole);
+    try std.testing.expectError(error.NotDir, pinStageParent("/", try std.fs.path.join(a, &.{ hole, "r1" })));
+    var why: swap.Why = .{};
+    _ = try swap.swapDirectories(a, live, retired, true, true, .{}, "swap", &why);
+    try std.testing.expectEqualStrings("new\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ retired, "PAYLOAD" })));
+    try std.testing.expect(isKind(try std.fs.path.join(a, &.{ root, "link" }), "symlink"));
+}
+
+const seal_journal_text = "ebsr-seal 1\nmode 365\n0 -\n1 -\n2 -\n";
+
+const SealedPaths = struct {
+    root: []const u8,
+    gen: []const u8,
+    staged: []const u8,
+    dest: []const u8,
+};
+
+fn sealedPaths(a: Allocator, label: []const u8) !SealedPaths {
+    const root = try a.print("/tmp/esr-{s}-{d}", .{ label, linux.getpid() });
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    try atomic.makedirs(staged);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    return .{ .root = root, .gen = gen, .staged = staged, .dest = dest };
+}
+
+fn releaseSealed(a: Allocator, tree: SealedPaths) void {
+    chmod(tree.staged, 0o755) catch {};
+    chmod(tree.dest, 0o755) catch {};
+    fsx.deleteTree(a, fsx.cwd, tree.root) catch {};
+}
+
+fn journalBeside(a: Allocator, path: []const u8) ![]u8 {
+    const parent = std.fs.path.dirname(path) orelse "/";
+    const base = std.fs.path.basename(path);
+    return std.fmt.allocPrint(a, "{s}/.{s}.ebsr-seal", .{ parent, base });
+}
+
+fn freshRun(a: Allocator, ctx: *admin.Ctx, journal: Py) R {
+    return testRun(a, ctx, testEnv(), journal);
+}
+
+var acl_saved: atomic.Ops = .{};
+var acl_installed: bool = false;
+var acl_watch: u64 = 0;
+var acl_saw_writable: bool = false;
+var acl_saw_restored: bool = false;
+var acl_fail_sync: bool = false;
+var acl_sync_ino: [16]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+var acl_sync_len: usize = 0;
+var acl_sample_ino: u64 = 0;
+var acl_sample_path: []const u8 = "";
+var acl_sample_writable: ?bool = null;
+
+fn sealErrno(e: linux.E) usize {
+    return @as(usize, @bitCast(@as(isize, -@as(isize, @backingInt(e)))));
+}
+
+fn aclNote(fd: sys.fd_t) void {
+    if (acl_watch == 0) return;
+    const st = fsx.fstat(fd) catch return;
+    if (st.ino != acl_watch) return;
+    if (st.perm() & 0o200 != 0) acl_saw_writable = true else if (acl_saw_writable) acl_saw_restored = true;
+}
+
+fn aclGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
+    aclNote(fd);
+    return acl_saved.fgetxattr(fd, name, buf);
+}
+
+fn aclSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+    aclNote(fd);
+    return acl_saved.fsetxattr(fd, name, value);
+}
+
+fn noteSync(fd: sys.fd_t) void {
+    const st = fsx.fstat(fd) catch return;
+    if (acl_sync_len < acl_sync_ino.len) {
+        acl_sync_ino[acl_sync_len] = st.ino;
+        acl_sync_len += 1;
+    }
+    if (acl_sample_writable != null or acl_sample_ino == 0 or st.ino != acl_sample_ino or acl_sample_path.len == 0) return;
+    const child = fsx.statAt(fsx.cwd, acl_sample_path, false) catch return;
+    acl_sample_writable = child.perm() & 0o200 != 0;
+}
+
+fn aclSync(fd: sys.fd_t) usize {
+    noteSync(fd);
+    if (acl_fail_sync and acl_watch != 0) {
+        if (fsx.fstat(fd)) |st| {
+            if (st.ino == acl_watch and st.perm() & 0o200 == 0) return sealErrno(.IO);
+        } else |_| {}
+    }
+    return acl_saved.fsync(fd);
+}
+
+fn sawSync(ino: u64) bool {
+    for (acl_sync_ino[0..acl_sync_len]) |got| if (got == ino) return true;
+    return false;
+}
+
+fn installSealWatch() void {
+    if (comptime !atomic.replaceable) return;
+    if (acl_installed) return;
+    acl_saved = atomic.ops.*;
+    atomic.ops.fgetxattr = aclGet;
+    atomic.ops.fsetxattr = aclSet;
+    atomic.ops.fsync = aclSync;
+    acl_installed = true;
+}
+
+fn endSealWatch() void {
+    test_mismatch = false;
+    test_restore_mode_fail = false;
+    test_reverse_rename_fail = false;
+    undo_flush_fail_at = 0;
+    undo_flush_count = 0;
+    test_fsync_close_fail = "";
+    acl_watch = 0;
+    acl_saw_writable = false;
+    acl_saw_restored = false;
+    acl_fail_sync = false;
+    test_restore_list_fail = false;
+    acl_sync_len = 0;
+    acl_sample_ino = 0;
+    acl_sample_path = "";
+    acl_sample_writable = null;
+    if (comptime !atomic.replaceable) return;
+    if (!acl_installed) return;
+    atomic.ops.* = acl_saved;
+    acl_installed = false;
+}
+
+test "an undone sealed rename writes the access list before and after the mode restore" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "acl-phases");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    acl_watch = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    installSealWatch();
+    test_mismatch = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expect(isKind(tree.dest, "missing"));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.staged, false)).perm());
+    if (!acl_saw_writable or !acl_saw_restored) {
+        std.debug.print("access-list phases writable={} restored={}\n", .{ acl_saw_writable, acl_saw_restored });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed source-parent flush of an undone sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "keep-journal");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    test_mismatch = true;
+    undo_flush_fail_at = 2;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expect(isKind(tree.dest, "missing"));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.staged, false)).perm());
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed mode restore of an undone sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "mode-keeps-journal");
+    defer releaseSealed(a, tree);
+    defer {
+        test_mismatch = false;
+        test_restore_mode_fail = false;
+    }
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    test_mismatch = true;
+    test_restore_mode_fail = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqual(@as(u32, 0o755), (try fsx.statAt(fsx.cwd, tree.staged, false)).perm());
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed after a failed mode restore {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed list restore of an undone sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "list-keeps-journal");
+    defer releaseSealed(a, tree);
+    defer {
+        test_mismatch = false;
+        test_restore_list_fail = false;
+    }
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    test_mismatch = true;
+    test_restore_list_fail = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed after a failed list restore {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed directory flush of a failed sealed rename keeps the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "rename-sync-keeps");
+    defer releaseSealed(a, tree);
+    defer {
+        acl_fail_sync = false;
+        acl_watch = 0;
+    }
+    try chmod(tree.staged, 0o555);
+    try atomic.makedirs(tree.dest);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.dest, "busy" }), "x\n");
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, tree.staged);
+    const ino = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    installSealWatch();
+    acl_watch = ino;
+    acl_fail_sync = true;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed after a failed rename flush {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed flush after a sealed rename is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "sync-refused");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    acl_watch = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    acl_fail_sync = true;
+    installSealWatch();
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, tree.dest);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+}
+
+test "a resume restores a sealed directory from its journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "resume-mode");
+    defer releaseSealed(a, tree);
+    // Move the staged directory to the retired name. It stays owner-writable.
+    // The journal left in the staged parent records mode 0555.
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" })) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    prepareSwapSource(&r, item, "r1") catch |err| {
+        std.debug.print("resume {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+}
+
+test "a sealed rename drops the journal only after the destination parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "drop-after-dest");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try chmod(tree.staged, 0o555);
+    const live = try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" });
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    test_fsync_close_fail = std.fs.path.dirname(tree.dest).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    if (!isKind(journal, "file")) {
+        std.debug.print("journal removed before dest flush {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "an undone sealed rename flushes the source parent before the destination parent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "undo-parent-order");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_fail_at = 2;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+    try expectFlush(r.why, tree.staged);
+    if (std.mem.indexOf(u8, r.why, tree.dest) != null) {
+        std.debug.print("destination flushed before the source parent: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sealed rename flushes the destination parent before the source parent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "dest-before-source");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try chmod(tree.staged, 0o555);
+    const live = try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" });
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    const dir_ino = (try fsx.statAt(fsx.cwd, tree.staged, false)).ino;
+    installSealWatch();
+    test_fsync_close_fail = std.fs.path.dirname(tree.staged).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+    if (!sawSync(dir_ino)) {
+        std.debug.print("directory inode {d} was not flushed before the source parent\n", .{dir_ino});
+        return error.TestUnexpectedResult;
+    }
+    if (isKind(journal, "file")) {
+        std.debug.print("source parent flushed before the destination parent {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resumed seal flushes the journal parent before the write bit returns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "arm-parent-sync");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const fd = try fsx.openDir(held.fd, held.name, false);
+    defer sys.close(fd);
+    const parent_ino = (try fsx.fstat(held.fd)).ino;
+    acl_sample_ino = parent_ino;
+    acl_sample_path = tree.staged;
+    installSealWatch();
+    var why: []const u8 = "";
+    var ticket = dirseal.arm(a, fd, held.fd, held.name, tree.staged, &why) catch |err| {
+        std.debug.print("arm {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    defer if (ticket) |*t| t.deinit();
+    try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 != 0);
+    const sampled = acl_sample_writable orelse {
+        std.debug.print("journal parent {d} was not flushed, syncs {d}\n", .{ parent_ino, acl_sync_len });
+        return error.TestUnexpectedResult;
+    };
+    if (sampled) {
+        std.debug.print("journal parent flushed after the write bit returned\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a new seal flushes the journal parent before the write bit returns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "new-seal-parent-sync");
+    defer releaseSealed(a, tree);
+    try chmod(tree.staged, 0o555);
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    const fd = try fsx.openDir(held.fd, held.name, false);
+    defer sys.close(fd);
+    const parent_ino = (try fsx.fstat(held.fd)).ino;
+    acl_sample_ino = parent_ino;
+    acl_sample_path = tree.staged;
+    installSealWatch();
+    var why: []const u8 = "";
+    var ticket = dirseal.arm(a, fd, held.fd, held.name, tree.staged, &why) catch |err| {
+        std.debug.print("arm {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    defer if (ticket) |*t| t.deinit();
+    try std.testing.expect(ticket != null);
+    try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 != 0);
+    const sampled = acl_sample_writable orelse {
+        std.debug.print("journal parent {d} was not flushed, syncs {d}\n", .{ parent_ino, acl_sync_len });
+        return error.TestUnexpectedResult;
+    };
+    if (sampled) {
+        std.debug.print("journal parent flushed after the write bit returned\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resume restores the sealed directory before the destination parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "resume-before-flush");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    try chmod(tree.staged, 0o755);
+    sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" })) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    const dir_ino = (try fsx.statAt(fsx.cwd, tree.dest, false)).ino;
+    installSealWatch();
+    test_fsync_close_fail = std.fs.path.dirname(tree.dest).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    if (!isKind(journal, "file")) {
+        std.debug.print("resume dropped the journal early {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, tree.dest, false)).perm());
+    if (!sawSync(dir_ino)) {
+        std.debug.print("directory inode {d} was not flushed before the destination parent, syncs {d}: {s}\n", .{ dir_ino, acl_sync_len, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a resume drops the journal only after the destination parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try sealedPaths(a, "resume-drop");
+    defer releaseSealed(a, tree);
+    try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
+    sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1") },
+        .{ .key = "staged", .value = Py.s(tree.staged) },
+        .{ .key = "retired", .value = Py.s(tree.dest) },
+        .{ .key = "live_software", .value = Py.s(try std.fs.path.join(a, &.{ tree.root, "software", "demo", "1" })) },
+    }) };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(tree.gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    const journal = try journalBeside(a, tree.staged);
+    test_fsync_close_fail = std.fs.path.dirname(tree.dest).?;
+    const failed = prepareSwapSource(&r, item, "r1");
+    try std.testing.expectError(error.Refused, failed);
+    try expectFlush(r.why, test_fsync_close_fail);
+    if (!isKind(journal, "file")) {
+        std.debug.print("resume dropped the journal early {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sealed rename does not follow a final symlink" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const root = try a.print("/tmp/esr-nofollow-rename-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const victim = try std.fs.path.join(a, &.{ gen, "software", "demo", "victim" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    defer {
+        chmod(victim, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        endSealWatch();
+    }
+    try atomic.makedirs(victim);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    try chmod(victim, 0o555);
+    try linkTo("victim", staged);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, staged);
+    defer sys.close(held.fd);
+    const journal = try journalBeside(a, staged);
+    undo_flush_fail_at = 1;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, staged, dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, victim, false)).perm());
+    if (isKind(journal, "file")) {
+        std.debug.print("symlink rename wrote a journal {s}: {s}\n", .{ journal, r.why });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a sealed completion stamp keeps the directory mode" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-stamp-mode-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const modules = try std.fs.path.join(a, &.{ gen, "modules" });
+    const live_root = try std.fs.path.join(a, &.{ root, "software" });
+    const live = try std.fs.path.join(a, &.{ live_root, "demo", "1" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const spec_modules = try std.fs.path.join(a, &.{ root, "modules" });
+    defer {
+        chmod(staged, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(staged);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "demo" }));
+    try atomic.makedirs(live);
+    try atomic.makedirs(state_root);
+    try atomic.makedirs(spec_modules);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs", "r1", "prepared", "demo" }));
+    try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "x\n");
+    const lua = try a.print("local root = \"{s}\"\n", .{staged});
+    try writeBytes(try std.fs.path.join(a, &.{ modules, "demo", "1.lua" }), lua);
+    try chmod(staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    r.spec.software = live_root;
+    r.spec.modules = spec_modules;
+    r.spec.state_root = state_root;
+    plan(&r) catch |err| {
+        std.debug.print("plan {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged, false)).perm());
+    try std.testing.expect(isKind(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "file"));
+}
+
+test "a sealed completion stamp flushes the directory only after its mode returns" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // The first flush of the sealed directory succeeds. A flush before the
+    // mode returns consumes that allowance, and the flush after the restore
+    // is then refused.
+    var fused = try faultmount.mountSkipping(a, "stamp-order", "/gen/software/demo/1", 1);
+    defer fused.stop();
+    const root = fused.mnt;
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const staged = try std.fs.path.join(a, &.{ gen, "software", "demo", "1" });
+    const modules = try std.fs.path.join(a, &.{ gen, "modules" });
+    const live_root = try std.fs.path.join(a, &.{ root, "software" });
+    const live = try std.fs.path.join(a, &.{ live_root, "demo", "1" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const spec_modules = try std.fs.path.join(a, &.{ root, "modules" });
+    defer chmod(staged, 0o755) catch {};
+    try atomic.makedirs(staged);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ modules, "demo" }));
+    try atomic.makedirs(live);
+    try atomic.makedirs(state_root);
+    try atomic.makedirs(spec_modules);
+    try atomic.makedirs(try std.fs.path.join(a, &.{ state_root, "runs", "r1", "prepared", "demo" }));
+    try writeBytes(try std.fs.path.join(a, &.{ staged, "PAYLOAD" }), "x\n");
+    const lua = try a.print("local root = \"{s}\"\n", .{staged});
+    try writeBytes(try std.fs.path.join(a, &.{ modules, "demo", "1.lua" }), lua);
+    try chmod(staged, 0o555);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "run_id", .value = Py.s("r1") },
+    }) });
+    r.spec.software = live_root;
+    r.spec.modules = spec_modules;
+    r.spec.state_root = state_root;
+    plan(&r) catch |err| {
+        std.debug.print("plan {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged, false)).perm());
+    try std.testing.expect(isKind(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "file"));
+}
+
+const parent_journal_text = "ebsr-seal 1\nmode 493\n0 -\n1 736974652d6e6673342d61636c\n2 -\n";
+
+const ParentFlush = struct {
+    var real: *const fn (sys.fd_t) usize = undefined;
+    var dest_dev: u64 = 0;
+    var dest_ino: u64 = 0;
+    var source_dev: u64 = 0;
+    var source_ino: u64 = 0;
+    var bad: bool = false;
+
+    fn arm(dest: fsx.Stat, source: fsx.Stat) void {
+        dest_dev = dest.dev;
+        dest_ino = dest.ino;
+        source_dev = source.dev;
+        source_ino = source.ino;
+        bad = false;
+        real = atomic.ops.fsync;
+        atomic.ops.fsync = on;
+    }
+
+    fn on(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            const watched = st.isDir() and ((st.dev == dest_dev and st.ino == dest_ino) or (st.dev == source_dev and st.ino == source_ino));
+            if (watched) {
+                var buf: [80]u8 = undefined;
+                const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+                const restored = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+                if (!restored) bad = true;
+            }
+        } else |_| {}
+        return real(fd);
+    }
+};
+
+fn installNfs4(store: []const u8) void {
+    const Env = struct {
+        store: []const u8,
+        pub fn get(self: @This(), name: []const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "EB_STAGED_REBUILD_ACL_MODEL")) return "nfs4-generic";
+            if (std.mem.eql(u8, name, "EB_STAGED_REBUILD_ACL_STORE")) return self.store;
+            return null;
+        }
+    };
+    @import("aclmodel.zig").installFromEnv(Env{ .store = store });
+}
+
+fn plantParentJournal(dir: []const u8, journal_path: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, dir, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[1], "site-nfs4-acl")) == .SUCCESS);
+    try std.testing.expect(linux.errno(atomic.ops.fchmod(fd, 0o755)) == .SUCCESS);
+    var buf: [80]u8 = undefined;
+    const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+    try std.testing.expect(linux.errno(n) == .SUCCESS);
+    try std.testing.expect(!std.mem.eql(u8, buf[0..n], "site-nfs4-acl"));
+    try writeBytes(journal_path, parent_journal_text);
+}
+
+fn parentAcl(dir: []const u8, buf: *[80]u8) ![]const u8 {
+    const fd = try sys.openat(fsx.cwd, dir, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], buf);
+    try std.testing.expect(linux.errno(n) == .SUCCESS);
+    return buf[0..n];
+}
+
+const ParentCase = enum { rename, retry_gone, retry_open, retry_sealed, rename_flush_fail };
+
+/// `retry_gone` is the retry with the child journal already removed.
+/// `retry_open` keeps that journal and leaves the directory owner-writable.
+/// `retry_sealed` keeps it and clears the owner write bit, so the resume
+/// flushes the source parent before it rewrites the directory.
+fn parentJournals(a: Allocator, label: []const u8, case: ParentCase) !void {
+    var pb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/esr-parents-{s}-{d}", .{ label, linux.getpid() });
+    const staged = try std.fs.path.join(a, &.{ root, "generations/r1/software/demo/1" });
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/.1.retired" });
+    const source = std.fs.path.dirname(staged).?;
+    const dest = std.fs.path.dirname(retired).?;
+    const source_seal = try std.fs.path.join(a, &.{ std.fs.path.dirname(source).?, ".demo.ebsr-seal" });
+    const dest_seal = try std.fs.path.join(a, &.{ root, ".software.ebsr-seal" });
+    var store_buf: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buf, "/tmp/esr-parents-{s}-store-{d}", .{ label, linux.getpid() });
+    defer {
+        chmod(dest, 0o755) catch {};
+        chmod(source, 0o755) catch {};
+        chmod(retired, 0o755) catch {};
+        chmod(staged, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
+        test_fsync_close_fail = "";
+    }
+    if (case == .rename or case == .rename_flush_fail) {
+        try atomic.makedirs(staged);
+        try atomic.makedirs(dest);
+        try writeBytes(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+        try chmod(staged, 0o555);
+    } else {
+        try atomic.makedirs(source);
+        try atomic.makedirs(retired);
+        try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+        if (case != .retry_gone) try writeBytes(try journalBeside(a, staged), seal_journal_text);
+        if (case == .retry_sealed) try chmod(retired, 0o555);
+    }
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(source, source_seal);
+    try plantParentJournal(dest, dest_seal);
+    ParentFlush.arm(try fsx.statAt(fsx.cwd, dest, false), try fsx.statAt(fsx.cwd, source, false));
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    r.set("generation_root", Py.s(try std.fs.path.join(a, &.{ root, "generations/r1" })));
+    if (case == .rename_flush_fail) test_fsync_close_fail = dest;
+    const prepared = prepareSwapSource(&r, try swapItem(a, "demo/1", staged, retired, live), "r1");
+    if (case == .rename_flush_fail) {
+        test_fsync_close_fail = "";
+        try std.testing.expectError(error.Refused, prepared);
+        if (!isKind(dest_seal, "file")) {
+            std.debug.print("parent journal dropped before the destination flush {s}: {s}\n", .{ dest_seal, r.why });
+            return error.TestUnexpectedResult;
+        }
+        return;
+    }
+    prepared catch |err| {
+        std.debug.print("parent journals {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    var dest_buf: [80]u8 = undefined;
+    var source_buf: [80]u8 = undefined;
+    const dest_acl = try parentAcl(dest, &dest_buf);
+    const source_acl = try parentAcl(source, &source_buf);
+    if (!std.mem.eql(u8, dest_acl, "site-nfs4-acl") or !std.mem.eql(u8, source_acl, "site-nfs4-acl") or ParentFlush.bad or !isKind(source_seal, "missing") or !isKind(dest_seal, "missing")) {
+        std.debug.print("dest {s} source {s} seals {s} {s} bad {}\n", .{ dest_acl, source_acl, kind(source_seal), kind(dest_seal), ParentFlush.bad });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn swapItem(a: Allocator, rel: []const u8, staged: []const u8, retired: []const u8, live: []const u8) !Py {
+    return .{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s(rel) },
+        .{ .key = "staged", .value = Py.s(staged) },
+        .{ .key = "retired", .value = Py.s(retired) },
+        .{ .key = "live_software", .value = Py.s(live) },
+    }) };
+}
+
+test "a rename restores journals held by the destination and source parents" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "rename", .rename);
+}
+
+test "a retry restores parent journals when the child journal is already gone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "gone", .retry_gone);
+}
+
+test "a retry restores parent journals while the child journal remains" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "open", .retry_open);
+}
+
+test "a sealed resume restores parent journals before the source parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "seal", .retry_sealed);
+}
+
+test "a failed flush of a restored parent keeps that parent's journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try parentJournals(arena_state.allocator(), "flush", .rename_flush_fail);
+}
+
+const OwnCase = enum { drop, rearm, flush, undo };
+
+const OwnFlush = struct {
+    var real: *const fn (sys.fd_t) usize = undefined;
+    var dev: u64 = 0;
+    var ino: u64 = 0;
+    var journal: []const u8 = "";
+    var bad_list: bool = false;
+    var bad_drop: bool = false;
+    var saw: bool = false;
+
+    fn arm(st: fsx.Stat, journal_path: []const u8) void {
+        dev = st.dev;
+        ino = st.ino;
+        journal = journal_path;
+        bad_list = false;
+        bad_drop = false;
+        saw = false;
+        real = atomic.ops.fsync;
+        atomic.ops.fsync = on;
+    }
+
+    fn on(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            if (st.isDir() and st.dev == dev and st.ino == ino) {
+                saw = true;
+                var buf: [80]u8 = undefined;
+                const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+                const restored = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+                if (!restored) bad_list = true;
+                if (!isKind(journal, "file")) bad_drop = true;
+            }
+        } else |_| {}
+        return real(fd);
+    }
+};
+
+fn ownJournalCase(a: Allocator, label: []const u8, case: OwnCase) !void {
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-own-{s}-{d}", .{ label, linux.getpid() });
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-own-{s}-store-{d}", .{ label, linux.getpid() });
+    const parent = try std.fs.path.join(a, &.{ root, if (case == .undo) "dest" else "parent" });
+    const child = switch (case) {
+        .undo => try std.fs.path.join(a, &.{ root, "gen/software/demo/1" }),
+        else => try std.fs.path.join(a, &.{ parent, "child" }),
+    };
+    const dest = try std.fs.path.join(a, &.{ root, "dest/moved" });
+    const seal = try journalBeside(a, parent);
+    defer {
+        test_mismatch = false;
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    if (case == .undo) try atomic.makedirs(std.fs.path.dirname(dest).?);
+    if (case != .drop) try chmod(child, 0o555);
+    if (case != .undo) try writeBytes(try journalBeside(a, child), seal_journal_text);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(parent, seal);
+    OwnFlush.arm(try fsx.statAt(fsx.cwd, parent, false), seal);
+    switch (case) {
+        .drop => {
+            var why: []const u8 = "";
+            dirseal.finishPath(a, child, &why) catch |err| {
+                std.debug.print("finishPath {s}: {s}\n", .{ @errorName(err), why });
+                return err;
+            };
+        },
+        .rearm => {
+            const pfd = try sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            defer sys.close(pfd);
+            const fd = try sys.openat(fsx.cwd, child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            defer sys.close(fd);
+            var why: []const u8 = "";
+            var ticket = dirseal.arm(a, fd, pfd, std.fs.path.basename(child), child, &why) catch |err| {
+                std.debug.print("arm {s}: {s}\n", .{ @errorName(err), why });
+                return err;
+            };
+            defer if (ticket) |*t| t.deinit();
+            try std.testing.expect(ticket != null);
+            try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 != 0);
+        },
+        .flush => {
+            const fd = try sys.openat(fsx.cwd, child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            defer sys.close(fd);
+            var why: []const u8 = "";
+            dirseal.flushRestored(a, fd, child, &why) catch |err| {
+                std.debug.print("flushRestored {s}: {s}\n", .{ @errorName(err), why });
+                return err;
+            };
+        },
+        .undo => {
+            var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+            var r = freshRun(a, &ctx, .{ .dict = &.{} });
+            const gen = try std.fs.path.join(a, &.{ root, "gen" });
+            const held = try pinStageParent(gen, child);
+            defer sys.close(held.fd);
+            test_mismatch = true;
+            const opened = moveSealed(&r, held, child, dest);
+            if (opened) |fd| {
+                sys.close(fd);
+                std.debug.print("undo did not refuse: {s}\n", .{r.why});
+                return error.TestUnexpectedResult;
+            } else |err| if (err != error.Refused) {
+                std.debug.print("undo {s}: {s}\n", .{ @errorName(err), r.why });
+                return err;
+            }
+            try std.testing.expect(isKind(dest, "missing"));
+            try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, child, false)).perm());
+        },
+    }
+    if (!OwnFlush.saw or OwnFlush.bad_list or OwnFlush.bad_drop or !isKind(seal, "file")) {
+        std.debug.print("own journal {s} saw {} list {} drop {} seal {s}\n", .{ label, OwnFlush.saw, OwnFlush.bad_list, OwnFlush.bad_drop, kind(seal) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "dropping a child journal flushes the parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "drop", .drop);
+}
+
+test "re-arming a seal flushes the parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "rearm", .rearm);
+}
+
+test "flushing a restored seal flushes the parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "flush", .flush);
+}
+
+test "an undone sealed rename flushes a parent after its own list is back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try ownJournalCase(arena_state.allocator(), "undo", .undo);
+}
+
+const parent_journal_0555 = "ebsr-seal 1\nmode 365\n0 -\n1 736974652d6e6673342d61636c\n2 -\n";
+
+const EarlySeal = struct {
+    var real: *const fn (sys.fd_t) usize = undefined;
+    var dev: u64 = 0;
+    var ino: u64 = 0;
+    var child_journal: []const u8 = "";
+    var saw: bool = false;
+    var list_back: bool = false;
+    var writable_at_flush: bool = false;
+    var sealed_while_journal: bool = false;
+
+    fn arm(st: fsx.Stat, journal: []const u8) void {
+        dev = st.dev;
+        ino = st.ino;
+        child_journal = journal;
+        saw = false;
+        list_back = false;
+        writable_at_flush = false;
+        sealed_while_journal = false;
+        real = atomic.ops.fsync;
+        atomic.ops.fsync = on;
+    }
+
+    fn on(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            if (st.isDir() and st.dev == dev and st.ino == ino) {
+                saw = true;
+                const writable = st.perm() & 0o200 != 0;
+                if (writable) writable_at_flush = true;
+                var buf: [80]u8 = undefined;
+                const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+                if (linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl")) list_back = true;
+                if (!writable and isKind(child_journal, "file")) sealed_while_journal = true;
+            }
+        } else |_| {}
+        return real(fd);
+    }
+};
+
+fn directoryMode(path: []const u8) !u32 {
+    return (try fsx.statAt(fsx.cwd, path, false)).perm();
+}
+
+/// Parent live mode is 0755. Its journal records mode 0555 and the access
+/// list chmod removed. `child` is mode 0555 and, when `rearm` is set, already
+/// has a seal journal, so `arm` takes the re-arm path.
+fn plant0555Parent(a: Allocator, parent: []const u8, child: []const u8, rearm: bool) ![]const u8 {
+    const seal = try journalBeside(a, parent);
+    try plantParentJournal(parent, seal);
+    try writeBytes(seal, parent_journal_0555);
+    try chmod(child, 0o555);
+    if (rearm) try writeBytes(try journalBeside(a, child), seal_journal_text);
+    return seal;
+}
+
+test "a re-armed sealed rename keeps the parent writable when its journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-mv-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-mv-store-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const parent = try std.fs.path.join(a, &.{ gen, "software", "demo" });
+    const child = try std.fs.path.join(a, &.{ parent, "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    const child_journal = try journalBeside(a, child);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    const seal = try plant0555Parent(a, parent, child, true);
+    defer sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, parent, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    const opened = moveSealed(&r, held, child, dest);
+    const parent_mode = directoryMode(parent) catch 0;
+    std.debug.print("moveSealed rearm mode0555 err={s} why={s} parent={o} dest={s} pseal={s} cseal={s} flush={} writable={} list={} early={}\n", .{
+        if (opened) |_| "ok" else |_| "err",
+        r.why,
+        parent_mode,
+        kind(dest),
+        kind(seal),
+        kind(child_journal),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+        EarlySeal.sealed_while_journal,
+    });
+    const fd = opened catch |err| return err;
+    sys.close(fd);
+    try std.testing.expect(parent_mode & 0o200 != 0);
+    try std.testing.expect(isKind(seal, "file"));
+    try std.testing.expect(isKind(dest, "dir"));
+    try std.testing.expectEqual(@as(u32, 0o555), try directoryMode(dest));
+    try std.testing.expect(isKind(child_journal, "file"));
+    try std.testing.expect(EarlySeal.saw);
+    try std.testing.expect(EarlySeal.writable_at_flush);
+    try std.testing.expect(EarlySeal.list_back);
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+    // The directory is already at the destination and the child journal is
+    // still in the source parent. The resumed run has to unlink that journal
+    // without losing the write bit the parent journal still accounts for.
+    // The moved directory is back at mode 0555. The stamp is written, then
+    // that mode returns, so the resumed run still sees a sealed directory.
+    try chmod(dest, 0o755);
+    try writeBytes(try std.fs.path.join(a, &.{ dest, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try chmod(dest, 0o555);
+    r.set("generation_root", Py.s(gen));
+    const live = try std.fs.path.join(a, &.{ root, "software", "demo", "1" });
+    prepareSwapSource(&r, try swapItem(a, "demo/1", child, dest, live), "r1") catch |err| {
+        std.debug.print("resume after rearm {s}: {s} parent={o} cseal={s} pseal={s}\n", .{ @errorName(err), r.why, directoryMode(parent) catch 0, kind(child_journal), kind(seal) });
+        return err;
+    };
+    std.debug.print("resume after rearm ok parent={o} cseal={s} pseal={s} early={}\n", .{ directoryMode(parent) catch 0, kind(child_journal), kind(seal), EarlySeal.sealed_while_journal });
+    try std.testing.expect(isKind(child_journal, "missing"));
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+}
+
+test "a sealed parent returns to its mode after its access list is written back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-nw-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-nw-store-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const parent = try std.fs.path.join(a, &.{ gen, "software", "demo" });
+    const child = try std.fs.path.join(a, &.{ parent, "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    const child_journal = try journalBeside(a, child);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    const seal = try plant0555Parent(a, parent, child, true);
+    defer sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    // The live parent has no owner write. The temporary write bit used to
+    // store the list has to be gone again before the parent is flushed.
+    try chmod(parent, 0o555);
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, parent, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    const opened = moveSealed(&r, held, child, dest);
+    std.debug.print("sealed parent mode restore err={s} why={s} parent={o} dest={s} flush={} writable={} list={}\n", .{
+        if (opened) |_| "ok" else |_| "err",
+        r.why,
+        directoryMode(parent) catch 0,
+        kind(dest),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+    });
+    try std.testing.expectError(error.Refused, opened);
+    try std.testing.expect(EarlySeal.saw);
+    try std.testing.expect(!EarlySeal.writable_at_flush);
+    try std.testing.expect(EarlySeal.list_back);
+    try std.testing.expect((try directoryMode(parent)) & 0o200 == 0);
+    try std.testing.expect(isKind(dest, "missing"));
+    try std.testing.expect(isKind(child, "dir"));
+}
+
+test "a resumed sealed rename unlinks the journal when the parent journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-rs-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-rs-store-{d}", .{linux.getpid()});
+    const staged = try std.fs.path.join(a, &.{ root, "generations/r1/software/demo/1" });
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/.1.retired" });
+    const source = std.fs.path.dirname(staged).?;
+    const source_seal = try journalBeside(a, source);
+    const child_journal = try journalBeside(a, staged);
+    defer {
+        chmod(source, 0o755) catch {};
+        chmod(retired, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+    }
+    try atomic.makedirs(source);
+    try atomic.makedirs(retired);
+    try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(child_journal, seal_journal_text);
+    try chmod(retired, 0o555);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(source, source_seal);
+    try writeBytes(source_seal, parent_journal_0555);
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, source, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    r.set("generation_root", Py.s(try std.fs.path.join(a, &.{ root, "generations/r1" })));
+    prepareSwapSource(&r, try swapItem(a, "demo/1", staged, retired, live), "r1") catch |err| {
+        std.debug.print("resume mode0555 {s}: {s} parent={o} cseal={s} pseal={s} flush={} writable={} list={} early={}\n", .{
+            @errorName(err),
+            r.why,
+            directoryMode(source) catch 0,
+            kind(child_journal),
+            kind(source_seal),
+            EarlySeal.saw,
+            EarlySeal.writable_at_flush,
+            EarlySeal.list_back,
+            EarlySeal.sealed_while_journal,
+        });
+        return err;
+    };
+    std.debug.print("resume mode0555 ok parent={o} cseal={s} pseal={s} flush={} writable={} list={} early={}\n", .{
+        directoryMode(source) catch 0,
+        kind(child_journal),
+        kind(source_seal),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+        EarlySeal.sealed_while_journal,
+    });
+    try std.testing.expect(isKind(child_journal, "missing"));
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+}
+
+test "a new child seal keeps the parent writable when the parent journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-m555-new-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-m555-new-store-{d}", .{linux.getpid()});
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const parent = try std.fs.path.join(a, &.{ gen, "software", "demo" });
+    const child = try std.fs.path.join(a, &.{ parent, "1" });
+    const dest = try std.fs.path.join(a, &.{ root, "dest", "moved" });
+    const child_journal = try journalBeside(a, child);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    const seal = try plant0555Parent(a, parent, child, false);
+    defer sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    EarlySeal.arm(try fsx.statAt(fsx.cwd, parent, false), child_journal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    const opened = moveSealed(&r, held, child, dest);
+    std.debug.print("moveSealed first-seal mode0555 err={s} why={s} parent={o} dest={s} pseal={s} cseal={s} flush={} writable={} list={} early={}\n", .{
+        if (opened) |_| "ok" else |_| "err",
+        r.why,
+        directoryMode(parent) catch 0,
+        kind(dest),
+        kind(seal),
+        kind(child_journal),
+        EarlySeal.saw,
+        EarlySeal.writable_at_flush,
+        EarlySeal.list_back,
+        EarlySeal.sealed_while_journal,
+    });
+    const fd = opened catch |err| return err;
+    sys.close(fd);
+    try std.testing.expect((try directoryMode(parent)) & 0o200 != 0);
+    try std.testing.expect(isKind(seal, "file"));
+    try std.testing.expect(!EarlySeal.sealed_while_journal);
+}
+
+test "an undone sealed rename writes the source parent list back before that parent is flushed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-undo-src-{d}", .{linux.getpid()});
+    var sb: [112]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-undo-src-store-{d}", .{linux.getpid()});
+    const child = try std.fs.path.join(a, &.{ root, "gen/software/demo/1" });
+    const source = std.fs.path.dirname(child).?;
+    const dest = try std.fs.path.join(a, &.{ root, "dest/moved" });
+    const seal = try journalBeside(a, source);
+    defer {
+        test_mismatch = false;
+        chmod(source, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(source, seal);
+    OwnFlush.arm(try fsx.statAt(fsx.cwd, source, false), seal);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const opened = moveSealed(&r, held, child, dest);
+    if (opened) |fd| {
+        sys.close(fd);
+        std.debug.print("undo did not refuse: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    } else |err| if (err != error.Refused) {
+        std.debug.print("undo {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    }
+    try std.testing.expect(isKind(dest, "missing"));
+    var acl_buf: [80]u8 = undefined;
+    const acl = parentAcl(source, &acl_buf) catch "unreadable";
+    if (!OwnFlush.saw or OwnFlush.bad_list or OwnFlush.bad_drop or !isKind(seal, "file") or !std.mem.eql(u8, acl, "site-nfs4-acl")) {
+        std.debug.print("source parent saw {} list {} drop {} seal {s} acl {s}\n", .{ OwnFlush.saw, OwnFlush.bad_list, OwnFlush.bad_drop, kind(seal), acl });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const UndoWatch = enum { both, source, dest };
+
+// `both` watches the source parent and the destination parent.
+// `source` watches the source parent. `dest` is the case already locked above.
+fn undoneParentJournals(a: Allocator, label: []const u8, which: UndoWatch) !void {
+    const tree = try sealedPaths(a, label);
+    const source = std.fs.path.dirname(tree.staged).?;
+    const dest = std.fs.path.dirname(tree.dest).?;
+    const source_seal = try journalBeside(a, source);
+    const dest_seal = try journalBeside(a, dest);
+    var store_buf: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buf, "/tmp/esr-{s}-store-{d}", .{ label, linux.getpid() });
+    defer {
+        test_mismatch = false;
+        undo_flush_count = 0;
+        chmod(source, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        chmod(tree.staged, 0o755) catch {};
+        releaseSealed(a, tree);
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
+    }
+    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    if (which != .dest) try plantParentJournal(source, source_seal);
+    if (which != .source) try plantParentJournal(dest, dest_seal);
+    const dest_stat = try fsx.statAt(fsx.cwd, dest, false);
+    const source_stat = try fsx.statAt(fsx.cwd, source, false);
+    ParentFlush.arm(if (which == .source) source_stat else dest_stat, if (which == .dest) dest_stat else source_stat);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(tree.gen, tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, tree.staged, tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+    if (ParentFlush.bad) {
+        std.debug.print("undo flushed a parent before its journal was written back: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+    if (which != .dest) try std.testing.expect(isKind(source_seal, "file"));
+    if (which != .source) try std.testing.expect(isKind(dest_seal, "file"));
+    try std.testing.expect(isKind(tree.dest, "missing"));
+}
+
+test "an undone sealed rename flushes a parent only after that parent's journal is written back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try undoneParentJournals(arena_state.allocator(), "undo-both-parents", .both);
+}
+
+// The child journal is unlinked before the parent write-back. A failed
+// write-back has to be repaired from the parent journal on the next finish.
+test "a second finish restores a parent list after a failed write-back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-wb-{d}", .{linux.getpid()});
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-wb-store-{d}", .{linux.getpid()});
+    const parent = try std.fs.path.join(a, &.{ root, "parent" });
+    const child = try std.fs.path.join(a, &.{ parent, "child" });
+    const child_seal = try journalBeside(a, child);
+    const parent_seal = try journalBeside(a, parent);
+    defer {
+        chmod(parent, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(parent_seal, 0o644) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, parent_seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try writeBytes(child_seal, seal_journal_text);
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    installNfs4(store);
+    try plantParentJournal(parent, parent_seal);
+    try chmod(parent_seal, 0o000);
+    var why: []const u8 = "";
+    if (dirseal.finishPath(a, child, &why)) |_| {
+        std.debug.print("unreadable parent journal did not fail the drop\n", .{});
+        return error.TestUnexpectedResult;
+    } else |err| if (err != error.Refused) {
+        std.debug.print("write-back {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    }
+    try std.testing.expect(isKind(child_seal, "missing"));
+    try std.testing.expect(isKind(parent_seal, "file"));
+    var buf: [80]u8 = undefined;
+    const mid = try parentAcl(parent, &buf);
+    try std.testing.expect(!std.mem.eql(u8, mid, "site-nfs4-acl"));
+    try chmod(parent_seal, 0o644);
+    why = "";
+    dirseal.finishPath(a, child, &why) catch |err| {
+        std.debug.print("retry {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try std.testing.expectEqualStrings("site-nfs4-acl", try parentAcl(parent, &buf));
+    try std.testing.expect(isKind(parent_seal, "file"));
+}
+
+/// Fail `fsetxattr` on one directory and count flushes of that directory
+/// and, when asked, of a second one. A flush whose access list is not the
+/// planted `site-nfs4-acl` is `bad`.
+const WriteBackWatch = struct {
+    var saved_set: *const fn (sys.fd_t, [:0]const u8, []const u8) usize = undefined;
+    var saved_sync: *const fn (sys.fd_t) usize = undefined;
+    var saved_get: *const fn (sys.fd_t, [:0]const u8, []u8) usize = undefined;
+    var fail_ino: u64 = 0;
+    var other_ino: u64 = 0;
+    var fail_syncs: usize = 0;
+    var other_syncs: usize = 0;
+    var bad: bool = false;
+
+    fn install(fail_st: fsx.Stat, other_st: fsx.Stat, track_other: bool) void {
+        if (comptime !atomic.replaceable) return;
+        fail_ino = fail_st.ino;
+        other_ino = if (track_other) other_st.ino else 0;
+        fail_syncs = 0;
+        other_syncs = 0;
+        bad = false;
+        saved_set = atomic.ops.fsetxattr;
+        saved_sync = atomic.ops.fsync;
+        saved_get = atomic.ops.fgetxattr;
+        atomic.ops.fsetxattr = onSet;
+        atomic.ops.fsync = onSync;
+    }
+
+    fn onSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+        if (fsx.fstat(fd)) |st| {
+            if (st.ino == fail_ino) return sealErrno(.IO);
+        } else |_| {}
+        return saved_set(fd, name, value);
+    }
+
+    fn onSync(fd: sys.fd_t) usize {
+        if (fsx.fstat(fd)) |st| {
+            const slot: ?*usize = if (st.ino == fail_ino)
+                &fail_syncs
+            else if (other_ino != 0 and st.ino == other_ino)
+                &other_syncs
+            else
+                null;
+            if (slot) |count| {
+                count.* += 1;
+                var buf: [80]u8 = undefined;
+                const n = saved_get(fd, atomic.acl_attributes[1], &buf);
+                const restored = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+                if (!restored) bad = true;
+            }
+        } else |_| {}
+        return saved_sync(fd);
+    }
+};
+
+fn expectAcl(dir: []const u8, want: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const got = try parentAcl(dir, &buf);
+    if (!std.mem.eql(u8, got, want)) {
+        std.debug.print("acl {s} got {s} want {s}\n", .{ dir, got, want });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const UndoSetup = struct {
+    a: Allocator,
+    tree: SealedPaths,
+    source: []const u8,
+    dest_dir: []const u8,
+    child_journal: []const u8,
+    source_seal: []const u8,
+    dest_seal: []const u8,
+    store: []const u8,
+    previous: atomic.Ops,
+
+    fn cleanup(self: UndoSetup) void {
+        atomic.ops.* = self.previous;
+        test_mismatch = false;
+        undo_flush_fail_at = 0;
+        undo_flush_count = 0;
+        chmod(self.tree.staged, 0o755) catch {};
+        chmod(self.source, 0o755) catch {};
+        chmod(self.dest_dir, 0o755) catch {};
+        fsx.deleteTree(self.a, fsx.cwd, self.tree.root) catch {};
+        sys.unlinkat(fsx.cwd, self.store, 0) catch {};
+    }
+};
+
+/// The staged directory stays owner-writable and already has a journal, so
+/// `arm` returns that journal without writing the parent journals back or
+/// dropping them. Both parent journals are still present when undo runs.
+fn setupUndo(a: Allocator, label: []const u8) !UndoSetup {
+    const tree = try sealedPaths(a, label);
+    const source = std.fs.path.dirname(tree.staged).?;
+    const dest_dir = std.fs.path.dirname(tree.dest).?;
+    const child_journal = try journalBeside(a, tree.staged);
+    const source_seal = try journalBeside(a, source);
+    const dest_seal = try journalBeside(a, dest_dir);
+    const store = try std.fmt.allocPrint(a, "/tmp/esr-wb-{s}-{d}", .{ label, linux.getpid() });
+    try writeBytes(child_journal, seal_journal_text);
+    const previous = atomic.ops.*;
+    installNfs4(store);
+    errdefer atomic.ops.* = previous;
+    try plantParentJournal(source, source_seal);
+    try plantParentJournal(dest_dir, dest_seal);
+    return .{
+        .a = a,
+        .tree = tree,
+        .source = source,
+        .dest_dir = dest_dir,
+        .child_journal = child_journal,
+        .source_seal = source_seal,
+        .dest_seal = dest_seal,
+        .store = store,
+        .previous = previous,
+    };
+}
+
+const ParentChild = struct {
+    a: Allocator,
+    root: []const u8,
+    parent: []const u8,
+    child: []const u8,
+    parent_journal: []const u8,
+    child_journal: []const u8,
+    store: []const u8,
+    previous: atomic.Ops,
+
+    fn cleanup(self: ParentChild) void {
+        atomic.ops.* = self.previous;
+        chmod(self.parent, 0o755) catch {};
+        chmod(self.child, 0o755) catch {};
+        fsx.deleteTree(self.a, fsx.cwd, self.root) catch {};
+        sys.unlinkat(fsx.cwd, self.store, 0) catch {};
+    }
+};
+
+fn setupParentChild(a: Allocator, label: []const u8, seal_child: bool) !ParentChild {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-pc-{s}-{d}", .{ label, linux.getpid() });
+    const parent = try std.fs.path.join(a, &.{ root, "parent" });
+    const child = try std.fs.path.join(a, &.{ parent, "child" });
+    const parent_journal = try journalBeside(a, parent);
+    const child_journal = try journalBeside(a, child);
+    const store = try std.fmt.allocPrint(a, "/tmp/esr-pc-{s}-store-{d}", .{ label, linux.getpid() });
+    try atomic.makedirs(child);
+    if (seal_child) try chmod(child, 0o555);
+    try writeBytes(child_journal, seal_journal_text);
+    const previous = atomic.ops.*;
+    installNfs4(store);
+    errdefer atomic.ops.* = previous;
+    try plantParentJournal(parent, parent_journal);
+    return .{
+        .a = a,
+        .root = root,
+        .parent = parent,
+        .child = child,
+        .parent_journal = parent_journal,
+        .child_journal = child_journal,
+        .store = store,
+        .previous = previous,
+    };
+}
+
+fn watchParent(dir: []const u8) !void {
+    WriteBackWatch.install(try fsx.statAt(fsx.cwd, dir, false), try fsx.statAt(fsx.cwd, dir, false), false);
+}
+
+test "a failed undo parent flush after the write-back keeps the journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const hold = try setupUndo(a, "undo-flush-keeps");
+    defer hold.cleanup();
+    ParentFlush.arm(try fsx.statAt(fsx.cwd, hold.dest_dir, false), try fsx.statAt(fsx.cwd, hold.source, false));
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(hold.tree.gen, hold.tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    undo_flush_fail_at = 2;
+    undo_flush_count = 0;
+    const failed = moveSealed(&r, held, hold.tree.staged, hold.tree.dest);
+    try std.testing.expectError(error.NeedsIntervention, failed);
+    try std.testing.expectEqual(@as(usize, 3), undo_flush_count);
+    try expectFlush(r.why, hold.tree.staged);
+    if (ParentFlush.bad) {
+        std.debug.print("undo flush saw the replaced parent list: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+    // The source flush is the one that failed. Both write-backs already
+    // put the planted list back, and neither parent journal is dropped.
+    try expectAcl(hold.source, "site-nfs4-acl");
+    try expectAcl(hold.dest_dir, "site-nfs4-acl");
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.source_seal, "file");
+    try expectKind(hold.dest_seal, "file");
+    try expectKind(hold.tree.dest, "missing");
+}
+
+test "a failed parent write-back keeps the parent journal after the child journal is gone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // This kit unlinks the child journal, writes the parent journal back,
+    // then flushes. The child directory is restored and flushed first, so a
+    // failed parent write-back has already removed the child journal. The
+    // parent journal stays, and the parent is not flushed.
+    const hold = try setupParentChild(a, "writeback-fail", false);
+    defer hold.cleanup();
+    try watchParent(hold.parent);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.finishPath(a, hold.child, &why));
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("parent flushed on a failed write-back syncs {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.bad, why });
+        return error.TestUnexpectedResult;
+    }
+    try expectKind(hold.child_journal, "missing");
+    try expectKind(hold.parent_journal, "file");
+    var buf: [80]u8 = undefined;
+    const acl = try parentAcl(hold.parent, &buf);
+    if (std.mem.eql(u8, acl, "site-nfs4-acl")) {
+        std.debug.print("failed write-back still left the planted list\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a failed undo source write-back returns before the destination flush" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const hold = try setupUndo(a, "undo-src-wb");
+    defer hold.cleanup();
+    WriteBackWatch.install(try fsx.statAt(fsx.cwd, hold.source, false), try fsx.statAt(fsx.cwd, hold.dest_dir, false), true);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(hold.tree.gen, hold.tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const failed = moveSealed(&r, held, hold.tree.staged, hold.tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.other_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("source write-back src {d} dest {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.other_syncs, WriteBackWatch.bad, r.why });
+        return error.TestUnexpectedResult;
+    }
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.source_seal, "file");
+    try expectKind(hold.dest_seal, "file");
+    try expectKind(hold.tree.dest, "missing");
+}
+
+test "a failed undo destination write-back skips that flush and keeps the journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    endSealWatch();
+    defer endSealWatch();
+    const hold = try setupUndo(a, "undo-dst-wb");
+    defer hold.cleanup();
+    WriteBackWatch.install(try fsx.statAt(fsx.cwd, hold.dest_dir, false), try fsx.statAt(fsx.cwd, hold.source, false), true);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const held = try pinStageParent(hold.tree.gen, hold.tree.staged);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const failed = moveSealed(&r, held, hold.tree.staged, hold.tree.dest);
+    try std.testing.expectError(error.Refused, failed);
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad or WriteBackWatch.other_syncs == 0) {
+        std.debug.print("dest write-back dest {d} source {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.other_syncs, WriteBackWatch.bad, r.why });
+        return error.TestUnexpectedResult;
+    }
+    try expectAcl(hold.source, "site-nfs4-acl");
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.source_seal, "file");
+    try expectKind(hold.dest_seal, "file");
+    try expectKind(hold.tree.dest, "missing");
+}
+
+test "a failed re-arm write-back skips the parent flush and keeps both journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "rearm-wb", true);
+    defer hold.cleanup();
+    try watchParent(hold.parent);
+    const parent_fd = try sys.openat(fsx.cwd, hold.parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(parent_fd);
+    const child_fd = try sys.openat(fsx.cwd, hold.child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(child_fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.arm(a, child_fd, parent_fd, "child", hold.child, &why));
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("re-arm flushed syncs {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.bad, why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect((try fsx.fstat(child_fd)).perm() & 0o200 == 0);
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.parent_journal, "file");
+}
+
+test "a failed flushRestored write-back skips the parent flush and keeps both journals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "flushrest-wb", true);
+    defer hold.cleanup();
+    try watchParent(hold.parent);
+    const child_fd = try sys.openat(fsx.cwd, hold.child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(child_fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.flushRestored(a, child_fd, hold.child, &why));
+    if (WriteBackWatch.fail_syncs != 0 or WriteBackWatch.bad) {
+        std.debug.print("flushRestored flushed syncs {d} bad {} why {s}\n", .{ WriteBackWatch.fail_syncs, WriteBackWatch.bad, why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect((try fsx.fstat(child_fd)).perm() & 0o200 == 0);
+    try expectKind(hold.child_journal, "file");
+    try expectKind(hold.parent_journal, "file");
+}
+
+test "a failed list write on a sealed parent puts that parent's mode back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "mode-back", true);
+    defer hold.cleanup();
+    try chmod(hold.parent, 0o555);
+    try watchParent(hold.parent);
+    const parent_fd = try sys.openat(fsx.cwd, hold.parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(parent_fd);
+    const child_fd = try sys.openat(fsx.cwd, hold.child, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(child_fd);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.arm(a, child_fd, parent_fd, "child", hold.child, &why));
+    try std.testing.expectEqual(@as(usize, 0), WriteBackWatch.fail_syncs);
+    try std.testing.expect((try fsx.fstat(parent_fd)).perm() & 0o200 == 0);
+    try std.testing.expect((try fsx.fstat(child_fd)).perm() & 0o200 == 0);
+    try expectKind(hold.parent_journal, "file");
+    try expectKind(hold.child_journal, "file");
+}
+
+test "a non-writable parent is owner-writable while its access list is stored" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "list-while-writable", false);
+    defer hold.cleanup();
+    endSealWatch();
+    defer endSealWatch();
+    try writeBytes(hold.parent_journal, parent_journal_0555);
+    try chmod(hold.parent, 0o555);
+    acl_watch = (try fsx.statAt(fsx.cwd, hold.parent, false)).ino;
+    acl_saw_writable = false;
+    installSealWatch();
+    const fd = try sys.openat(fsx.cwd, hold.parent, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    var why: []const u8 = "";
+    try std.testing.expect(try dirseal.restoreOwnJournal(a, fd, hold.parent, &why));
+    if (!acl_saw_writable) {
+        std.debug.print("list write never saw owner write on {s} why {s}\n", .{ hold.parent, why });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect((try fsx.fstat(fd)).perm() & 0o200 == 0);
+    try expectAcl(hold.parent, "site-nfs4-acl");
+}
+
+test "a missing child journal does not flush a parent whose list write-back failed" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const hold = try setupParentChild(a, "missing-child", false);
+    defer hold.cleanup();
+    try sys.unlinkat(fsx.cwd, hold.child_journal, 0);
+    try watchParent(hold.parent);
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, dirseal.finishPath(a, hold.child, &why));
+    try std.testing.expectEqual(@as(usize, 0), WriteBackWatch.fail_syncs);
+    try expectKind(hold.parent_journal, "file");
+}
+
+test "restoreParentJournal refuses a parent path that escapes the prefix" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const fd = try sys.openat(fsx.cwd, "/tmp", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expectError(error.Refused, restoreParentJournal(&r, fd, "/"));
+    if (std.mem.indexOf(u8, r.why, "parent escapes the prefix") == null) {
+        std.debug.print("escape why {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+// Crash points of a list-only parent write-back. The resumed call is the
+// same finish or rename a later process runs. `installSealWatch` records
+// the first flush of the parent; `crashSync` records the access list and
+// the mode at every flush of that parent.
+var crash_ino: u64 = 0;
+var crash_child: []const u8 = "";
+var crash_want_writable: ?bool = null;
+var crash_saw: bool = false;
+var crash_mode: u32 = 0;
+var crash_syncs: usize = 0;
+var crash_list_bad: bool = false;
+var crash_mode_bad: bool = false;
+var crash_sealed: bool = false;
+
+fn crashSync(fd: sys.fd_t) usize {
+    if (fsx.fstat(fd)) |st| {
+        if (st.isDir() and st.ino == crash_ino) {
+            crash_saw = true;
+            crash_syncs += 1;
+            crash_mode = st.perm();
+            var buf: [80]u8 = undefined;
+            const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
+            const listed = linux.errno(n) == .SUCCESS and std.mem.eql(u8, buf[0..n], "site-nfs4-acl");
+            if (!listed) crash_list_bad = true;
+            if (crash_want_writable) |want| {
+                if (((st.perm() & 0o200) != 0) != want) crash_mode_bad = true;
+            }
+            if ((st.perm() & 0o200) == 0 and crash_child.len != 0 and isKind(crash_child, "file")) crash_sealed = true;
+        }
+    } else |_| {}
+    return aclSync(fd);
+}
+
+fn armCrash(parent: []const u8, child_journal: []const u8, want_writable: ?bool) !void {
+    const st = try fsx.statAt(fsx.cwd, parent, false);
+    crash_ino = st.ino;
+    crash_child = child_journal;
+    crash_want_writable = want_writable;
+    crash_saw = false;
+    crash_mode = 0;
+    crash_syncs = 0;
+    crash_list_bad = false;
+    crash_mode_bad = false;
+    crash_sealed = false;
+    acl_sample_ino = st.ino;
+    acl_sample_path = parent;
+    acl_sample_writable = null;
+    acl_sync_len = 0;
+    installSealWatch();
+    atomic.ops.fsync = crashSync;
+}
+
+fn expectCrash(label: []const u8) !void {
+    if (!crash_saw or crash_list_bad or crash_mode_bad or crash_sealed) {
+        const sample: i32 = if (acl_sample_writable) |w| (if (w) 1 else 0) else -1;
+        std.debug.print("{s} saw {} syncs {d} mode {o} list_bad {} mode_bad {} sealed {} sample {d}\n", .{
+            label, crash_saw, crash_syncs, crash_mode, crash_list_bad, crash_mode_bad, crash_sealed, sample,
+        });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const CrashPaths = struct {
+    root: []const u8,
+    parent: []const u8,
+    child: []const u8,
+    parent_journal: []const u8,
+    child_journal: []const u8,
+    store: []const u8,
+};
+
+fn crashPaths(a: Allocator, label: []const u8) !CrashPaths {
+    const root = try std.fmt.allocPrint(a, "/tmp/esr-crash-{s}-{d}", .{ label, linux.getpid() });
+    const parent = try std.fs.path.join(a, &.{ root, "parent" });
+    const child = try std.fs.path.join(a, &.{ parent, "child" });
+    return .{
+        .root = root,
+        .parent = parent,
+        .child = child,
+        .parent_journal = try journalBeside(a, parent),
+        .child_journal = try journalBeside(a, child),
+        .store = try std.fmt.allocPrint(a, "/tmp/esr-crash-{s}-store-{d}", .{ label, linux.getpid() }),
+    };
+}
+
+fn releaseCrash(a: Allocator, tree: CrashPaths) void {
+    chmod(tree.parent, 0o755) catch {};
+    chmod(tree.child, 0o755) catch {};
+    fsx.deleteTree(a, fsx.cwd, tree.root) catch {};
+    sys.unlinkat(fsx.cwd, tree.store, 0) catch {};
+    sys.unlinkat(fsx.cwd, tree.parent_journal, 0) catch {};
+    sys.unlinkat(fsx.cwd, tree.child_journal, 0) catch {};
+}
+
+fn plantRecorded0555(parent: []const u8, journal: []const u8) !void {
+    try plantParentJournal(parent, journal);
+    try writeBytes(journal, parent_journal_0555);
+}
+
+fn modelList(path: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[1], "site-nfs4-acl")) == .SUCCESS);
+}
+
+fn modelMode(path: []const u8, mode: u32) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(fd);
+    try std.testing.expect(linux.errno(atomic.ops.fchmod(fd, mode)) == .SUCCESS);
+}
+
+fn expectListed(dir: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const got = try parentAcl(dir, &buf);
+    if (!std.mem.eql(u8, got, "site-nfs4-acl")) {
+        std.debug.print("list {s} got {s}\n", .{ dir, got });
+        return error.TestUnexpectedResult;
+    }
+}
+
+// The child journal is already gone and the parent was left owner-writable
+// between the two mode changes. A later finish writes the list back, flushes
+// while that live mode remains, and leaves the parent journal.
+test "a resumed finish restores a parent list after a crash between its mode changes" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try crashPaths(a, "between");
+    defer releaseCrash(a, tree);
+    try atomic.makedirs(tree.child);
+    installNfs4(tree.store);
+    try plantRecorded0555(tree.parent, tree.parent_journal);
+    try armCrash(tree.parent, tree.child_journal, true);
+    var why: []const u8 = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("between finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("between");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o755), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o755), try directoryMode(tree.parent));
+    try expectListed(tree.parent);
+    try expectKind(tree.parent_journal, "file");
+    try expectKind(tree.child_journal, "missing");
+}
+
+// The list write-back has already returned the live mode 0555. A later
+// finish flushes at that mode, and a second finish does the same again.
+test "a resumed finish flushes a sealed parent after the list write-back" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try crashPaths(a, "after-list");
+    defer releaseCrash(a, tree);
+    try atomic.makedirs(tree.child);
+    installNfs4(tree.store);
+    try plantRecorded0555(tree.parent, tree.parent_journal);
+    try modelList(tree.parent);
+    try modelMode(tree.parent, 0o555);
+    try modelList(tree.parent);
+    try armCrash(tree.parent, tree.child_journal, false);
+    var why: []const u8 = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("after-list finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("after-list");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o555), crash_mode);
+    why = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("after-list second {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("after-list-again");
+    try std.testing.expectEqual(@as(usize, 2), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o555), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o555), try directoryMode(tree.parent));
+    try expectListed(tree.parent);
+    try expectKind(tree.parent_journal, "file");
+    try expectKind(tree.child_journal, "missing");
+}
+
+// The child journal is still present, so the drop has not run. The resumed
+// finish removes it and flushes the parent while the live mode stays
+// writable, including when the journal records mode 0555.
+test "a resumed finish drops a child journal while its parent stays writable" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    const tree = try crashPaths(a, "before-drop");
+    defer releaseCrash(a, tree);
+    try atomic.makedirs(tree.child);
+    try writeBytes(tree.child_journal, seal_journal_text);
+    installNfs4(tree.store);
+    try plantRecorded0555(tree.parent, tree.parent_journal);
+    try armCrash(tree.parent, tree.child_journal, true);
+    var why: []const u8 = "";
+    dirseal.finishPath(a, tree.child, &why) catch |err| {
+        std.debug.print("before-drop finish {s}: {s}\n", .{ @errorName(err), why });
+        return err;
+    };
+    try expectCrash("before-drop");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o755), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o755), try directoryMode(tree.parent));
+    try expectListed(tree.parent);
+    try expectKind(tree.child_journal, "missing");
+    try expectKind(tree.parent_journal, "file");
+}
+
+// Undo writes the source parent list back while that parent stays at its
+// live mode. A journal that records mode 0555 does not seal the parent
+// before the flush.
+test "an undone rename flushes a parent at its live mode when that journal records mode 0555" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    defer test_mismatch = false;
+    var rb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "/tmp/esr-crash-undo-{d}", .{linux.getpid()});
+    const child = try std.fs.path.join(a, &.{ root, "gen/software/demo/1" });
+    const source = std.fs.path.dirname(child).?;
+    const dest = try std.fs.path.join(a, &.{ root, "dest/moved" });
+    const seal = try journalBeside(a, source);
+    var sb: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&sb, "/tmp/esr-crash-undo-store-{d}", .{linux.getpid()});
+    defer {
+        chmod(source, 0o755) catch {};
+        chmod(child, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, seal, 0) catch {};
+    }
+    try atomic.makedirs(child);
+    try atomic.makedirs(std.fs.path.dirname(dest).?);
+    installNfs4(store);
+    try plantRecorded0555(source, seal);
+    try armCrash(source, seal, true);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    const gen = try std.fs.path.join(a, &.{ root, "gen" });
+    const held = try pinStageParent(gen, child);
+    defer sys.close(held.fd);
+    test_mismatch = true;
+    const opened = moveSealed(&r, held, child, dest);
+    if (opened) |fd| {
+        sys.close(fd);
+        std.debug.print("undo crash did not refuse: {s}\n", .{r.why});
+        return error.TestUnexpectedResult;
+    } else |err| if (err != error.Refused) {
+        std.debug.print("undo crash {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    }
+    try expectCrash("undo-live");
+    try std.testing.expectEqual(@as(usize, 1), crash_syncs);
+    try std.testing.expectEqual(@as(u32, 0o755), crash_mode);
+    try std.testing.expectEqual(@as(u32, 0o755), try directoryMode(source));
+    try expectListed(source);
+    try expectKind(seal, "file");
+    try expectKind(dest, "missing");
+}
+
+// The rename already landed and the source parent was left writable between
+// its mode changes, with the child journal still in place. The resumed run
+// flushes that parent while it is writable, then the seal-ending restore
+// puts mode 0555 back and both journals are gone.
+test "a resumed sealed rename ends at the recorded parent mode after a crash between the mode changes" {
+    try std.testing.expect(linux.geteuid() != 0);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const previous = atomic.ops.*;
+    defer atomic.ops.* = previous;
+    endSealWatch();
+    defer endSealWatch();
+    var pb: [96]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/esr-crash-resume-{d}", .{linux.getpid()});
+    const staged = try std.fs.path.join(a, &.{ root, "generations/r1/software/demo/1" });
+    const live = try std.fs.path.join(a, &.{ root, "software/demo/1" });
+    const retired = try std.fs.path.join(a, &.{ root, "software/.1.retired" });
+    const source = std.fs.path.dirname(staged).?;
+    const dest = std.fs.path.dirname(retired).?;
+    const source_seal = try journalBeside(a, source);
+    const dest_seal = try journalBeside(a, dest);
+    const child_journal = try journalBeside(a, staged);
+    var store_buf: [96]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buf, "/tmp/esr-crash-resume-store-{d}", .{linux.getpid()});
+    defer {
+        chmod(source, 0o755) catch {};
+        chmod(dest, 0o755) catch {};
+        chmod(retired, 0o755) catch {};
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        sys.unlinkat(fsx.cwd, store, 0) catch {};
+        sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
+        sys.unlinkat(fsx.cwd, child_journal, 0) catch {};
+    }
+    try atomic.makedirs(source);
+    try atomic.makedirs(retired);
+    try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(child_journal, seal_journal_text);
+    installNfs4(store);
+    try plantRecorded0555(source, source_seal);
+    try plantParentJournal(dest, dest_seal);
+    try armCrash(source, child_journal, null);
+    var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
+    var r = freshRun(a, &ctx, .{ .dict = &.{} });
+    r.set("generation_root", Py.s(try std.fs.path.join(a, &.{ root, "generations/r1" })));
+    prepareSwapSource(&r, try swapItem(a, "demo/1", staged, retired, live), "r1") catch |err| {
+        std.debug.print("resume between {s}: {s}\n", .{ @errorName(err), r.why });
+        return err;
+    };
+    try expectCrash("resume-between");
+    try std.testing.expect(acl_sample_writable orelse false);
+    try std.testing.expectEqual(@as(u32, 0o555), try directoryMode(source));
+    try expectListed(source);
+    try expectListed(dest);
+    try expectKind(child_journal, "missing");
+    try expectKind(source_seal, "missing");
+    try expectKind(dest_seal, "missing");
 }

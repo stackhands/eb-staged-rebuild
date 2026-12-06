@@ -245,11 +245,16 @@ class LinkRecoveryInjectionTests(unittest.TestCase):
         with open(path, encoding="utf-8") as handle:
             return json.load(handle)
 
-    def _compare(self, errno, op, nth, needle, replaced=False):
+    def _compare(self, errno, op, nth, needle, replaced=False, live=False):
         # With `replaced`, another symlink takes the place of the created
         # class link before the resume, and a clean resume runs afterwards.
+        # With `live`, the needle is the absolute live path. Resume opens
+        # the staged modules tree first, and that path contains the same
+        # relative components.
         tool = os.environ["TOOL_BIN"]
         root, env, run_args, resume_args = self._layout()
+        if live:
+            needle = os.path.join(root, needle)
         self._publish_and_rewind([tool], root, env, run_args)
         if replaced:
             link = os.path.join(root, "modules", "tools", "demo", "1.lua")
@@ -297,7 +302,7 @@ class LinkRecoveryInjectionTests(unittest.TestCase):
         self._compare(5, "unlink", 1, "modules/tools/demo/1.lua")
 
     def test_oneshot_directory_open_leaves_the_journal_built(self):
-        self._compare(5, "open", 1, "modules/tools/demo")
+        self._compare(5, "open", 1, "modules/tools/demo", live=True)
 
     def test_oneshot_directory_flush_leaves_the_journal_built(self):
         self._compare(5, "fsync", 1, "modules/tools/demo")

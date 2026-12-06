@@ -6,8 +6,11 @@ every live tree and module file as it was, or have published all of
 them; a resume must then publish. A failed rollback must leave the run
 published or rolled back; a second rollback must roll it back. A failed
 rollback --to r1 over r2 and r3 must be finished by running it again, as
-must one that cannot unlink the class link r2 made. must leave the trees, module files, journal states and exit codes that
-tests/golden/crash_matrix/fail_results.json records; RECORD=1 rewrites it.
+must one that cannot unlink the class link r2 made. An exchange that
+has already landed keeps the new names, and the next command stops.
+The cases leave the trees, module files, journal states and exit codes
+that tests/golden/crash_matrix/fail_results.json records; RECORD=1
+rewrites it.
 
     TOOL_BIN_TEST_OPS=zig-out/bin/eb-staged-rebuild-test-ops python3 tests/fail_matrix.py
 """
@@ -67,11 +70,28 @@ def failed_rollback_to(fixture, fallback, step, locked=None):
     return body
 
 
+def landed_exchange(label):
+    """An exchange that has already landed. A later command stops."""
+    return ".exchange.after" in label
+
+
 def check_to(label, fixture, result):
-    """A failed rollback --to fails, and running it again finishes it."""
+    """A failed rollback --to fails, and running it again finishes it.
+
+    After a landed exchange, running it again stops and keeps the names.
+    """
+    same = cm.settled(label, result, "fail_results.json")
+    if landed_exchange(label):
+        ok = same and result["failed_rc"] == 2 and result["again_rc"] == 2 and result["final"] == result["after"]
+        if ok:
+            print(f"same {label}: exit 2, then stops for intervention")
+            return 0
+        print(f"BAD  {label}")
+        print(f"     got: {result}")
+        return 1
     trees, states = cm.to_expected(fixture)
     final = result["final"]
-    ok = cm.settled(label, result, "fail_results.json") and result["failed_rc"] == 2 and result["again_rc"] == 0
+    ok = same and result["failed_rc"] == 2 and result["again_rc"] == 0
     ok = ok and final["trees"] == trees and final["states"] == states and final["modules"] == result["published_modules"]
     if ok:
         print(f"same {label}: exit 2, then rolled back to r1")
@@ -89,6 +109,14 @@ def untouched_or_published(fixture, info):
 
 def check(label, fixture, result, kind):
     same = cm.settled(label, result, "fail_results.json")
+    if landed_exchange(label):
+        again = result["resume_rc"] if kind == "run" else result["again_rc"]
+        if same and result["failed_rc"] == 2 and again == 2 and result["final"] == result["after"]:
+            print(f"same {label}: exit 2, then stops for intervention")
+            return 0
+        print(f"{'DIFF' if not same else 'BAD '} {label}")
+        print(f"     got: {result}")
+        return 1
     published = ("complete", ["published"] * len(fixture.rels))
     rolled = ("rolled_back", ["restored"] * len(fixture.rels))
     if kind == "run":

@@ -123,6 +123,9 @@ fake eb forced failure
   "stage_how": "bwrap_info",
   "stage_modules": "@SITE@/state/generations/b1/modules",
   "stage_software": "@SITE@/state/generations/b1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b1/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -243,6 +246,9 @@ fake eb forced failure
   "stage_how": "easybuild-5.3-layout",
   "stage_modules": "@SITE@/state/generations/b2/modules",
   "stage_software": "@SITE@/state/generations/b2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -333,6 +339,9 @@ fake eb forced failure
   "schema": 2,
   "skip_live_check": true,
   "software": "@SITE@/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b3/software/demo/1"
+  ],
   "state": "failed",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -423,6 +432,9 @@ fake eb forced failure
   "schema": 2,
   "skip_live_check": true,
   "software": "@SITE@/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b4/software/demo/1"
+  ],
   "state": "failed",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -543,6 +555,9 @@ fake eb forced failure
   "stage_how": "bwrap_info",
   "stage_modules": "@SITE@/state/generations/b6/modules",
   "stage_software": "@SITE@/state/generations/b6/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b6/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -633,6 +648,9 @@ fake eb forced failure
   "schema": 2,
   "skip_live_check": true,
   "software": "@SITE@/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b7/software/demo/1"
+  ],
   "state": "failed",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -751,6 +769,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/b8/modules",
   "stage_software": "@SITE@/state/generations/b8/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b8/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -878,6 +899,9 @@ fake eb forced failure
   "stage_how": "bwrap_info",
   "stage_modules": "@SITE@/state/generations/b9/modules",
   "stage_software": "@SITE@/state/generations/b9/software",
+  "staged_paths": [
+    "@SITE@/state/generations/b9/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -996,6 +1020,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/bd1/modules",
   "stage_software": "@SITE@/state/generations/bd1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/bd1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1113,6 +1140,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/bd2/modules",
   "stage_software": "@SITE@/state/generations/bd2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/bd2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1236,6 +1266,9 @@ fake eb forced failure
   "stage_how": "bwrap_info",
   "stage_modules": "@SITE@/state/generations/bd3/modules",
   "stage_software": "@SITE@/state/generations/bd3/software",
+  "staged_paths": [
+    "@SITE@/state/generations/bd3/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1365,6 +1398,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/bd4/modules",
   "stage_software": "@SITE@/state/generations/bd4/software",
+  "staged_paths": [
+    "@SITE@/state/generations/bd4/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1451,6 +1487,9 @@ fake eb forced failure
   "schema": 2,
   "skip_live_check": true,
   "software": "@SITE@/software",
+  "staged_paths": [
+    "@SITE@/state/generations/bd5/software/demo/1"
+  ],
   "state": "failed",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1569,6 +1608,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/c1/modules",
   "stage_software": "@SITE@/state/generations/c1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/c1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1689,6 +1731,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/c2/modules",
   "stage_software": "@SITE@/state/generations/c2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/c2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1807,6 +1852,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d1/modules",
   "stage_software": "@SITE@/state/generations/d1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -1925,6 +1973,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d2/modules",
   "stage_software": "@SITE@/state/generations/d2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2043,6 +2094,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/d3/modules",
   "stage_software": "@SITE@/state/generations/d3/software",
+  "staged_paths": [
+    "@SITE@/state/generations/d3/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2159,6 +2213,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/f1/modules",
   "stage_software": "@SITE@/state/generations/f1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/f1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2275,6 +2332,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/g1/modules",
   "stage_software": "@SITE@/state/generations/g1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/g1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2391,6 +2451,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/g2/modules",
   "stage_software": "@SITE@/state/generations/g2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/g2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2507,6 +2570,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/m1/modules",
   "stage_software": "@SITE@/state/generations/m1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/m1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2627,6 +2693,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/m2/modules",
   "stage_software": "@SITE@/state/generations/m2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/m2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2743,6 +2812,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/o1/modules",
   "stage_software": "@SITE@/state/generations/o1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/o1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2859,6 +2931,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/o2/modules",
   "stage_software": "@SITE@/state/generations/o2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/o2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -2995,6 +3070,10 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/p1/modules",
   "stage_software": "@SITE@/state/generations/p1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/p1/software/alpha/1",
+    "@SITE@/state/generations/p1/software/beta/1"
+  ],
   "state": "built",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3131,6 +3210,10 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/p2/modules",
   "stage_software": "@SITE@/state/generations/p2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/p2/software/alpha/1",
+    "@SITE@/state/generations/p2/software/beta/1"
+  ],
   "state": "built",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3245,6 +3328,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/p3/modules",
   "stage_software": "@SITE@/state/generations/p3/software",
+  "staged_paths": [
+    "@SITE@/state/generations/p3/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3361,6 +3447,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r-required/modules",
   "stage_software": "@SITE@/state/generations/r-required/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r-required/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3491,6 +3580,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r11/modules",
   "stage_software": "@SITE@/state/generations/r11/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r11/software/demo/1"
+  ],
   "state": "built",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3607,6 +3699,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r12/modules",
   "stage_software": "@SITE@/state/generations/r12/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r12/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3733,6 +3828,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r14/modules",
   "stage_software": "@SITE@/state/generations/r14/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r14/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3857,6 +3955,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r15/modules",
   "stage_software": "@SITE@/state/generations/r15/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r15/software/demo/1"
+  ],
   "state": "built",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -3985,6 +4086,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r16/modules",
   "stage_software": "@SITE@/state/generations/r16/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r16/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4113,6 +4217,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r17/modules",
   "stage_software": "@SITE@/state/generations/r17/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r17/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4241,6 +4348,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r18/modules",
   "stage_software": "@SITE@/state/generations/r18/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r18/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4355,6 +4465,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r2/modules",
   "stage_software": "@SITE@/state/generations/r2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4439,6 +4552,9 @@ fake eb forced failure
   "schema": 2,
   "skip_live_check": true,
   "software": "@SITE@/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r3/software/demo/1"
+  ],
   "state": "failed",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4565,6 +4681,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r4/modules",
   "stage_software": "@SITE@/state/generations/r4/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r4/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4693,6 +4812,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r5/modules",
   "stage_software": "@SITE@/state/generations/r5/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r5/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4819,6 +4941,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r6/modules",
   "stage_software": "@SITE@/state/generations/r6/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r6/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -4936,6 +5061,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rel1/modules",
   "stage_software": "@SITE@/state/generations/rel1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rel1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -5064,6 +5192,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rel2/modules",
   "stage_software": "@SITE@/state/generations/rel2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rel2/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -5351,6 +5482,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rp1/modules",
   "stage_software": "@SITE@/state/generations/rp1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rp1/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -5467,6 +5601,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/s1/modules",
   "stage_software": "@SITE@/state/generations/s1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/s1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -5583,6 +5720,9 @@ fake eb forced failure
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/w1/modules",
   "stage_software": "@SITE@/state/generations/w1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/w1/software/demo/1"
+  ],
   "state": "rolled_back",
   "state_root": "@SITE@/state",
   "updated_at": TIME

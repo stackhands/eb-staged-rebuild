@@ -135,6 +135,9 @@ eb-staged-rebuild: run rp1 published 1 module(s)
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/r2/modules",
   "stage_software": "@SITE@/state/generations/r2/software",
+  "staged_paths": [
+    "@SITE@/state/generations/r2/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
@@ -307,6 +310,9 @@ eb-staged-rebuild: run rp1 published 1 module(s)
   "stage_how": "installpath",
   "stage_modules": "@SITE@/state/generations/rp1/modules",
   "stage_software": "@SITE@/state/generations/rp1/software",
+  "staged_paths": [
+    "@SITE@/state/generations/rp1/software/demo/1"
+  ],
   "state": "complete",
   "state_root": "@SITE@/state",
   "updated_at": TIME
