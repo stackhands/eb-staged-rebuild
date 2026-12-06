@@ -2,6 +2,130 @@
 
 <!-- towncrier release notes start -->
 
+## 3.1.0 (2026-12-06)
+
+### Features
+
+- `retire` accepts `--ledger-config` and `--moved-to <64-hex-id>` so retiring a live modulefile publishes `started` and `finished` `retire` records to the configured `eb-stack` software ledger (halting with exit status 75 before moving the modulefile when a `required` ledger publish fails), and `rollback` of a retired run publishes corresponding `unretire` records with `corrects` pointing at the acknowledged `retire` receipt id.
+
+### Fixes
+
+- A kept generation occupies the next run's fallback hold name when the run id ends in `.fallback-old`. A symlink at that name can point outside the prefix, and recovery used to refuse the exchange. Recovery now leaves the path alone, and a fallback rename does not replace an existing path.
+- A trailing slash on `--software` or `--modules` hid a symlink from the root check.
+  Linux follows the slash, and the check saw a directory.
+  The check now reads the normalized path and refuses the symlink.
+- An unreadable directory is an error when `ship` lists an install tree.
+  The checksum list no longer omits the files there, and a check no longer calls them missing.
+  A byte change inside that directory cannot pass as a match.
+- Garbage collection now keeps a tree in use when `readlink` cannot return a long working directory or open file path.
+  On `ENAMETOOLONG`, the scan compares device and inode.
+  A file on the same device uses its directory, and the executable link receives the same check.
+  A different device keeps the tree, since a mount inside the tree may hold the path.
+  A full `readlink` buffer keeps every tree the prefix can still name, so a cut inside a shorter neighbour does not hide the real tree.
+  Other errors also keep the tree, unless the process or path is gone.
+  A walk that reaches `path_max` steps keeps the tree as well.
+- Publish, resume and plan now refuse a stage path when a symlink or a non-directory sits on it between the generation and the install directory.
+  The sealed rename, a mode change, and the prefix rewrite stop before they change anything.
+  A symlink above the generation is still followed, and a link inside an install stays as it is.
+  The same refusal covers a relative path, a trailing slash, and a path of 4096 bytes or more.
+  A stage that is being rebuilt is removed without following links.
+  When a flush fails after a swap has put the new names in place, the new names stay, and resume and rollback of an owning run stop for intervention.
+- Resuming a built run now compares the live tree with the manifest saved at the start.
+  A later run's tree stays in place.
+  When another run replaced the directory, the error names that run.
+  Roll the later run back, then resume.
+- Rollback saves `restoring` before it swaps a published tree, and records `rollback_method` after the swap.
+  While `rolled_back` is unrecorded, garbage collection keeps the hidden trees and the generation directory of a complete run that has saved `restoring` or `restored`.
+  It also keeps them when a retired directory names that run in `.eb-staged-rebuild-complete`, and it reads that file from the directory without following a symbolic link.
+  For those kept trees, garbage collection starts the grace clock at `rolled_back_at` once rollback records `rolled_back`.
+- The in-use directory walk keeps each open directory on the heap, with that level's own 8 KiB getdents buffer.
+  A chain of 3000 directories now finishes on a 64 KiB thread stack.
+  The recursive walk overflowed that stack.
+  A file fifty directories down still comes from the directory that lists it.
+- The in-use scan takes a directory name from the bytes inside its record, cut at the first NUL byte.
+  A header that does not fit is an error.
+  A record of length zero, or a record past the bytes read, is an error.
+  The name must hold at least one byte past the header.
+  A name with no NUL byte inside the record is an error.
+  On each of these errors `onTooLong` keeps the tree.
+  The scan stats an entry, with `AT_SYMLINK_NOFOLLOW` and `AT_NO_AUTOMOUNT`, only when its inode matches or its type is a directory or `DT_UNKNOWN`.
+  With `AT_NO_AUTOMOUNT`, statx on an automount point returns the autofs node and triggers no mount.
+- The stager makes a sealed staged directory owner-writable for one rewrite or rename, then puts its mode back.
+  On some filesystems that mode change replaces an access list, and the list stayed replaced.
+  The stager restores the list after the mode.
+  The rewrite and the rename flush the directory after that list is back.
+  A parent that has its own journal is flushed only after its recorded access list is written back.
+  That restore leaves the parent journal in place until the drop that already removes it.
+  At the destination, the seal journal stays through the directory flush.
+  It stays through the destination parent flush too.
+  The source parent is flushed after that removal.
+  A failed restore, or a failed flush before that removal, leaves the seal journal in place.
+  On an undone rename the source parent is flushed before the destination parent.
+  A parent with its own journal has its recorded access list written back before its own flush.
+  A failed write-back returns the refusal before the flush of that parent.
+  The write-back leaves the live mode as it is, so a parent stays usable when the journal recorded mode 0555.
+  A Portable Operating System Interface (POSIX) access list is fitted to that live mode on the write that stays.
+  Its owner entry and its other entry take the live mode.
+  A mask entry takes the group bits of the live mode.
+  With no mask entry, the group entry takes those bits.
+  Each named entry stays.
+  The stager writes a Network File System version 4 list and a General Parallel File System list as recorded.
+  On a parent that is not owner-writable, the recorded list is written while the mode is temporarily owner-writable.
+  The live mode comes back, and the fitted list is written again.
+  A later finish writes the parent journal back when the child journal is already gone.
+  That finish flushes the parent only when a journal was written back.
+  The stager refuses a seal whose directory name is empty, `.` or `..`.
+- When a parent flush fails after a swap has put the new names in place, the new names stay.
+  Resume and rollback of an owning run stop for intervention.
+  A crash after that reported failure keeps those new names.
+- `childEnv` puts the live module directory first on `MODULEPATH`, once.
+  A later exact copy is dropped, as is a component that names the same
+  directory after lexical normalization, and every other component is kept
+  as written, including an empty one. Lmod then searches the live tree
+  before any other directory.
+
+### Miscellaneous
+
+- An undone sealed rename reads the access list while the directory stays owner-writable.
+  It reads that list again after the mode returns.
+  A failed flush of the source parent on that undo leaves the seal journal in place.
+  A sealed rename refuses to finish when the directory flush fails after the mode returns.
+  The second prepare of an already moved directory applies the mode the journal recorded.
+  It removes the journal only after the destination parent is flushed.
+  The seal journal stays in place when that destination flush fails.
+  That failure covers the first rename and the prepare that finds the directory already moved.
+  A sealed rename flushes the destination parent before the source parent.
+  An undone rename flushes the source parent before the destination parent.
+  A new seal flushes the journal parent before the directory is made owner-writable.
+  A resumed seal flushes that same parent before the write bit returns.
+  A parent that has its own journal is flushed only after its list is back.
+  That journal file is still present at the flush.
+  That record covers a dropped child journal, a re-armed seal, a restored seal, and an undone rename.
+  A sealed open of a final symbolic link is refused, and the target directory keeps its mode.
+  A completion file written into a directory without owner write permission leaves that mode in place.
+  That completion file flushes the directory only after the mode returns.
+  A test can fail the flush of one named directory.
+  Recording mode 0555 in a parent journal leaves that parent owner-writable during a re-armed rename, a resumed rename, and a new child seal.
+  A parent that is not owner-writable returns to that mode after its access list is written back.
+  The source parent of an undone rename gets its access list back before its flush.
+  Writing each undo parent's journal back precedes that parent's flush.
+  The next finish puts the parent list back when the previous finish had already removed the child journal.
+  Refusal from a failed parent write-back comes before that parent's flush, and the parent journal stays.
+  After a successful write-back, a failed undo parent flush still leaves the child journal and both parent journals in place.
+  An owner-writable parent keeps mode 0755 when its journal records a Portable Operating System Interface (POSIX) access list taken at mode 0555.
+  A named user entry in that list stays, and creating a directory in the parent succeeds.
+  A second owner-writable parent takes its owner, mask and other entries from the live mode.
+  A parent left at mode 0555 keeps that mode when the recorded class entries differ from it.
+  A failed list write on a sealed parent puts that parent's mode back.
+  The access-list write sees owner write on a parent that lacked it.
+  A missing child journal does not flush a parent whose list write-back failed.
+  A parent path that escapes the prefix is refused.
+  A resumed finish restores a parent list after a crash between its mode changes.
+  That same finish flushes the parent after the list write-back and drops the child journal while the parent stays writable.
+  An undone rename flushes a parent at its live mode when that journal records mode 0555.
+  A resumed sealed rename ends at the recorded parent mode after a crash between the mode changes.
+
+
 ## 3.0.1 (2026-11-27)
 
 ### Fixes
