@@ -272,6 +272,87 @@ pub fn publicationRecords(a: Allocator, config: Py, journal: Py, stage: []const 
     return records.items;
 }
 
+/// Derive the `Name/Version` module identifier for a retired module file.
+pub fn retireModule(a: Allocator, module_path: []const u8, software_dir: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, module_path, ".lua")) {
+        const stem = module_path[0 .. module_path.len - ".lua".len];
+        if (std.mem.findLast(u8, stem, "/all/")) |idx| {
+            const after = stem[idx + "/all/".len ..];
+            if (after.len > 0) return after;
+        }
+    }
+    const trimmed = std.mem.trimEnd(u8, software_dir, "/");
+    if (std.fs.path.dirname(trimmed)) |parent| {
+        const ver = std.fs.path.basename(trimmed);
+        const name = std.fs.path.basename(parent);
+        if (name.len > 0 and ver.len > 0) {
+            return a.print("{s}/{s}", .{ name, ver }) catch ver;
+        }
+    }
+    return std.fs.path.basename(trimmed);
+}
+
+/// retire_records: one `retire` record for a retired module file, or one
+/// `unretire` record when rolling back a retirement (`unretire_corrects` names
+/// the acknowledged `finished` `retire` record id).
+pub fn retireRecords(
+    a: Allocator,
+    config: Py,
+    journal: Py,
+    stage: []const u8,
+    now: f64,
+    unretire_corrects: ?Py,
+) Error![]const Py {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(s(pyfmt.get(journal, "state_root")), &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const scope = hex[0..16];
+    const run_id = s(pyfmt.get(journal, "run_id"));
+    const mod_path = s(pyfmt.get(journal, "module_path"));
+    const sw_dir = s(pyfmt.get(journal, "software_dir"));
+    const mod_hash = pyfmt.get(journal, "module_hash") orelse .null;
+    const mod_name = retireModule(a, mod_path, sw_dir);
+    const event_stage = if (unretire_corrects != null) try a.print("rollback-{s}", .{stage}) else stage;
+
+    var build: std.ArrayList(Py.Entry) = .empty;
+    try build.appendSlice(a, &.{
+        .{ .key = "event_id", .value = Py.s(try a.print("eb-staged-rebuild/{s}/{s}/{s}/{s}", .{ scope, run_id, mod_name, event_stage })) },
+        .{ .key = "run_id", .value = Py.s(run_id) },
+        .{ .key = "module_file", .value = Py.s(mod_path) },
+        .{ .key = "tool", .value = Py.s("eb-staged-rebuild") },
+    });
+
+    var entries: std.ArrayList(Py.Entry) = .empty;
+    try entries.appendSlice(a, &.{
+        .{ .key = "ts", .value = Py.s(utc(a, now)) },
+        .{ .key = "actor", .value = pyfmt.get(config, "actor").? },
+        .{ .key = "stack", .value = pyfmt.get(config, "stack").? },
+        .{ .key = "target", .value = pyfmt.get(config, "target").? },
+        .{ .key = "module", .value = Py.s(mod_name) },
+        .{ .key = "location", .value = Py.s(sw_dir) },
+        .{ .key = "action", .value = if (unretire_corrects != null) Py.s("unretire") else Py.s("retire") },
+        .{ .key = "stage", .value = Py.s(stage) },
+        .{ .key = "modulefile", .value = .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "path", .value = Py.s(mod_path) },
+            .{ .key = "sha256", .value = mod_hash },
+        }) } },
+        .{ .key = "build", .value = .{ .dict = build.items } },
+    });
+    if (unretire_corrects) |corr| {
+        try entries.append(a, .{ .key = "corrects", .value = corr });
+        try entries.append(a, .{ .key = "reason", .value = Py.s(try a.print("run {s} was rolled back", .{run_id})) });
+    } else {
+        const r = s(pyfmt.get(journal, "reason"));
+        if (r.len > 0) try entries.append(a, .{ .key = "reason", .value = Py.s(r) });
+    }
+    const mt = s(pyfmt.get(journal, "moved_to"));
+    if (mt.len > 0) try entries.append(a, .{ .key = "moved_to", .value = Py.s(mt) });
+
+    var records: std.ArrayList(Py) = .empty;
+    try records.append(a, .{ .dict = entries.items });
+    return records.items;
+}
+
 fn forcedVerify(a: Allocator, journal: Py) Error!?Py {
     const verify = pyfmt.get(journal, "verify") orelse return null;
     const forced = pyfmt.get(verify, "forced") orelse return null;
@@ -459,7 +540,7 @@ fn lastChars(t: []const u8, n: usize) []const u8 {
     return if (t.len > n) t[t.len - n ..] else t;
 }
 
-fn isHex64(x: []const u8) bool {
+pub fn isHex64(x: []const u8) bool {
     if (x.len != 64) return false;
     for (x) |c| if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
     return true;

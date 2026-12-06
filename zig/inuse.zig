@@ -1722,8 +1722,11 @@ test "a malformed record fifty directories down returns Unexpected and closes ev
 }
 
 /// Copy of the first name getdents returns after `pivot`, not `.` or `..`.
-fn nameAfter(dir: linux.fd_t, pivot: []const u8, out: []u8) !?[]const u8 {
-    if (linux.errno(linux.lseek(dir, 0, 0)) != .SUCCESS) return error.TestUnexpectedResult;
+/// Opens `tree` fresh so filesystems like btrfs (which snapshot `last_index`
+/// at `opendir` time) list entries created after the caller opened `tree`.
+fn nameAfter(tree: []const u8, pivot: []const u8, out: []u8) !?[]const u8 {
+    const dir = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(dir);
     var storage: [96][16]u8 = undefined;
     var lens: [96]usize = undefined;
     var count: usize = 0;
@@ -1770,8 +1773,10 @@ test "a file listed after a large subdirectory is still found" {
         const name = try std.fmt.bufPrint(&raw, "f{d:0>4}", .{i});
         try createFile(wide, name);
     }
+    const wide_list = try sys.openat(root, "sub", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    defer sys.close(wide_list);
     var filled: [8192]u8 = undefined;
-    const filled_n = try sys.call(linux.getdents64, .{ wide, &filled, @as(c_uint, filled.len) });
+    const filled_n = try sys.call(linux.getdents64, .{ wide_list, &filled, @as(c_uint, filled.len) });
     // The kernel stops short of the buffer when the next record would not fit.
     // Anything past the parent's own listing is enough to destroy a reused buffer.
     try std.testing.expect(filled_n > 4096);
@@ -1785,7 +1790,7 @@ test "a file listed after a large subdirectory is still found" {
     // follows the subdirectory in the same getdents buffer.
     var chosen_buf: [16]u8 = undefined;
     const chosen = while (extra < 80) {
-        if (try nameAfter(root, "sub", &chosen_buf)) |name| break name;
+        if (try nameAfter(tree, "sub", &chosen_buf)) |name| break name;
         var raw: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&raw, "q{d:0>2}", .{extra});
         try createFile(root, name);
