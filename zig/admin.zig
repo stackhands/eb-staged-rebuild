@@ -10,6 +10,7 @@ const pyfmt = @import("pyfmt.zig");
 const probe = @import("probe.zig");
 const generations = @import("generations.zig");
 const inuse = @import("inuse.zig");
+const publish = @import("publish.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
@@ -474,6 +475,45 @@ fn rename(c: *Ctx, source: []const u8, destination: []const u8, step: []const u8
     atomic.fsyncDir(dirname(source)) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, dirname(source))});
 }
 
+fn retireRunDir(a: Allocator, state_root: []const u8, run_id: []const u8) []const u8 {
+    return std.fs.path.join(a, &.{ state_root, "runs", run_id }) catch state_root;
+}
+
+fn retireDeliver(
+    c: *Ctx,
+    state_root: []const u8,
+    run_id: []const u8,
+    config: Py,
+    recs: []const Py,
+    step: ?[]const u8,
+) []const Py {
+    const rdir = retireRunDir(c.a, state_root, run_id);
+    var why: []const u8 = "";
+    if (recs.len > 0) {
+        publish.enqueue(c.a, rdir, recs, c.faults(), step.?, &why) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+            else => refuse("{s}", .{why}),
+        };
+    }
+    return publish.deliver(c.a, c.env.envp, rdir, config, c.faults(), &why) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+        else => refuse("{s}", .{why}),
+    };
+}
+
+fn retireRecordsOrRefuse(
+    c: *Ctx,
+    config: Py,
+    journal: Py,
+    stage: []const u8,
+    unretire_corrects: ?Py,
+) []const Py {
+    return publish.retireRecords(c.a, config, journal, stage, nowSeconds(), unretire_corrects) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+        else => refuse("out of memory", .{}),
+    };
+}
+
 /// retire: move a module file aside under a retire journal, and leave its
 /// software directory in place; with `dry_run`, only say what would be
 /// retired. Returns the exit status.
@@ -486,8 +526,25 @@ pub fn retire(
     lock_timeout: ?f64,
     usage_log: ?[]const u8,
     eb_keep_logs: []const u8,
+    ledger_config: ?[]const u8,
+    moved_to: ?[]const u8,
 ) u8 {
     const a = c.a;
+    if (moved_to != null and ledger_config == null) {
+        refuse("--moved-to needs --ledger-config", .{});
+    }
+    if (moved_to) |mt| {
+        if (!publish.isHex64(mt)) {
+            refuse("--moved-to must be a 64-character lowercase hex ledger record id", .{});
+        }
+    }
+    const policy: ?Py = if (ledger_config) |lc| blk: {
+        var why: []const u8 = "";
+        break :blk publish.loadConfig(a, lc, &why) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+            else => refuse("{s}", .{why}),
+        };
+    } else null;
     const state_root = abspath(a, state_root_in);
     if (dry_run) {
         const p = plan(c, state_root, module_file);
@@ -577,7 +634,23 @@ pub fn retire(
         .{ .key = "message", .value = Py.s("") },
     };
     for (fields) |f| journal = dictSet(a, journal, f.key, f.value);
+    if (policy) |pol| {
+        journal = dictSet(a, journal, "ledger_config", pyfmt.get(pol, "path") orelse Py.s(ledger_config.?));
+        journal = dictSet(a, journal, "ledger_policy", pol);
+        if (moved_to) |mt| {
+            journal = dictSet(a, journal, "moved_to", Py.s(mt));
+        }
+    }
     journal = saveJournal(c, path, journal, "journal.retiring");
+    if (policy) |pol| {
+        const started_recs = retireRecordsOrRefuse(c, pol, journal, "started", null);
+        const left = retireDeliver(c, state_root, run_id, pol, started_recs, "outbox.started");
+        if (left.len > 0 and pyfmt.truthy(pyfmt.get(pol, "required"))) {
+            const m = a.print("the module file was not retired: {s}", .{publish.pendingMessage(a, left, "run retire again")}) catch oom();
+            log("{s}", .{m});
+            return publish.pending_exit;
+        }
+    }
     for (links, 1..) |*link, number| {
         const live = str(pyfmt.get(link.*, "live_path")).?;
         const kept = str(pyfmt.get(link.*, "retired_path")).?;
@@ -593,6 +666,17 @@ pub fn retire(
     journal = dictSet(a, journal, "updated_at", .{ .float = t });
     journal = dictSet(a, journal, "message", Py.s("module file retired"));
     _ = saveJournal(c, path, journal, "journal.retired");
+    if (policy) |pol| {
+        const finished_recs = retireRecordsOrRefuse(c, pol, journal, "finished", null);
+        const left = retireDeliver(c, state_root, run_id, pol, finished_recs, "outbox.finished");
+        if (left.len > 0) {
+            log(
+                "retired {s} -> {s}; software directory {s} left in place; {s}",
+                .{ p.module, destination, p.software_dir, publish.pendingMessage(a, left, "run rollback again") },
+            );
+            return publish.pending_exit;
+        }
+    }
     log("retired {s} -> {s}; software directory {s} left in place", .{ p.module, destination, p.software_dir });
     return 0;
 }
@@ -652,6 +736,24 @@ fn outcome(r: anytype, result: anytype) u8 {
     return res.code;
 }
 
+fn retirePublisher(c: *Ctx, journal: Py) ?Py {
+    const path = str(pyfmt.get(journal, "ledger_config")) orelse "";
+    if (path.len == 0) return null;
+    const policy = pyfmt.get(journal, "ledger_policy");
+    if (policy == null or policy.? == .null) {
+        refuse("ledger policy is missing from the journal; inspect the publication before rolling back", .{});
+    }
+    var why: []const u8 = "";
+    const now_config = publish.loadConfig(c.a, path, &why) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+        else => refuse("{s}", .{why}),
+    };
+    if (!publish.sameValue(c.a, now_config, policy.?)) {
+        refuse("ledger policy changed; restore the recorded configuration before rolling back", .{});
+    }
+    return policy.?;
+}
+
 fn rollbackOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) u8 {
     const a = c.a;
     const loaded = loadRunJournal(a, state_root, run_id);
@@ -662,9 +764,58 @@ fn rollbackOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) 
         r.path = path;
         return outcome(r, @import("run.zig").rollbackRun(r));
     }
+    const policy = retirePublisher(c, journal);
+    var finished_retire_id: ?Py = null;
+    var started_retire = false;
+    if (policy) |pol| {
+        const left = retireDeliver(c, state_root, run_id, pol, &.{}, null);
+        if (left.len > 0 and pyfmt.truthy(pyfmt.get(pol, "required"))) {
+            const m = a.print("run {s} was not rolled back: {s}", .{ run_id, publish.pendingMessage(a, left, "run rollback again") }) catch oom();
+            log("{s}", .{m});
+            return publish.pending_exit;
+        }
+        var why: []const u8 = "";
+        const data = publish.load(a, retireRunDir(a, state_root, run_id), &why) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+            else => refuse("{s}", .{why}),
+        };
+        for ((pyfmt.get(data, "events") orelse Py{ .list = &.{} }).list) |ev| {
+            const rec = pyfmt.get(ev, "record") orelse continue;
+            const stage = str(pyfmt.get(rec, "stage")) orelse "";
+            const act = str(pyfmt.get(rec, "action")) orelse "";
+            if (std.mem.eql(u8, stage, "started")) started_retire = true;
+            if (eqlStr(pyfmt.get(ev, "status"), "acknowledged") and std.mem.eql(u8, act, "retire") and std.mem.eql(u8, stage, "finished")) {
+                finished_retire_id = pyfmt.get(pyfmt.get(ev, "receipt") orelse Py{ .dict = &.{} }, "id");
+            }
+        }
+    }
     if (eqlStr(pyfmt.get(journal, "state"), "rolled_back")) {
+        if (policy) |pol| {
+            var recs: []const Py = &.{};
+            if (finished_retire_id != null) {
+                recs = retireRecordsOrRefuse(c, pol, journal, "finished", finished_retire_id);
+            } else if (started_retire) {
+                recs = retireRecordsOrRefuse(c, pol, journal, "aborted", null);
+            }
+            const left = retireDeliver(c, state_root, run_id, pol, recs, "outbox.rollback_finished");
+            if (left.len > 0) {
+                log("run {s} is already rolled back; {s}", .{ run_id, publish.pendingMessage(a, left, "run rollback again") });
+                return publish.pending_exit;
+            }
+        }
         log("run {s} is already rolled back", .{run_id});
         return 0;
+    }
+    if (policy) |pol| {
+        if (finished_retire_id != null) {
+            const started_recs = retireRecordsOrRefuse(c, pol, journal, "started", finished_retire_id);
+            const left = retireDeliver(c, state_root, run_id, pol, started_recs, "outbox.rollback_started");
+            if (left.len > 0 and pyfmt.truthy(pyfmt.get(pol, "required"))) {
+                const m = a.print("run {s} was not rolled back: {s}", .{ run_id, publish.pendingMessage(a, left, "run rollback again") }) catch oom();
+                log("{s}", .{m});
+                return publish.pending_exit;
+            }
+        }
     }
     const module = str(pyfmt.get(journal, "module_path")) orelse refuse("journal has no module_path", .{});
     const retired = str(pyfmt.get(journal, "retired_path")) orelse refuse("journal has no retired_path", .{});
@@ -706,6 +857,19 @@ fn rollbackOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) 
     journal = dictSet(a, journal, "updated_at", .{ .float = t });
     journal = dictSet(a, journal, "message", Py.s("rolled back"));
     _ = saveJournal(c, path, journal, "journal.rolled_back");
+    if (policy) |pol| {
+        var recs: []const Py = &.{};
+        if (finished_retire_id != null) {
+            recs = retireRecordsOrRefuse(c, pol, journal, "finished", finished_retire_id);
+        } else if (started_retire) {
+            recs = retireRecordsOrRefuse(c, pol, journal, "aborted", null);
+        }
+        const left = retireDeliver(c, state_root, run_id, pol, recs, "outbox.rollback_finished");
+        if (left.len > 0) {
+            log("run {s} rolled back; {s} restored; {s}", .{ run_id, module, publish.pendingMessage(a, left, "run rollback again") });
+            return publish.pending_exit;
+        }
+    }
     log("run {s} rolled back; {s} restored", .{ run_id, module });
     return 0;
 }

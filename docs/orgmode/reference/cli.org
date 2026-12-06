@@ -30,7 +30,9 @@ eb-staged-rebuild gc --state-root DIR [--grace-hours HOURS] [--dry-run]
                      [--include-failed] [--lock-timeout SECONDS] [--metrics-file PATH] [--json]
 eb-staged-rebuild retire --state-root DIR --module-file FILE [--reason TEXT]
                          [--dry-run] [--usage-log FILE]
-                         [--eb-keep-logs EB_KEEP_LOGS] [--lock-timeout SECONDS]
+                         [--eb-keep-logs EB_KEEP_LOGS]
+                         [--ledger-config FILE] [--moved-to RECORD_ID]
+                         [--lock-timeout SECONDS]
 eb-staged-rebuild status --state-root DIR [--json] [RUN_ID]
 eb-staged-rebuild list --state-root DIR
 eb-staged-rebuild resolve MODULE_FILE
@@ -258,6 +260,8 @@ Move a module file out of the module tree, once a later =MODULEPATH= entry provi
 | =--dry-run=      | Print what would move, and move nothing.                                                                                                                           |
 | =--usage-log=    | Check this usage log with =eb-keep-logs used --prefix SOFTWARE_DIR --require-none= before retiring the module file; a hit refuses the retire.                    |
 | =--eb-keep-logs= | The =eb-keep-logs= executable to run with =--usage-log=; the default is =eb-keep-logs=.                                                        |
+| =--ledger-config= | A JSON =eb-stack= ledger configuration file. When set, =retire= publishes =started= and =finished= =retire= records, and =rollback= publishes =unretire= records referencing the acknowledged =finished= =retire= record id. |
+| =--moved-to=     | The 64-character lowercase hexadecimal ledger record id of the destination install that replaces this module; requires =--ledger-config= and is recorded on the ledger =retire= event. |
 | =--lock-timeout= | Seconds to wait for the state root's lock; the default is 0, which refuses at once.                                                                                |
 
 The file moves to =<state-root>/retired/STAMP/= followed by its absolute path, and the record is named =retire-STAMP=, where =STAMP= is the UTC time as =YYYYMMDDTHHMMSSZ=.

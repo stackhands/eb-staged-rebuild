@@ -199,5 +199,77 @@ class CliEbStackLedgerTests(unittest.TestCase):
                              [("started", None), ("finished", None)])
 
 
+    def test_retire_and_rollback_against_real_eb_stack(self):
+        with tempfile.TemporaryDirectory() as root:
+            _args, state, install, log, head = self.cli_fixture(root)
+            config_path = os.path.join(root, "ledger.json")
+            module = os.path.join(root, "modules", "all", "demo", "1.lua")
+            moved_to = "c" * 64
+
+            self.tool(
+                root,
+                {},
+                "retire",
+                "--state-root",
+                state,
+                "--module-file",
+                module,
+                "--reason",
+                "moved to software.example.org",
+                "--ledger-config",
+                config_path,
+                "--moved-to",
+                moved_to,
+            )
+            self.assertFalse(os.path.lexists(module))
+            retired = self.assert_protocol(log, head, install)
+            self.assertEqual(
+                [(entry["action"], entry["stage"], entry.get("moved_to")) for entry in retired],
+                [("retire", "started", moved_to), ("retire", "finished", moved_to)],
+            )
+
+            runs = sorted(os.listdir(os.path.join(state, "runs")))
+            self.assertEqual(len(runs), 1, runs)
+            run_id = runs[0]
+
+            self.tool(root, {}, "rollback", "--state-root", state, run_id)
+            self.assertTrue(os.path.isfile(module))
+            all_records = self.assert_protocol(log, head, install)
+            self.assertEqual(
+                [(entry["action"], entry["stage"]) for entry in all_records],
+                [
+                    ("retire", "started"),
+                    ("retire", "finished"),
+                    ("unretire", "started"),
+                    ("unretire", "finished"),
+                ],
+            )
+            for entry in all_records[2:]:
+                self.assertTrue(len(entry["corrects"]) == 64)
+                self.assertEqual(entry["moved_to"], moved_to)
+
+            # Verify inclusion of the final unretire record via eb-stack ledger verify
+            public = os.path.join(root, "ledger-key.pub")
+            verify_done = subprocess.run(
+                [
+                    BINARY,
+                    "ledger",
+                    "verify",
+                    "--log",
+                    log,
+                    "--public-key",
+                    public,
+                    "--record",
+                    str(len(all_records) - 1),
+                    "--head",
+                    head,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(verify_done.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

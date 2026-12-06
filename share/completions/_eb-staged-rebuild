@@ -75,6 +75,8 @@ _shtab_eb_staged_rebuild_retire_options=(
   "--dry-run[]"
   "--usage-log[usage log checked with eb-keep-logs used --require-none]:usage_log:"
   "--eb-keep-logs[eb-keep-logs executable]:eb_keep_logs:"
+  "--ledger-config[JSON eb-stack ledger configuration\; started records precede the module file move]:ledger_config:"
+  "--moved-to[64-hex ledger record id of the destination install that replaces this module]:moved_to:"
   "--lock-timeout[seconds to wait for the lock (default\: refuse at once)]:lock_timeout:"
 )
 

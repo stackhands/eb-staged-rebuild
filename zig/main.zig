@@ -540,6 +540,8 @@ const retire_usage =
     \\                                --module-file MODULE_FILE [--reason REASON]
     \\                                [--dry-run] [--usage-log USAGE_LOG]
     \\                                [--eb-keep-logs EB_KEEP_LOGS]
+    \\                                [--ledger-config LEDGER_CONFIG]
+    \\                                [--moved-to MOVED_TO]
     \\                                [--lock-timeout LOCK_TIMEOUT]
     \\
 ;
@@ -557,6 +559,11 @@ const retire_help = retire_usage ++
     \\                        none
     \\  --eb-keep-logs EB_KEEP_LOGS
     \\                        eb-keep-logs executable
+    \\  --ledger-config LEDGER_CONFIG
+    \\                        JSON eb-stack ledger configuration; started records
+    \\                        precede the module file move
+    \\  --moved-to MOVED_TO   64-hex ledger record id of the destination install
+    \\                        that replaces this module
     \\  --lock-timeout LOCK_TIMEOUT
     \\                        seconds to wait for the lock (default: refuse at once)
     \\
@@ -735,6 +742,8 @@ fn cmdRetire(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         timeout,
         sub.value("usage-log"),
         sub.value("eb-keep-logs") orelse "eb-keep-logs",
+        sub.value("ledger-config"),
+        sub.value("moved-to"),
     );
 }
 
@@ -1087,6 +1096,8 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "dry-run", .kind = .flag },
         .{ .name = "usage-log", .kind = .value },
         .{ .name = "eb-keep-logs", .kind = .value },
+        .{ .name = "ledger-config", .kind = .value },
+        .{ .name = "moved-to", .kind = .value },
         lock_opt,
     };
     const retire_spec = argparse.CommandSpec{
@@ -1270,6 +1281,8 @@ test "with a default, --state-root is in brackets and the usage wraps as argpars
         \\                                --module-file MODULE_FILE [--reason REASON]
         \\                                [--dry-run] [--usage-log USAGE_LOG]
         \\                                [--eb-keep-logs EB_KEEP_LOGS]
+        \\                                [--ledger-config LEDGER_CONFIG]
+        \\                                [--moved-to MOVED_TO]
         \\                                [--lock-timeout LOCK_TIMEOUT]
         \\
     , StateRoot.bracketed(retire_usage));
