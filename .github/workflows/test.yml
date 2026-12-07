@@ -73,8 +73,8 @@ jobs:
 
   wheels:
     # cibuildwheel builds the wheels in the manylinux2014 images: one abi3
-    # wheel from CPython 3.11 for every GIL CPython, and one wheel for each of
-    # the free-threaded 3.13t and 3.14t. Each carries the static binary, built
+    # wheel from CPython 3.11 for every GIL CPython, and one wheel for the
+    # free-threaded 3.14t. Each carries the static binary, built
     # for the same architecture.
     name: wheels (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
@@ -106,7 +106,7 @@ jobs:
         run: |
           python -m pip install --quiet auditwheel
           ls dist
-          test "$(ls dist/*.whl | wc -l)" -eq 3
+          test "$(ls dist/*.whl | wc -l)" -eq 2
           for wheel in dist/*.whl; do
             python tools/check_wheel.py "$wheel"
             auditwheel show "$wheel"
@@ -134,8 +134,6 @@ jobs:
             wheel-tag: cp311-abi3
           - python-version: "3.14"
             wheel-tag: cp311-abi3
-          - python-version: "3.13t"
-            wheel-tag: cp313-cp313t
           - python-version: "3.14t"
             wheel-tag: cp314-cp314t
     steps:

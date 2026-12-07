@@ -11,7 +11,7 @@ stays as a thin layer: its wheel carries the binary, and
 process with the binary, with the same arguments, exit status and streams.
 The replacement is `execv(2)` in the `eb_staged_rebuild._launch` C extension.
 The wheels are platform wheels: `cp311-abi3` for CPython 3.11 and later with
-the GIL, `cp313t` and `cp314t` for the free-threaded builds. The earlier
+the GIL, `cp314t` for the free-threaded build. The earlier
 pure-Python releases had no compiled part and installed on any platform.
 
 ## The Python parts that stay
