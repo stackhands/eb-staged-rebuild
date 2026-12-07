@@ -95,6 +95,10 @@ if PYTHON_PACKAGES:
     extensions.append("sphinx.ext.napoleon")
     napoleon_numpy_docstring = True
     napoleon_google_docstring = False
+    napoleon_preprocess_types = True
+    napoleon_type_aliases = {
+        "optional": ":term:`optional`",
+    }
 
 # Rust: sphinx-rustdocgen reads each crate listed here (crate name: its
 # directory) into reference/api/rust/<crate>/, for sphinxcontrib-rust.

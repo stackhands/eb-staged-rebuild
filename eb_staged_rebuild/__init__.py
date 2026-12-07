@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
 
     Parameters
     ----------
-    argv : list of str, optional
+    argv : list of str or None
         Argument vector excluding ``argv[0]``. Defaults to ``sys.argv[1:]``.
 
     Returns
