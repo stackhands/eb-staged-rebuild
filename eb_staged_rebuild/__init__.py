@@ -1,12 +1,12 @@
-"""The eb-staged-rebuild command for Python: the Zig binary, found and run.
+"""Python launcher and helpers for ``eb-staged-rebuild``.
 
-The wheel carries the binary under ``eb_staged_rebuild/bin``. ``python3 -m
-eb_staged_rebuild`` and the ``eb-staged-rebuild`` console script replace the
-Python process with it through ``_launch``, a C extension over ``execv(2)``, so there
-is one implementation of every command.
+The wheel bundles the static Zig binary under ``eb_staged_rebuild/bin``.
+Both ``python3 -m eb_staged_rebuild`` and the ``eb-staged-rebuild`` console
+script replace the Python process via ``_launch`` (``execv(2)``) so every
+command executes the same binary implementation.
 
-``site_hooks`` (an EasyBuild hook file) and ``ship`` (a checksum list for a
-copied install) are the Python-only parts.
+``site_hooks`` (an EasyBuild hook file) and ``ship`` (a checksum manifest for
+a copied installation) are the Python-only modules.
 """
 
 from __future__ import annotations
@@ -26,9 +26,20 @@ BINARY_NAME = "eb-staged-rebuild"
 
 
 def binary_path() -> str:
-    """The eb-staged-rebuild binary: the one this package carries, else the first on PATH.
+    """Locate the ``eb-staged-rebuild`` executable.
 
-    Raises FileNotFoundError, naming both places, when there is neither.
+    Returns the binary bundled inside the installed wheel when present, or the
+    first executable named ``eb-staged-rebuild`` found on ``PATH``.
+
+    Returns
+    -------
+    str
+        Absolute path to the executable binary.
+
+    Raises
+    ------
+    FileNotFoundError
+        If neither the bundled wheel binary nor a binary on ``PATH`` exists.
     """
     bundled = Path(__file__).resolve().parent / "bin" / BINARY_NAME
     if bundled.is_file() and os.access(bundled, os.X_OK):
@@ -43,18 +54,47 @@ def binary_path() -> str:
 
 
 def run(*args: str, **kwargs) -> subprocess.CompletedProcess:
-    """Run the binary with ARGS and return the finished process; keyword arguments go to subprocess.run."""
+    """Execute ``eb-staged-rebuild`` with the given arguments.
+
+    Parameters
+    ----------
+    *args : str
+        Command-line arguments passed directly to ``eb-staged-rebuild``.
+    **kwargs
+        Additional keyword arguments forwarded to :func:`subprocess.run`.
+        ``capture_output`` and ``text`` default to ``True``.
+
+    Returns
+    -------
+    subprocess.CompletedProcess
+        Completed process object containing return code, stdout, and stderr.
+    """
     kwargs.setdefault("capture_output", True)
     kwargs.setdefault("text", True)
     return subprocess.run([binary_path(), *args], check=False, **kwargs)
 
 
 def run_json(*args: str):
-    """Run a command that takes ``--json`` and return its parsed document.
+    """Run a JSON-capable subcommand and return the parsed JSON document.
 
-    ``probe``, ``status`` and ``gc`` have the option. Exit status 1 of ``probe`` and
-    ``status`` accompanies a document; any other nonzero status raises RuntimeError
-    with the command's standard error.
+    Subcommands ``probe``, ``status``, and ``gc`` support ``--json``.
+    Exit status 1 of ``probe`` and ``status`` accompanies a JSON document.
+
+    Parameters
+    ----------
+    *args : str
+        Subcommand and flags, excluding ``--json`` (appended automatically).
+
+    Returns
+    -------
+    Any
+        Parsed JSON object emitted on standard output.
+
+    Raises
+    ------
+    RuntimeError
+        If the binary exits with a status other than 0 or 1, or emits no
+        standard output.
     """
     done = run(*args, "--json")
     if done.returncode not in (0, 1) or not done.stdout.strip():
@@ -63,7 +103,18 @@ def run_json(*args: str):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Replace this process with the binary, given ARGV or this process's arguments."""
+    """Replace the current process with ``eb-staged-rebuild`` via ``execv(2)``.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Argument vector excluding ``argv[0]``. Defaults to ``sys.argv[1:]``.
+
+    Returns
+    -------
+    int
+        Never returns on success; returns 2 when the binary cannot be found.
+    """
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         binary = binary_path()
