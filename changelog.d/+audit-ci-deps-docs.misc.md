@@ -1,0 +1,1 @@
+Pin `zig-common` to `v0.14.1`, upgrade `pypa/cibuildwheel` to `4.3.5` (dropping the removed `enable = ["cpython-freethreading"]` setting from `pyproject.toml`), install the prebuilt SHA-256-verified `eb-stack 0.10.0` release binary in the `pinned-ledger` composite action, and refresh `docs/orgmode/howto/install.org` examples to `v3.1.0`.
