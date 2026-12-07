@@ -94,17 +94,17 @@ jobs:
           cp out/bin/eb-staged-rebuild "dist/eb-staged-rebuild-${GITHUB_REF_NAME#v}-${{ matrix.arch }}-linux-musl"
           cp -r out/share dist/share
           ls -1 dist/share/completions dist/share/man
-      # The manylinux2014 images build one cp311-abi3 wheel and one wheel for
-      # each of cp313t and cp314t; auditwheel repair tags them manylinux. The
+      # The manylinux2014 images build one cp311-abi3 wheel and one cp314t
+      # wheel; auditwheel repair tags them manylinux. The
       # static binary built above rides along as package data.
       - name: wheels that carry the binary
-        uses: pypa/cibuildwheel@8d2b08b68458a16aeb24b64e68a09ab1c8e82084 # v3.4.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           output-dir: dist
       - name: check the wheels
         run: |
           python -m pip install --quiet auditwheel
-          test "$(ls dist/*.whl | wc -l)" -eq 3
+          test "$(ls dist/*.whl | wc -l)" -eq 2
           for wheel in dist/*.whl; do
             python tools/check_wheel.py "$wheel"
             auditwheel show "$wheel"

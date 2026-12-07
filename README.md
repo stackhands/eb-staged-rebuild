@@ -43,7 +43,7 @@ eb-staged-rebuild --version
 
 `gh attestation verify FILE --repo stackhands/eb-staged-rebuild` checks the build provenance. To build it yourself, Zig 0.17.1: `zig build -Drelease=true`.
 
-The Python package, Python 3.11 or newer, no third-party dependencies. The release has wheels for x86_64 and aarch64 Linux (glibc 2.17 or newer): `cp311-abi3` for every CPython from 3.11 with the GIL, and `cp313t` and `cp314t` for the free-threaded builds, which install no abi3 wheel. `pip` picks the one that fits. The extension uses only the stable ABI on a GIL CPython and declares free-threading support on the others. Installing from a clone compiles the extension, so it needs a C compiler and the Python headers; the build runs `zig build -Drelease=true`, and `EB_STAGED_REBUILD_BINARY=/path/to/eb-staged-rebuild` bundles a binary already built instead:
+The Python package, Python 3.11 or newer, no third-party dependencies. The release has wheels for x86_64 and aarch64 Linux (glibc 2.17 or newer): `cp311-abi3` for every CPython from 3.11 with the GIL, and `cp314t` for the free-threaded build, which installs no abi3 wheel. `pip` picks the one that fits. The extension uses only the stable ABI on a GIL CPython and declares free-threading support on the others. Installing from a clone compiles the extension, so it needs a C compiler and the Python headers; the build runs `zig build -Drelease=true`, and `EB_STAGED_REBUILD_BINARY=/path/to/eb-staged-rebuild` bundles a binary already built instead:
 
 ```bash
 python3 -m pip install .

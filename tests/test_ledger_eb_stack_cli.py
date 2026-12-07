@@ -5,8 +5,8 @@ TOOL_BIN names: the run is killed with SIGKILL after its first append returned
 and before the receipt was saved (EB_STAGED_REBUILD_PAUSE_AT="ledger.acked:*"),
 then resumed twice and rolled back twice. A run that ``run --verify`` refuses is
 then published with ``resume --force``, and its records carry ``build.verify``.
-Set ``EB_STACK_BIN`` to the executable built from eb-stack 0.6.2 (tag
-``v0.6.2``, 416a68f). Skipped unless EB_STACK_BIN is set. The filesystem under
+Set ``EB_STACK_BIN`` to the executable from eb-stack 0.10.0 (tag
+``v0.10.0``). Skipped unless EB_STACK_BIN is set. The filesystem under
 test is whatever the temporary directory uses; this is not a General Parallel
 File System acceptance test.
 
