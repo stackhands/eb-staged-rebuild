@@ -280,14 +280,19 @@ int main(int argc, char **argv) {
         if (!logf) return 1;
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return 1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 1;
+    }
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL) < 0) return 1;
     if (ptrace(PTRACE_SYSCALL, pid, 0, 0) < 0) return 1;
     int entering = 1;
     regs_t entry;
 
     for (;;) {
-        if (waitpid(pid, &status, 0) < 0) return errno == ECHILD ? 0 : 1;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno == EINTR) continue;
+            return errno == ECHILD ? 0 : 1;
+        }
         if (WIFEXITED(status)) return WEXITSTATUS(status);
         if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
         if (!WIFSTOPPED(status)) continue;
@@ -340,10 +345,14 @@ int main(int argc, char **argv) {
                 if (p) remember((int)REG_RET(&regs), p);
             }
             if ((nr == N_DUP2 || nr == SYS_dup3) && (long)REG_RET(&regs) >= 0) {
-                const char *p = path_of((int)REG_A0(&entry));
-                if (p) remember((int)REG_A1(&entry), p);
+                int src_fd = (int)REG_A0(&entry);
+                int dst_fd = (int)REG_A1(&entry);
+                if (dst_fd != src_fd) {
+                    const char *p = path_of(src_fd);
+                    if (p) remember(dst_fd, p);
+                }
             }
-            if (poisoned || is_open(nr) || nr == SYS_dup || nr == N_DUP2 || nr == SYS_dup3)
+            if (poisoned)
                 if (set_regs(pid, &regs) < 0) return 1;
             entering = 1;
         }

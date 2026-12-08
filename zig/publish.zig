@@ -375,7 +375,13 @@ fn outboxPath(a: Allocator, run_dir: []const u8) []const u8 {
 /// intervention.
 pub fn load(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!Py {
     const path = outboxPath(a, run_dir);
-    if (fsx.statAt(fsx.cwd, path, false)) |_| {} else |_| return .{ .dict = try a.dupe(Py.Entry, &.{ .{ .key = "schema", .value = .{ .int = 1 } }, .{ .key = "events", .value = .{ .list = &.{} } } }) };
+    if (fsx.statAt(fsx.cwd, path, false)) |_| {} else |err| switch (err) {
+        error.NotFound => return .{ .dict = try a.dupe(Py.Entry, &.{ .{ .key = "schema", .value = .{ .int = 1 } }, .{ .key = "events", .value = .{ .list = &.{} } } }) },
+        else => {
+            why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+            return error.NeedsIntervention;
+        },
+    }
     const f = pathwalk.openFile(path, true) catch |err| {
         why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
         return error.NeedsIntervention;
@@ -517,7 +523,9 @@ pub var ledger_pgid = std.atomic.Value(i32).init(0);
 /// member has exited. A writer that left the group gets EPIPE. A program
 /// that cannot be executed is "cannot start", as Popen's OSError.
 fn bounded(a: Allocator, envp: common.proc.Envp, argv: []const []const u8, config: Py) error{ Publisher, OutOfMemory }!Bounded {
-    const ms: u32 = @intFromFloat(@min(timeoutSeconds(config) * 1000, 4.0e9));
+    const secs = timeoutSeconds(config);
+    const ms_raw: u32 = @intFromFloat(@min(@max(secs, 0) * 1000, 4.0e9));
+    const ms: u32 = if (secs > 0 and ms_raw == 0) 1 else ms_raw;
     const r = common.proc.run(a, argv[0], argv, envp, .{
         .stdout_limit = output_limit,
         .stdout_overflow = .truncate,

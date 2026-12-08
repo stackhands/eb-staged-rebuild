@@ -35,12 +35,13 @@ fn readlink(a: Allocator, path: []const u8) ![]const u8 {
 }
 
 fn sha256File(a: Allocator, path: []const u8) ![]const u8 {
-    const fd = try sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true }, 0);
-    defer sys.close(fd);
+    const f = try pathwalk.openFile(path, false);
+    defer sys.close(f.fd);
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf: [1024 * 1024]u8 = undefined;
+    const buf = try a.alloc(u8, 64 * 1024);
+    defer a.free(buf);
     while (true) {
-        const n = try sys.read(fd, &buf);
+        const n = try sys.read(f.fd, buf);
         if (n == 0) break;
         h.update(buf[0..n]);
     }
@@ -82,8 +83,11 @@ fn walk(a: Allocator, root: []const u8, top: []const u8, rows: *std.ArrayList(Py
                 try rows.append(a, try row(a, rel, "symlink", st, try readlink(a, child)));
             } else if (st.isDir()) {
                 try subdirs.append(a, child);
-            } else {
+            } else if (st.isReg()) {
                 try rows.append(a, try row(a, rel, "file", st, try sha256File(a, child)));
+            } else {
+                // Never open FIFOs, sockets, or device nodes during snapshotting.
+                try rows.append(a, try row(a, rel, main_mod.lstatKind(child), st, ""));
             }
         }
         for (subdirs.items) |d| try stack.append(a, d);
