@@ -23,9 +23,36 @@ pub const openDirComponents = relocate.openDirComponents;
 pub const closeChecked = relocate.closeChecked;
 pub const fsyncCloseFd = relocate.fsyncCloseFd;
 
+/// The test artifact fails this unlink when EB_STAGED_REBUILD_FAIL_AT names
+/// `prefix.ready.unlink`. A release build drops the check, so the env var
+/// is not in that binary.
+fn injectedReadyUnlink() bool {
+    if (comptime !atomic.replaceable) return false;
+    const fd = sys.openat(fsx.cwd, "/proc/self/environ", .{ .ACCMODE = .RDONLY }, 0) catch return false;
+    defer sys.close(fd);
+    var buf: [1 << 16]u8 = undefined;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = sys.read(fd, buf[got..]) catch break;
+        if (n == 0) break;
+        got += n;
+    }
+    const key = "EB_STAGED_REBUILD_FAIL_AT=";
+    var it = std.mem.splitScalar(u8, buf[0..got], 0);
+    while (it.next()) |entry| {
+        if (!std.mem.startsWith(u8, entry, key)) continue;
+        var names = std.mem.splitScalar(u8, entry[key.len..], ',');
+        while (names.next()) |name| {
+            if (std.mem.eql(u8, name, "prefix.ready.unlink")) return true;
+        }
+    }
+    return false;
+}
+
 const default_opts: relocate.Options = .{
     .mode = .cstring_in_place,
     .skip_names = &.{".eb-staged-rebuild-complete"},
+    .fail_ready_unlink = if (atomic.replaceable) injectedReadyUnlink else null,
 };
 
 fn rewriteBinary(a: Allocator, data: []const u8, old: []const u8, new: []const u8, path: []const u8, why: *[]const u8) Error![]u8 {
