@@ -1,18 +1,35 @@
 name: pinned ledger CLI
-description: Build the eb-stack 0.7.0 ledger CLI the ledger tests run against.
+description: Install the pinned eb-stack 0.10.0 release binary the ledger tests run against.
 runs:
   using: composite
   steps:
-    - name: build ledger CLI
+    - name: install ledger CLI
       shell: bash
       run: |
         set -euo pipefail
-        ledger_source="$RUNNER_TEMP/eb-stack-defb6ae"
-        archive="$RUNNER_TEMP/eb-stack-defb6ae.tar.gz"
-        curl -fsSL --retry 3 --connect-timeout 15 https://codeload.github.com/stackhands/eb-stack/tar.gz/defb6ae742ef9a56c23aa12280745423c8d46b9a -o "$archive"
-        printf '%s  %s\n' 002f37ce87cf63115709035b84203a3f0d8fd6d79d031476bfb23e3af01bc730 "$archive" | sha256sum --check -
-        mkdir "$ledger_source"
-        tar -xzf "$archive" --strip-components=1 -C "$ledger_source"
-        rustup toolchain install 1.90.0 --profile minimal
-        cargo +1.90.0 build --manifest-path "$ledger_source/Cargo.toml" --locked --release --bin eb-stack
-        printf 'EB_STACK_BIN=%s\n' "$ledger_source/target/release/eb-stack" >> "$GITHUB_ENV"
+        case "$(uname -m)" in
+          x86_64)
+            archive=eb_stack-x86_64-unknown-linux-musl.tar.xz
+            sha256=79a2d38c570a2950f160a541b75be6519d6bbeef00c348b716deb331ba7d65c7
+            ;;
+          aarch64)
+            archive=eb_stack-aarch64-unknown-linux-gnu.tar.xz
+            sha256=89499384340bf85ded44721cdbaf88e7ebf250f703d1026d2ce5eedef169920f
+            ;;
+          *)
+            echo "unsupported architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+        esac
+        install_dir="$RUNNER_TEMP/eb-stack-0.10.0"
+        rm -rf "$install_dir"
+        mkdir -p "$install_dir"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 \
+          "https://github.com/stackhands/eb-stack/releases/download/v0.10.0/$archive" \
+          -o "$install_dir/$archive"
+        printf '%s  %s\n' "$sha256" "$install_dir/$archive" | sha256sum --check -
+        tar -xJf "$install_dir/$archive" -C "$install_dir"
+        rm -f "$install_dir/$archive"
+        bin="$install_dir/${archive%.tar.xz}/eb-stack"
+        "$bin" --version | grep -Fx "eb-stack 0.10.0"
+        printf 'EB_STACK_BIN=%s\n' "$bin" >> "$GITHUB_ENV"

@@ -1,0 +1,47 @@
+#+TITLE: Why eb-staged-rebuild over stock EasyBuild and CVMFS
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Why eb-staged-rebuild over stock EasyBuild and CVMFS
+
+EasyBuild installs a package into =software/NAME/VERSION= and writes a module file pointing to that directory.
+Rebuilding that package in place while compute jobs read it is where stock EasyBuild stops and ~eb-staged-rebuild~ begins.
+
+** When stock EasyBuild or CVMFS is enough
+
+You do not need ~eb-staged-rebuild~ in two common cases:
+
+- *Your software lives on CernVM-FS (such as EESSI).* CernVM-FS publishes an entire transaction atomically, so readers never see a half-written directory. EESSI's rebuild hook (=eb_hooks.py=, =pre_fetch_hook_remove_install_dir_for_rebuilds=) removes an existing install early only when =EESSI_FORCE_EARLY_REMOVAL_OF_INSTALL_DIR= is set for CVMFS targets.
+- *You are installing a new version or rebuilding during a full maintenance window.* If no running job or dependent binary references =software/NAME/VERSION=, plain =eb --rebuild= is sufficient.
+
+** Where stock EasyBuild breaks on NFS, Lustre, and GPFS
+
+On a shared POSIX filesystem that compute jobs read continuously, there is no repository publish transaction.
+Rebuilding a module to fix a miscompile, patch a CVE, or repair a corrupted library exposes five failure modes with stock flags.
+
+| Problem | Stock EasyBuild (=--rebuild=, =--force=, =--bwrap=) | ~eb-staged-rebuild~ |
+|---------+-----------------------------------------------------+---------------------|
+| Live directory during build | =eb --rebuild= and =--force= empty =software/NAME/VERSION= before sanity checks run; running jobs fail on the next open call | Builds into =<state-root>/generations/<run-id>=; the live directory stays untouched until the new tree is complete |
+| Failed rebuild mid-flight | A build failure leaves the live path partial or empty with nothing to roll back to | If =eb= exits nonzero, the sanity artifact is missing, or verification fails, nothing live changes |
+| Moving a =--bwrap= tree into place | =eb --bwrap= builds at a temporary path and writes =bwrap_info.json=, but moving the finished tree into production is left to custom caller scripts | Drives =--bwrap= (or =installpath= / =userns= where bubblewrap is unavailable), verifies the tree, and swaps live names automatically |
+| Atomic directory replacement | Manual =mv old bak && mv new old= opens a window where neither name exists and breaks if the second rename fails | Uses =renameat2(RENAME_EXCHANGE)= on supporting filesystems, or a three-rename sequence that restores both names on failure |
+| Running jobs with open files, rollback, and audit | Old binaries vanish when unlinked; no built-in rollback, crash recovery, or signed provenance | Keeps the prior tree at =.<version>.<run-id>= through a grace period, supports =rollback= and journal =recover=, and records swaps in an =eb-stack= [[https://stackhands.github.io/rfc9162/][rfc9162]] ledger |
+
+** Why three isolation backends exist
+
+~--backend auto~ prefers =bwrap= because EasyBuild builds against the real final path bound over the generation directory, avoiding post-build path rewriting.
+Where unprivileged user namespaces or bubblewrap are unavailable on build nodes, =installpath= and =userns= keep EasyBuild off the live tree and rewrite embedded generation paths back to the stable path before the swap ([[file:isolation.org][How a build is kept off the live tree]]).
+
+** How ~eb-staged-rebuild~ fits in stackhands
+
+- [[https://stackhands.github.io/eb-pipeline/][eb-pipeline]] calls ~eb-staged-rebuild run~ automatically for build-list entries that rebuild a live installation.
+- [[https://eb-stack.rgoswami.me/][eb-stack]] provides =eb-stack ledger append=, which ~run~, ~retire~, and ~rollback~ call when =--ledger-config= is set.
+- [[site:zig-common:index][zig-common]] provides the descriptor-checked file operations, ACL-preserving atomic writes, and process-group deadlines inside the static Zig binary.
+
+** See also
+
+- [[file:../tutorials/first-staged-rebuild.org][Rebuild an installation and put the old one back]] for a five-minute hands-on walkthrough with no EasyBuild required.
+- [[file:staging.org][Why a rebuild is staged and swapped in]] for the full generation lifecycle and swap diagram.
+- [[file:publication.org][How a generation becomes the live installation]] for the exact filesystem rename and module replacement sequence.
+- [[file:../howto/rebuild.org][Rebuild an installation]] and [[file:../howto/roll-back.org][Roll back a publication]] for production recipes.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for the end-to-end comparison across every ~stackhands~ tool.

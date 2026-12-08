@@ -4,24 +4,107 @@
 
 * eb-staged-rebuild
 
-eb-staged-rebuild rebuilds software that EasyBuild has installed already, without taking the installation away from the jobs that use it.
-EasyBuild's =--rebuild= empties the installation directory before the new build has passed its checks, so for the length of the build the path holds a partial installation, or none.
-eb-staged-rebuild has EasyBuild install into a separate tree instead, and once that tree is complete it exchanges the two directories and then replaces the module file.
-On a filesystem that exchanges two directories in one call, such as ext4, the path names a complete installation throughout.
-The previous tree stays on disk under a hidden name until its grace period is over, and a rollback brings it back.
-Each run keeps a journal, so a build that failed or a machine that went down leaves a run to finish or to undo.
-It can also record every publication in a signed eb-stack ledger.
-The tool is a static Zig binary. A thin Python package carries it for =pip=, starts it for =python3 -m eb_staged_rebuild=, and adds the EasyBuild site hook file and a checksum list for a copied install.
+#+begin_export rst
+.. raw:: html
 
-New here?
-[[file:tutorials/first-staged-rebuild.org][Rebuild an installation and put the old one back]] rebuilds a stand-in installation in your home directory, without EasyBuild, and ends with the old installation back in place.
+   <div class="sh-hero">
+     <div class="sh-hero-brand">
+       <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
+       <div>
+         <p class="sh-hero-name">eb-staged-rebuild</p>
+         <p class="sh-hero-sub">Zero-downtime EasyBuild rebuilds on shared filesystems</p>
+       </div>
+     </div>
+     <p class="sh-hero-tagline">Build a replacement EasyBuild installation in a versioned generation directory, verify it off the live path, and exchange it into production with <code>renameat2(RENAME_EXCHANGE)</code> while keeping the prior tree on disk for running jobs and instant rollback.</p>
+     <div class="sh-hero-pills">
+       <span>Static Zig binary</span>
+       <span>Thin Python wheel</span>
+       <span>bwrap · installpath · userns</span>
+       <span>Journaled recovery</span>
+       <span>RFC 9162 ledger hook</span>
+     </div>
+     <p class="sh-hero-flow">live install  ->  generations/&lt;run-id&gt; build + verify  ->  renameat2 swap  ->  .&lt;version&gt;.&lt;run-id&gt; grace period</p>
+   </div>
+#+end_export
 
-| You want to                       | Read                                       |
-|-----------------------------------+--------------------------------------------|
-| learn by doing, start to finish   | [[file:tutorials/index.org][Tutorials]]    |
-| get one task done                 | [[file:howto/index.org][How-to guides]]    |
-| understand why it works this way  | [[file:explanation/index.org][Explanation]] |
-| look up a command, file or API    | [[file:reference/index.org][Reference]]    |
+eb-staged-rebuild rebuilds an existing EasyBuild installation without taking it away from running jobs.
+It drives EasyBuild into a separate generation directory, verifies the completed tree, exchanges the directory names in place, replaces the module file atomically, and retains the previous tree under a hidden name until its grace period ends.
+Each run writes a journal for crash recovery and can append every publication and retirement to a signed =eb-stack= ledger.
+
+#+begin_src bash
+eb-staged-rebuild run --state-root /var/lib/eb-staged Example-1.0-GCCcore-15.2.0.eb
+eb-staged-rebuild rollback --state-root /var/lib/eb-staged <run-id>
+#+end_src
+
+** Why eb-staged-rebuild over stock EasyBuild and CVMFS
+
+On EESSI's CernVM-FS repositories, the publish transaction already swaps trees atomically.
+On a site stack stored on NFS, Lustre, or GPFS, stock EasyBuild has no transaction.
+
+| Scenario | Stock EasyBuild (=--rebuild=, =--force=, =--bwrap=) | ~eb-staged-rebuild~ |
+|----------+-----------------------------------------------------+---------------------|
+| Live tree while building | Empties =software/NAME/VERSION= before sanity checks pass | Builds inside =<state-root>/generations/<run-id>=; live path stays intact |
+| Failed build mid-flight | Leaves live directory empty or partial | Aborts cleanly; nothing live changes |
+| Moving a =--bwrap= build | Leaves tree placement and module updates to custom scripts | Runs =--bwrap= (or =installpath= / =userns=), verifies, and swaps automatically |
+| Directory swap | Two-step =mv= leaves a gap where the path does not exist | Uses =renameat2(RENAME_EXCHANGE)= or a self-healing three-rename sequence |
+| Rollback, crash recovery, and audit | None built in | Keeps =.<version>.<run-id>= through a grace period, recovers from journal, logs to =eb-stack ledger= |
+
+Read [[file:explanation/vs-stock-easybuild.org][Why eb-staged-rebuild over stock EasyBuild and CVMFS]] for the full boundary analysis and when stock EasyBuild is enough.
+
+** Choose where to start
+
+| Need | Read |
+|------+------|
+| Try a complete rebuild and rollback in five minutes (no EasyBuild needed) | [[file:tutorials/first-staged-rebuild.org][First staged rebuild]] |
+| Install the static Zig binary or Python wheel | [[file:howto/install.org][Install eb-staged-rebuild]] |
+| Rebuild a live production module, verify it, or roll it back | [[file:howto/rebuild.org][Rebuild]], [[file:howto/verify-a-stage.org][Verify a stage]], [[file:howto/roll-back.org][Roll back]] |
+| Recover an interrupted run or garbage-collect old trees | [[file:howto/recover.org][Recover]], [[file:howto/remove-old-trees.org][Remove old trees]] |
+| Record publications in an RFC 9162 ledger or export Prometheus metrics | [[file:howto/record-in-a-ledger.org][Record in a ledger]], [[file:howto/export-metrics.org][Export metrics]] |
+| Look up CLI flags, JSON output, exit codes, or Zig/Python APIs | [[file:reference/cli.org][CLI]], [[file:reference/json-output.org][JSON output]], [[file:reference/api.org][API]] |
+
+** Documentation map
+
+These pages follow Diátaxis: tutorials for learning, how-to guides for specific tasks, explanation for design and trade-offs, and reference for exact commands, files, and APIs.
+
+#+begin_export rst
+.. grid:: 1 1 2 2
+   :gutter: 2
+
+   .. grid-item-card:: Tutorials
+      :link: tutorials/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Learn by doing.** Run a stand-in staged rebuild and rollback in your home directory without touching a cluster.
+
+   .. grid-item-card:: How-to guides
+      :link: howto/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Solve one task.** Recipes for installation, rebuilding, verification, rollback, recovery, permissions, site hooks, and ledgers.
+
+   .. grid-item-card:: Explanation
+      :link: explanation/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Understand the model.** Compare against stock EasyBuild and CVMFS, inspect isolation backends, atomic publication, locking, and journals.
+
+   .. grid-item-card:: Reference
+      :link: reference/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Look up exact contracts.** CLI subcommands, configuration keys, environment variables, exit statuses, JSON schemas, and Zig/Python APIs.
+#+end_export
+
+** How eb-staged-rebuild fits in stackhands
+
+- [[https://stackhands.github.io/eb-pipeline/][eb-pipeline]] invokes ~eb-staged-rebuild run~ automatically for rebuild lines in a site build list.
+- [[https://eb-stack.rgoswami.me/][eb-stack]] maintains the append-only [[https://stackhands.github.io/rfc9162/][rfc9162]] ledger that =--ledger-config= appends to.
+- [[site:zig-common:index][zig-common]] provides the descriptor-checked filesystem and process primitives inside the binary.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] covers the full ~stackhands~ workflow alongside EasyBuild and EESSI.
 
 #+begin_export rst
 .. toctree::

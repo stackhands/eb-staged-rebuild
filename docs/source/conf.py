@@ -92,6 +92,13 @@ if PYTHON_PACKAGES:
         "imported-members",
     ]
     autoapi_ignore = ["*/tests/*", "*/test_*.py", "*/conftest.py"]
+    extensions.append("sphinx.ext.napoleon")
+    napoleon_numpy_docstring = True
+    napoleon_google_docstring = False
+    napoleon_preprocess_types = True
+    napoleon_type_aliases = {
+        "optional": ":term:`optional`",
+    }
 
 # Rust: sphinx-rustdocgen reads each crate listed here (crate name: its
 # directory) into reference/api/rust/<crate>/, for sphinxcontrib-rust.
@@ -172,6 +179,11 @@ html_theme_options = {
             "title": "stackhands",
             "children": [
                 {
+                    "title": "Stack guide (supersurf)",
+                    "url": "https://supersurf.rgoswami.me/",
+                    "summary": "Hands-on HPC guide and side-by-side comparison of stackhands against stock EasyBuild, EESSI and Slurm",
+                },
+                {
                     "title": "eb-stack",
                     "url": "https://eb-stack.rgoswami.me/",
                     "summary": "Turn conda-forge, Spack, PyPI, CRAN and Cargo recipes into easyconfigs; solve, shard and plan an EasyBuild build list",
@@ -205,6 +217,11 @@ html_theme_options = {
                     "title": "zig-common",
                     "url": "https://stackhands.github.io/zig-common/",
                     "summary": "The shared Zig library under the Zig tools: system calls, checked files, child processes",
+                },
+                {
+                    "title": "easybuild-workflow-template",
+                    "url": "https://stackhands.github.io/easybuild-workflow-template/",
+                    "summary": "Content-addressed Snakemake workflow template for reproducible EasyBuild user prefixes on EESSI",
                 },
             ],
         },

@@ -30,7 +30,7 @@ Release archives carry the bash and zsh completion scripts and the man page that
 
 Linux only. The `eb-staged-rebuild` command is one static Zig binary. The Python package `eb_staged_rebuild` is a thin layer over it: the wheel carries the binary, and `python3 -m eb_staged_rebuild` and the `eb-staged-rebuild` console script replace the Python process with it through `eb_staged_rebuild._launch`, a small C extension that calls `execv(2)`, so there is one implementation of every command. The package also holds the two Python-only parts: `eb_staged_rebuild.site_hooks`, the EasyBuild hook file ([how-to](https://stackhands.github.io/eb-staged-rebuild/howto/add-a-site-hook.html)), and `eb_staged_rebuild.ship`, the checksum list for a copied install, run as `python3 -m eb_staged_rebuild.ship` ([how-to](https://stackhands.github.io/eb-staged-rebuild/howto/check-a-copied-install.html)). Neither is a subcommand of the binary.
 
-The static binary, one file per architecture, from the [latest release](https://github.com/stackhands/eb-staged-rebuild/releases/latest) (v2.0.1):
+The static binary, one file per architecture, from the [latest release](https://github.com/stackhands/eb-staged-rebuild/releases/latest) (v3.1.0):
 
 ```bash
 v=3.1.0 arch=x86_64   # or aarch64
@@ -43,7 +43,7 @@ eb-staged-rebuild --version
 
 `gh attestation verify FILE --repo stackhands/eb-staged-rebuild` checks the build provenance. To build it yourself, Zig 0.17.1: `zig build -Drelease=true`.
 
-The Python package, Python 3.11 or newer, no third-party dependencies. The release has wheels for x86_64 and aarch64 Linux (glibc 2.17 or newer): `cp311-abi3` for every CPython from 3.11 with the GIL, and `cp313t` and `cp314t` for the free-threaded builds, which install no abi3 wheel. `pip` picks the one that fits. The extension uses only the stable ABI on a GIL CPython and declares free-threading support on the others. Installing from a clone compiles the extension, so it needs a C compiler and the Python headers; the build runs `zig build -Drelease=true`, and `EB_STAGED_REBUILD_BINARY=/path/to/eb-staged-rebuild` bundles a binary already built instead:
+The Python package, Python 3.11 or newer, no third-party dependencies. The release has wheels for x86_64 and aarch64 Linux (glibc 2.17 or newer): `cp311-abi3` for every CPython from 3.11 with the GIL, and `cp314t` for the free-threaded build, which installs no abi3 wheel. `pip` picks the one that fits. The extension uses only the stable ABI on a GIL CPython and declares free-threading support on the others. Installing from a clone compiles the extension, so it needs a C compiler and the Python headers; the build runs `zig build -Drelease=true`, and `EB_STAGED_REBUILD_BINARY=/path/to/eb-staged-rebuild` bundles a binary already built instead:
 
 ```bash
 python3 -m pip install .
@@ -77,7 +77,7 @@ MIT, see [LICENSE](LICENSE). Author: Rohit Goswami &lt;rgoswami@ieee.org&gt;.
 <!-- stackhands:begin -->
 ## Part of stackhands
 
-eb-staged-rebuild is one of the [stackhands](https://github.com/stackhands) tools for building, installing and maintaining an HPC software stack with EasyBuild on top of EESSI.
+eb-staged-rebuild is one of the [stackhands](https://github.com/stackhands) tools for building, installing and maintaining an HPC software stack with EasyBuild on top of EESSI. See [supersurf.rgoswami.me](https://supersurf.rgoswami.me/) for the full stack walkthrough and comparison with stock EasyBuild, EESSI and Slurm.
 
 | Tool | Job | Docs |
 |---|---|---|
@@ -89,4 +89,5 @@ eb-staged-rebuild is one of the [stackhands](https://github.com/stackhands) tool
 | [eb-pipeline](https://github.com/stackhands/eb-pipeline) | Drive a site's EasyBuild builds from one site file, through eb-stack, eb-staged-rebuild and eb-keep-logs | [docs](https://stackhands.github.io/eb-pipeline/) |
 | [rfc9162](https://github.com/stackhands/rfc9162) | Append-only Merkle logs hashed as RFC 9162, with tiled storage and signed checkpoints | [docs](https://stackhands.github.io/rfc9162/) |
 | [zig-common](https://github.com/stackhands/zig-common) | The shared Zig library under the Zig tools: system calls, checked files, child processes | [docs](https://stackhands.github.io/zig-common/) |
+| [easybuild-workflow-template](https://github.com/stackhands/easybuild-workflow-template) | Content-addressed Snakemake workflow template for reproducible EasyBuild user prefixes on EESSI | [docs](https://stackhands.github.io/easybuild-workflow-template/) |
 <!-- stackhands:end -->
