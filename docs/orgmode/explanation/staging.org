@@ -36,7 +36,7 @@ A complete tree can still be one that jobs cannot use, so with =--verify=, befor
 
 The new tree is published under the name the old one had, =software/NAME/VERSION=, so that every path that names the installation stays right: the module file, the RPATH of the packages built against it, and the paths in its own files.
 The module file the run publishes is the one EasyBuild wrote for the generation, with its =root= set to that stable path.
-With the =installpath= and =userns= backends, EasyBuild also wrote the generation's path into RPATH entries, scripts and other files of the tree; before the exchange, the run replaces it with the stable path in each file.
+With the =installpath= and =userns= backends, EasyBuild also wrote the generation's path into RPATH entries, scripts and other files of the tree; before the exchange, the run replaces it with the stable path in each file through the shared =zig-common= relocation and directory-seal primitives (also used by [[site:eb-local:index][eb-local]] for cross-prefix =closure= import and promotion).
 In a binary the stable path has to fit in the room of the generation's: a C string is shortened in place, so the bytes after it stay where they are.
 With =bwrap= nothing needs changing, because EasyBuild saw the stable path inside the sandbox.
 

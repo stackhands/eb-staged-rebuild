@@ -103,7 +103,7 @@ These pages follow Diátaxis: tutorials for learning, how-to guides for specific
 
 - [[https://stackhands.github.io/eb-pipeline/][eb-pipeline]] invokes ~eb-staged-rebuild run~ automatically for rebuild lines in a site build list.
 - [[https://eb-stack.rgoswami.me/][eb-stack]] maintains the append-only [[https://stackhands.github.io/rfc9162/][rfc9162]] ledger that =--ledger-config= appends to.
-- [[site:zig-common:index][zig-common]] provides the descriptor-checked filesystem and process primitives inside the binary.
+- [[site:zig-common:index][zig-common]] provides the descriptor-checked filesystem, ELF inspection, directory-seal, prefix-relocation, atomic directory swap, and process primitives shared between ~eb-staged-rebuild~ and [[site:eb-local:index][eb-local]] (=eb-local closure=).
 - [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] covers the full ~stackhands~ workflow alongside EasyBuild and EESSI.
 
 #+begin_export rst
