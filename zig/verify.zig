@@ -61,13 +61,7 @@ fn tmpNameByte(c: u8) bool {
 
 /// The loader a shared object without PT_INTERP is loaded by, per e_machine.
 fn defaultLoader(machine: u16) ?[]const u8 {
-    return switch (machine) {
-        21 => "lib64/ld64.so.2",
-        62 => "lib64/ld-linux-x86-64.so.2",
-        183 => "lib/ld-linux-aarch64.so.1",
-        243 => "lib/ld-linux-riscv64-lp64d.so.1",
-        else => null,
-    };
+    return common.elf.defaultLoader(machine);
 }
 
 // ---- paths as posixpath gives them ---------------------------------------
@@ -184,8 +178,6 @@ pub const Elf = struct {
     runpath: ?[]const u8,
 };
 
-const ElfError = sys.Error || error{Failed};
-
 /// Up to `n` bytes at `off`; fewer at the end of the file.
 fn readAt(a: Allocator, fd: sys.fd_t, off: u64, n: u64, size: u64) sys.Error![]const u8 {
     if (off > std.math.maxInt(i64)) return error.InvalidArgument;
@@ -200,98 +192,19 @@ fn readAt(a: Allocator, fd: sys.fd_t, off: u64, n: u64, size: u64) sys.Error![]c
     return buf[0..got];
 }
 
-fn rd(comptime T: type, buf: []const u8, off: usize, little: bool) T {
-    return std.mem.readInt(T, buf[off..][0..@sizeOf(T)], if (little) .little else .big);
-}
-
-fn cstr(strings: []const u8, off: u64) error{Failed}![]const u8 {
-    if (off >= strings.len) return error.Failed;
-    const start: usize = @intCast(off);
-    const end = std.mem.findScalarPos(u8, strings, start, 0) orelse return error.Failed;
-    return strings[start..end];
-}
-
 /// The dynamic-linking entries of an ELF executable or shared object, or
-/// null.
+/// null. Delegated to `zig_common.elf`.
 pub fn readElf(a: Allocator, fd: sys.fd_t, size: u64) ?Elf {
-    return readElfOrFail(a, fd, size) catch null;
-}
-
-fn readElfOrFail(a: Allocator, fd: sys.fd_t, size: u64) ElfError!?Elf {
-    const head = try readAt(a, fd, 0, 64, size);
-    if (head.len < 52 or !std.mem.eql(u8, head[0..4], "\x7fELF") or (head[4] != 1 and head[4] != 2) or (head[5] != 1 and head[5] != 2)) return null;
-    const wide = head[4] == 2;
-    const little = head[5] == 1;
-    if (wide and head.len < 64) return null;
-    const kind = rd(u16, head, 16, little);
-    const machine = rd(u16, head, 18, little);
-    if (kind != 2 and kind != 3) return null;
-    const phoff: u64 = if (wide) rd(u64, head, 32, little) else rd(u32, head, 28, little);
-    const phsize: u64 = rd(u16, head, if (wide) 54 else 42, little);
-    const count: u64 = rd(u16, head, if (wide) 56 else 44, little);
-    if (phsize < @as(u64, if (wide) 56 else 32) or count == 0) return null;
-    const table = try readAt(a, fd, phoff, phsize * count, size);
-    if (table.len < phsize * count) return null;
-    const Load = struct { vaddr: u64, offset: u64, filesz: u64 };
-    var loads: std.ArrayList(Load) = .empty;
-    var dynamic: ?[2]u64 = null;
-    var interp_at: ?[2]u64 = null;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        const at: usize = @intCast(i * phsize);
-        const ptype = rd(u32, table, at, little);
-        const offset: u64 = if (wide) rd(u64, table, at + 8, little) else rd(u32, table, at + 4, little);
-        const vaddr: u64 = if (wide) rd(u64, table, at + 16, little) else rd(u32, table, at + 8, little);
-        const filesz: u64 = if (wide) rd(u64, table, at + 32, little) else rd(u32, table, at + 16, little);
-        switch (ptype) {
-            1 => loads.append(a, .{ .vaddr = vaddr, .offset = offset, .filesz = filesz }) catch oom(),
-            2 => dynamic = .{ offset, filesz },
-            3 => interp_at = .{ offset, filesz },
-            else => {},
-        }
-    }
-    const dyn = dynamic orelse return null;
-    const entries = try readAt(a, fd, dyn[0], @min(dyn[1], 1 << 20), size);
-    const step: usize = if (wide) 16 else 8;
-    var needed: std.ArrayList(u64) = .empty;
-    var strtab: ?u64 = null;
-    var strsz: ?u64 = null;
-    var rpath: ?u64 = null;
-    var runpath: ?u64 = null;
-    var k: usize = 0;
-    while (k < entries.len / step) : (k += 1) {
-        const tag: i64 = if (wide) rd(i64, entries, k * step, little) else rd(i32, entries, k * step, little);
-        const value: u64 = if (wide) rd(u64, entries, k * step + 8, little) else rd(u32, entries, k * step + 4, little);
-        switch (tag) {
-            0 => break,
-            1 => needed.append(a, value) catch oom(),
-            5 => strtab = value,
-            10 => strsz = value,
-            15 => rpath = value,
-            29 => runpath = value,
-            else => {},
-        }
-    }
-    if (strtab == null or strsz == null) return null;
-    var base: ?u64 = null;
-    for (loads.items) |l| if (l.vaddr <= strtab.? and strtab.? - l.vaddr < l.filesz) {
-        base = std.math.add(u64, strtab.? - l.vaddr, l.offset) catch return error.Failed;
-        break;
-    };
-    const strings = try readAt(a, fd, base orelse return null, @min(strsz.?, 16 << 20), size);
-    var interp: []const u8 = "";
-    if (interp_at) |p| {
-        const raw = try readAt(a, fd, p[0], @min(p[1], 4096), size);
-        interp = raw[0 .. std.mem.findScalar(u8, raw, 0) orelse raw.len];
-    }
-    const names = a.alloc([]const u8, needed.items.len) catch oom();
-    for (needed.items, 0..) |off, n| names[n] = try cstr(strings, off);
+    _ = size;
+    const info = common.elf.parseFd(a, fd) catch return null;
+    if (info.kind != 2 and info.kind != 3) return null;
+    if (info.dynstr_file_offset == null) return null;
     return .{
-        .machine = machine,
-        .interp = interp,
-        .needed = names,
-        .rpath = if (rpath) |off| try cstr(strings, off) else null,
-        .runpath = if (runpath) |off| try cstr(strings, off) else null,
+        .machine = info.machine,
+        .interp = info.interp orelse "",
+        .needed = info.needed,
+        .rpath = info.rpath,
+        .runpath = info.runpath,
     };
 }
 
