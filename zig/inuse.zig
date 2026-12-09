@@ -46,12 +46,14 @@ fn unescape(a: Allocator, field: []const u8) []const u8 {
     while (i < field.len) {
         if (field[i] == '\\' and i + 3 < field.len and octal(field[i + 1]) and octal(field[i + 2]) and octal(field[i + 3])) {
             const value = (@as(u16, field[i + 1] - '0') << 6) | (@as(u16, field[i + 2] - '0') << 3) | (field[i + 3] - '0');
-            out.append(a, @truncate(value)) catch oom();
-            i += 4;
-        } else {
-            out.append(a, field[i]) catch oom();
-            i += 1;
+            if (value <= 0xff) {
+                out.append(a, @intCast(value)) catch oom();
+                i += 4;
+                continue;
+            }
         }
+        out.append(a, field[i]) catch oom();
+        i += 1;
     }
     return out.items;
 }

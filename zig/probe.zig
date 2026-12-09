@@ -706,6 +706,13 @@ pub fn sandboxMain(a: Allocator, env: Env, args: []const []const u8) u8 {
             cli.err(prefix ++ "{t}\n", .{err});
             return sandbox_setup_exit;
         };
+        defer {
+            var zroot: [sys.path_max:0]u8 = undefined;
+            if (sys.z(&zroot, root)) |zr| {
+                _ = linux.umount2(zr.ptr, 0);
+            } else |_| {}
+            fsx.deleteTree(a, fsx.cwd, root) catch {};
+        }
         if (protect(a, root)) |msg| {
             cli.err(prefix ++ "{s}\n", .{msg});
             return sandbox_setup_exit;

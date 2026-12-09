@@ -214,9 +214,10 @@ fn reachStep(ctx: ?*anyopaque, step: []const u8) void {
     const prefix = token.len > 0 and token[token.len - 1] == '*';
     if (!(std.mem.eql(u8, token, step) or (prefix and std.mem.startsWith(u8, step, token[0 .. token.len - 1])))) return;
     if (c.env.get("EB_STAGED_REBUILD_PAUSE_READY")) |ready| if (ready.len > 0) {
-        if (sys.openat(fsx.cwd, ready, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644)) |fd| sys.close(fd) else |_| {}
+        if (sys.openat(fsx.cwd, ready, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, 0o644)) |fd| sys.close(fd) else |_| {}
     };
-    const secs = std.fmt.parseFloat(f64, c.env.get("EB_STAGED_REBUILD_PAUSE_SECONDS") orelse "30") catch 30;
+    const raw_secs = std.fmt.parseFloat(f64, c.env.get("EB_STAGED_REBUILD_PAUSE_SECONDS") orelse "30") catch 30;
+    const secs = if (std.math.isFinite(raw_secs) and raw_secs >= 0 and raw_secs <= 86_400) raw_secs else 30;
     var ts: linux.timespec = .{ .sec = @intFromFloat(@floor(secs)), .nsec = @intFromFloat((secs - @floor(secs)) * 1e9) };
     _ = linux.nanosleep(&ts, null);
 }
@@ -1113,7 +1114,7 @@ fn runGrace(j: Py, default: f64) f64 {
         .float => |f| f,
         else => return default,
     };
-    return if (hours >= 0) hours else default;
+    return if (std.math.isFinite(hours) and hours >= 0) hours else default;
 }
 
 fn metricsTreeRunId(c: *Ctx, path: []const u8) ?[]const u8 {
@@ -1228,7 +1229,7 @@ fn rollbackUnfinished(c: *Ctx, j: Py) bool {
         if (pyfmt.truthy(pyfmt.get(m, "retired_removed_at"))) continue;
         const retired = safeRetiredPath(c, m);
         if (!std.mem.eql(u8, main_mod.lstatKind(retired), "dir")) continue;
-        const fd = fsx.openDir(fsx.cwd, retired, false) catch continue;
+        const fd = pathwalk.openDir(retired, false) catch continue;
         defer sys.close(fd);
         const stamped = stampInDirectory(c, fd) orelse continue;
         if (std.mem.eql(u8, stamped, run_id)) return true;
