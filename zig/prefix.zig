@@ -104,7 +104,8 @@ test "a generation prefix becomes the stable prefix, and a tight binary is refus
     try binary.appendSlice(a, "/tmp/ex/state/generations/run1/software/demo/1/lib");
     try binary.appendSlice(a, "\x00next\x00");
     const shrunk = try rewriteBinary(a, binary.items, pair.old, pair.new, "libdemo.so", &why);
-    try std.testing.expect(std.mem.indexOf(u8, shrunk, "/tmp/ex/software/demo/1/lib") != null);
+    try std.testing.expectEqual(binary.items.len, shrunk.len);
+    try std.testing.expect(std.mem.indexOf(u8, try squeezeSlashes(a, shrunk), "/tmp/ex/software/demo/1/lib") != null);
     try std.testing.expect(std.mem.indexOf(u8, shrunk, "generations") == null);
     try std.testing.expect(std.mem.indexOf(u8, shrunk, "next") != null);
 
@@ -281,7 +282,18 @@ test "a rewritten tree keeps mode, holes, hard links and replaces a symlink by r
     var head: [64]u8 = undefined;
     const n = linux.read(sfd, &head, head.len);
     try std.testing.expect(linux.errno(n) == .SUCCESS);
-    try std.testing.expect(std.mem.startsWith(u8, head[0..n], "/stable/lib\x00"));
+    try std.testing.expect(std.mem.startsWith(u8, try squeezeSlashes(a, head[0..n]), "/stable/lib\x00"));
+}
+
+/// `bytes` with each run of `/` cut to one. A shortened path in a binary
+/// keeps its length with redundant slashes, which name the same path.
+fn squeezeSlashes(a: Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (bytes, 0..) |c, i| {
+        if (c == '/' and i > 0 and bytes[i - 1] == '/') continue;
+        try out.append(a, c);
+    }
+    return out.items;
 }
 
 test "collect crosses a deep tree under a tight descriptor limit" {
