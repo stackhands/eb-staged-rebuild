@@ -1378,6 +1378,7 @@ test {
     _ = @import("publish.zig");
     _ = @import("swap.zig");
     _ = @import("soname.zig");
+    _ = @import("abi.zig");
     _ = forward_mod;
     _ = @import("livecheck.zig");
     _ = @import("discover.zig");

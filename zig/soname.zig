@@ -7,6 +7,7 @@ const pathwalk = @import("pathwalk.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
+const Py = common.json.Py;
 const Allocator = std.mem.Allocator;
 
 const pt_load = 1;
@@ -48,7 +49,7 @@ const Class = struct {
     }
 };
 
-fn readAt(fd: sys.fd_t, buf: []u8, off: u64) bool {
+pub fn readAt(fd: sys.fd_t, buf: []u8, off: u64) bool {
     if (off > std.math.maxInt(i64)) return false;
     var done: usize = 0;
     while (done < buf.len) {
@@ -235,6 +236,13 @@ pub fn digests(a: Allocator, tree: []const u8) Allocator.Error![]const Digest {
         }
     }.lt);
     return found.items;
+}
+
+/// The digests as a JSON object from library name to SHA-256.
+pub fn digestsPy(a: Allocator, libs: []const Digest) Allocator.Error!Py {
+    const out = try a.alloc(Py.Entry, libs.len);
+    for (libs, out) |l, *slot| slot.* = .{ .key = l.name, .value = Py.s(l.sha256) };
+    return .{ .dict = out };
 }
 
 /// The names in `want` that `have` lacks, in the order of `want`.
