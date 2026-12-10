@@ -153,6 +153,1196 @@
    ]
   ]
  },
+ "forward adopt: killed at forward.link": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.module.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.module.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.module.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.prepare:all/demo/1.lua.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.prepare:all/demo/1.lua.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.prepare:all/demo/1.lua.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at forward.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.complete.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.complete.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.complete.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.created.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.created.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.created.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.publishing.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.publishing.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.publishing.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.swap.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.swap.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: killed at journal.forward.swap.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward adopt: rollback killed at forward.restore.remove": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at forward.rollback.unlink": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at journal.forward.restoring.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at journal.forward.restoring.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at journal.forward.restoring.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at journal.forward.rolled_back.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at journal.forward.rolled_back.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward adopt: rollback killed at journal.forward.rolled_back.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "missing",
+  "module": null,
+  "payload": null,
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: killed at forward.link": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at forward.module.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at forward.module.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at forward.module.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at forward.swap.fallback.hold-to-staged": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at forward.swap.fallback.live-to-hold": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at forward.swap.fallback.staged-to-live": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at journal.forward.complete.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at journal.forward.complete.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at journal.forward.complete.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at journal.forward.swap.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at journal.forward.swap.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: killed at journal.forward.swap.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert, rename fallback: rollback killed at forward.restore.module.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at forward.restore.module.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at forward.restore.module.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at forward.rollback.swap.fallback.hold-to-staged": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at forward.rollback.swap.fallback.live-to-hold": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at forward.rollback.swap.fallback.staged-to-live": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at forward.rollback.unlink": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at journal.forward.restoring.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at journal.forward.restoring.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at journal.forward.restoring.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at journal.forward.rolled_back.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at journal.forward.rolled_back.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert, rename fallback: rollback killed at journal.forward.rolled_back.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: killed at forward.backup:all/demo/1.lua.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.backup:all/demo/1.lua.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.backup:all/demo/1.lua.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.link": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.module.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.module.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.module.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.prepare:all/demo/1.lua.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.prepare:all/demo/1.lua.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.prepare:all/demo/1.lua.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.swap.exchange.after": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at forward.swap.exchange.before": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.complete.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.complete.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.complete.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.created.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.created.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.created.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.publishing.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.publishing.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.publishing.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.swap.fsync": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.swap.rename": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: killed at journal.forward.swap.write": {
+  "forward_rc": 0,
+  "hidden": [
+   ".1.f1"
+  ],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward convert: rollback killed at forward.restore.module.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at forward.restore.module.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at forward.restore.module.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at forward.rollback.swap.exchange.after": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at forward.rollback.swap.exchange.before": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at forward.rollback.unlink": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at journal.forward.restoring.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at journal.forward.restoring.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at journal.forward.restoring.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at journal.forward.rolled_back.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at journal.forward.rolled_back.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward convert: rollback killed at journal.forward.rolled_back.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "dir",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n",
+  "payload": "old\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: killed at forward.backup:all/demo/1.lua.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.backup:all/demo/1.lua.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.backup:all/demo/1.lua.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.link": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.module.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.module.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.module.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.prepare:all/demo/1.lua.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.prepare:all/demo/1.lua.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.prepare:all/demo/1.lua.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at forward.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.complete.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.complete.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.complete.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.created.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.created.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.created.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.publishing.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.publishing.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.publishing.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.swap.fsync": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.swap.rename": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: killed at journal.forward.swap.write": {
+  "forward_rc": 0,
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/base/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from base\n",
+  "payload": "from base\n",
+  "state": "complete"
+ },
+ "forward retarget: rollback killed at forward.restore.module.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at forward.restore.module.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at forward.restore.module.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at forward.rollback.link": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at forward.rollback.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at journal.forward.restoring.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at journal.forward.restoring.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at journal.forward.restoring.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at journal.forward.rolled_back.fsync": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at journal.forward.rolled_back.rename": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
+ "forward retarget: rollback killed at journal.forward.rolled_back.write": {
+  "hidden": [],
+  "kill": "killed",
+  "live": "link W/other/software/demo/1",
+  "module": "local root = \"W/software/demo/1\"\nsetenv(\"EBROOTDEMO\", root)\n-- from other\n",
+  "payload": "from other\n",
+  "rollback_rc": 0,
+  "state": "rolled_back"
+ },
  "one module, rename fallback: rollback --to killed at journal.rolled_back:r2.fsync": {
   "kill": "killed",
   "modules": [
