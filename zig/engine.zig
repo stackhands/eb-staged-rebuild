@@ -50,6 +50,11 @@ pub const Spec = struct {
     require_exchange: bool = false,
     verify: bool = false,
     force: bool = false,
+    /// When a take over of a forwarder is published: the text to record as
+    /// the end condition, and whether to accept a generation whose exported
+    /// interface differs from the provider it replaces.
+    end_condition: []const u8 = "",
+    allow_abi_change: bool = false,
 };
 
 // ---- eb arguments, as builders.py shapes them -----------------------------

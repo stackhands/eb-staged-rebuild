@@ -246,6 +246,19 @@ pub fn publicationRecords(a: Allocator, config: Py, journal: Py, stage: []const 
             .{ .key = "tool", .value = Py.s("eb-staged-rebuild") },
         });
         if (corrects == null) if (forced) |v| try build.append(a, .{ .key = "verify", .value = v });
+        // A take over of a forwarder records what the link led to, what it
+        // leads to now and the library digests of both, as a forward does.
+        if (pyfmt.get(m, "new_libs")) |new_libs| {
+            try build.appendSlice(a, &.{
+                .{ .key = "old_target", .value = pyfmt.get(m, "old_target") orelse .null },
+                .{ .key = "new_target", .value = pyfmt.get(m, "new_target") orelse .null },
+                .{ .key = "old_libs", .value = pyfmt.get(m, "old_libs") orelse .null },
+                .{ .key = "new_libs", .value = new_libs },
+            });
+            const end = s(pyfmt.get(journal, "end_condition"));
+            if (end.len > 0) try build.append(a, .{ .key = "end_condition", .value = Py.s(end) });
+            if (pyfmt.truthy(pyfmt.get(m, "abi_override"))) try build.append(a, .{ .key = "abi_override", .value = .{ .bool = true } });
+        }
         var entries: std.ArrayList(Py.Entry) = .empty;
         try entries.appendSlice(a, &.{
             .{ .key = "ts", .value = Py.s(utc(a, now)) },
@@ -391,6 +404,7 @@ pub fn forwardRecords(
         .{ .key = "base_module_sha256", .value = pyfmt.get(journal, "base_module_sha256") orelse .null },
         .{ .key = "end_condition", .value = pyfmt.get(journal, "end_condition") orelse .null },
     });
+    if (pyfmt.truthy(pyfmt.get(journal, "abi_override"))) try build.append(a, .{ .key = "abi_override", .value = .{ .bool = true } });
 
     var entries: std.ArrayList(Py.Entry) = .empty;
     try entries.appendSlice(a, &.{

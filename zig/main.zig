@@ -17,6 +17,7 @@ const generations = @import("generations.zig");
 const build_options = @import("build_options");
 const pathwalk = @import("pathwalk.zig");
 const forward_mod = @import("forward.zig");
+const abicmd = @import("abicmd.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
@@ -36,7 +37,7 @@ const version_text = cli.versionLine(prog, version, build_options.commit);
 
 const top_usage =
     \\usage: eb-staged-rebuild [-h] [--version]
-    \\                         {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
+    \\                         {probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve} ...
     \\
 ;
 
@@ -46,7 +47,7 @@ const top_help = top_usage ++
     \\with the stable live directory.
     \\
     \\positional arguments:
-    \\  {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve}
+    \\  {probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve}
     \\    probe               report bwrap, user namespaces, RENAME_EXCHANGE, and
     \\                        EasyBuild
     \\    run                 build and atomically swap a staged tree
@@ -59,6 +60,8 @@ const top_help = top_usage ++
     \\                        package is published elsewhere
     \\    forward             make a stable install path a link to another stack's
     \\                        tree, take it back, or retarget it
+    \\    abi                 compare the interface of two provider trees or two
+    \\                        shared libraries
     \\    status              show run journals
     \\    list                show each install path's live tree and the generations
     \\                        kept beside it
@@ -557,10 +560,11 @@ const forward_usage =
     \\                                 [--allow-target-mismatch]
     \\                                 [--convert-directory]
     \\                                 [--end-condition TEXT]
-    \\                                 [--allow-missing-soname NAME] [--dry-run]
-    \\                                 [--check] [--max-age-days N]
-    \\                                 [--print-rpath-filter] [--json]
-    \\                                 [--run-id RUN_ID]
+    \\                                 [--allow-missing-soname NAME]
+    \\                                 [--allow-abi-change] [--expect-lib-change]
+    \\                                 [--dry-run] [--check] [--max-age-days N]
+    \\                                 [--print-rpath-filter] [--users] [--list]
+    \\                                 [--json] [--run-id RUN_ID]
     \\                                 [--lock-timeout LOCK_TIMEOUT]
     \\                                 [--ledger-config LEDGER_CONFIG]
     \\
@@ -602,12 +606,27 @@ const forward_help = forward_usage ++
     \\  --allow-missing-soname NAME
     \\                        accept TREE without the shared-library SONAME NAME
     \\                        that the current provider has; repeatable
+    \\  --allow-abi-change    accept a TREE whose libraries lack exported symbols,
+    \\                        change the size of data symbols or lack version
+    \\                        definitions of the current provider's; each
+    \\                        difference becomes a warning and the journal records
+    \\                        it
+    \\  --expect-lib-change   refuse a give back to the base when its libraries are
+    \\                        the bytes recorded when the take over replaced them
     \\  --dry-run             check and print what would change, change nothing
     \\  --check               verify the recorded forwarders of the state root;
     \\                        exit 1 on any finding
     \\  --max-age-days N      with --check, report a take over older than N days
     \\  --print-rpath-filter  print the EASYBUILD_RPATH_FILTER value for the
     \\                        forwarders of the state root
+    \\  --users               print, for each forwarder of the state root, the
+    \\                        processes on this node that have a file, working
+    \\                        directory or executable under a tree it led to
+    \\                        before (stale) and under the tree it leads to now;
+    \\                        exit 1 when a stale process exists
+    \\  --list                print one row for each forwarder of the state root:
+    \\                        its target, since when, why and whether --check
+    \\                        finds anything
     \\  --json                print the result as JSON
     \\  --run-id RUN_ID
     \\  --lock-timeout LOCK_TIMEOUT
@@ -621,11 +640,25 @@ fn cmdForward(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     const timeout: f64 = if (sub.value("lock-timeout")) |v| parseLockTimeout(v) catch unreachable else 0;
     const software = nonEmpty(sub.value("software")) orelse nonEmpty(env.get("EASYBUILD_INSTALLPATH_SOFTWARE"));
     const modules = nonEmpty(sub.value("modules")) orelse nonEmpty(env.get("EASYBUILD_INSTALLPATH_MODULES"));
-    if (software == null or modules == null)
+    // --users and --list read the state root and the links; they name no module file.
+    const listing = sub.seen("users") or sub.seen("list");
+    if (listing) {
+        var reports: usize = 0;
+        for ([_][]const u8{ "check", "print-rpath-filter", "users", "list" }) |name| {
+            if (sub.seen(name)) reports += 1;
+        }
+        if (reports > 1) refuse("--check, --print-rpath-filter, --users and --list each report on their own; give one of them", .{});
+    }
+    const state_given = nonEmpty(sub.value("state-root")) orelse nonEmpty(env.get("EB_STAGED_REBUILD_STATE_ROOT"));
+    if (listing) {
+        if (software == null and state_given == null)
+            refuse("--state-root or --software (or EB_STAGED_REBUILD_STATE_ROOT or EASYBUILD_INSTALLPATH_SOFTWARE) is required", .{});
+    } else if (software == null or modules == null) {
         refuse("--software and --modules (or EASYBUILD_INSTALLPATH_SOFTWARE and EASYBUILD_INSTALLPATH_MODULES) are required", .{});
-    const state_root = nonEmpty(sub.value("state-root")) orelse nonEmpty(env.get("EB_STAGED_REBUILD_STATE_ROOT")) orelse
+    }
+    const state_root = state_given orelse
         (std.fs.path.join(a, &.{ std.fs.path.dirname(admin.abspath(a, software.?)) orelse "/", ".eb-staged-rebuild" }) catch oom());
-    const reporting = sub.seen("check") or sub.seen("print-rpath-filter");
+    const reporting = sub.seen("check") or sub.seen("print-rpath-filter") or listing;
     if (!reporting) {
         for ([_][]const u8{ "module", "to", "module-file", "reason" }) |name|
             if (sub.value(name) == null) refuse("--{s} is required", .{name});
@@ -642,8 +675,10 @@ fn cmdForward(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         .check = sub.seen("check"),
         .max_age_days = max_age,
         .print_rpath_filter = sub.seen("print-rpath-filter"),
-        .software = software.?,
-        .modules = modules.?,
+        .users = sub.seen("users"),
+        .list = sub.seen("list"),
+        .software = software orelse "",
+        .modules = modules orelse "",
         .state_root = state_root,
         .module = sub.value("module") orelse "",
         .to = sub.value("to") orelse "",
@@ -655,6 +690,35 @@ fn cmdForward(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         .lock_timeout = timeout,
         .ledger_config = sub.value("ledger-config"),
         .allow_missing = sub.values("allow-missing-soname"),
+        .allow_abi_change = sub.seen("allow-abi-change"),
+        .expect_lib_change = sub.seen("expect-lib-change"),
+    });
+}
+
+const abi_usage = "usage: eb-staged-rebuild abi [-h] [--consumer FILE] [--json] OLD NEW\n";
+const abi_help = abi_usage ++
+    \\
+    \\positional arguments:
+    \\  OLD              provider tree, or shared library file, that is in use
+    \\  NEW              provider tree, or shared library file, that would replace
+    \\                   it
+    \\
+    \\options:
+    \\  -h, --help       show this help message and exit
+    \\  --consumer FILE  an executable or library that uses OLD; repeatable. Missing
+    \\                   symbols count only when a consumer imports them, and a
+    \\                   resized data symbol counts only when a consumer holds a
+    \\                   copy relocation for it
+    \\  --json           print the result as JSON
+    \\
+;
+
+fn cmdAbi(a: Allocator, sub: *const argparse.Parsed) u8 {
+    return abicmd.run(a, .{
+        .old = sub.positional(0).?,
+        .new = sub.positional(1).?,
+        .consumers = sub.values("consumer"),
+        .json = sub.seen("json"),
     });
 }
 
@@ -955,6 +1019,8 @@ fn cmdRun(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         .require_exchange = sub.seen("require-exchange"),
         .verify = sub.seen("verify"),
         .force = sub.seen("force"),
+        .end_condition = sub.value("end-condition") orelse "",
+        .allow_abi_change = sub.seen("allow-abi-change"),
     });
 }
 
@@ -1150,6 +1216,8 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "require-exchange", .kind = .flag },
         .{ .name = "verify", .kind = .flag },
         .{ .name = "force", .kind = .flag },
+        .{ .name = "end-condition", .kind = .value },
+        .{ .name = "allow-abi-change", .kind = .flag },
     };
     const run_spec = argparse.CommandSpec{
         .prog = prog ++ " run",
@@ -1245,7 +1313,11 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "check", .kind = .flag },
         .{ .name = "max-age-days", .kind = .value },
         .{ .name = "print-rpath-filter", .kind = .flag },
+        .{ .name = "users", .kind = .flag },
+        .{ .name = "list", .kind = .flag },
         .{ .name = "allow-missing-soname", .kind = .append },
+        .{ .name = "allow-abi-change", .kind = .flag },
+        .{ .name = "expect-lib-change", .kind = .flag },
         .{ .name = "dry-run", .kind = .flag },
         .{ .name = "json", .kind = .flag },
         .{ .name = "run-id", .kind = .value },
@@ -1257,6 +1329,19 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .usage = forward_usage,
         .help = forward_help,
         .options = &forward_opts,
+    };
+
+    const abi_opts = [_]argparse.OptionSpec{
+        .{ .name = "consumer", .kind = .append },
+        .{ .name = "json", .kind = .flag },
+    };
+    const abi_pos = [_]argparse.PositionalSpec{ .{ .name = "OLD" }, .{ .name = "NEW" } };
+    const abi_spec = argparse.CommandSpec{
+        .prog = prog ++ " abi",
+        .usage = abi_usage,
+        .help = abi_help,
+        .options = &abi_opts,
+        .positionals = &abi_pos,
     };
 
     const status_opts = [_]argparse.OptionSpec{
@@ -1307,6 +1392,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "gc", .command = &gc_spec },
         .{ .name = "retire", .command = &retire_spec },
         .{ .name = "forward", .command = &forward_spec },
+        .{ .name = "abi", .command = &abi_spec },
         .{ .name = "status", .command = &status_spec },
         .{ .name = "list", .command = &list_spec },
         .{ .name = "resolve", .command = &resolve_spec },
@@ -1333,6 +1419,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
             if (std.mem.eql(u8, name, "retire")) return cmdRetire(a, sub, env);
             if (std.mem.eql(u8, name, "rollback")) return cmdRollback(a, sub, env);
             if (std.mem.eql(u8, name, "forward")) return cmdForward(a, sub, env);
+            if (std.mem.eql(u8, name, "abi")) return cmdAbi(a, sub);
             if (std.mem.eql(u8, name, "gc")) return cmdGc(a, sub, env);
             if (std.mem.eql(u8, name, "run")) return cmdRun(a, sub, env);
             if (std.mem.eql(u8, name, "resume")) return cmdResume(a, sub, env);
@@ -1378,7 +1465,9 @@ test {
     _ = @import("publish.zig");
     _ = @import("swap.zig");
     _ = @import("soname.zig");
+    _ = @import("abi.zig");
     _ = forward_mod;
+    _ = abicmd;
     _ = @import("livecheck.zig");
     _ = @import("discover.zig");
     _ = @import("builders.zig");

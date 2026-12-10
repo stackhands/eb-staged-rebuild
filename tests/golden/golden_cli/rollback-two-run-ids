@@ -2,7 +2,7 @@ exit 2
 --- out
 --- err
 usage: eb-staged-rebuild [-h] [--version]
-                         {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
+                         {probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve} ...
 eb-staged-rebuild: error: unrecognized arguments: g3
 --- journals
 {

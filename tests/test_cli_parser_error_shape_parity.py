@@ -6,7 +6,7 @@ import unittest
 
 from tests.support import golden, run_cli, scrub
 
-COMMANDS = "{probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve}"
+COMMANDS = "{probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve}"
 
 
 class CliParserErrorShapeParityTests(unittest.TestCase):

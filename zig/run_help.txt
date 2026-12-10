@@ -7,7 +7,8 @@ usage: eb-staged-rebuild run [-h] [--software SOFTWARE] [--modules MODULES]
                              [--prepare PREPARE]
                              [--ledger-config LEDGER_CONFIG] [--build-dir DIR]
                              [--min-free-bytes BYTES] [--require-exchange]
-                             [--verify] [--force]
+                             [--verify] [--force] [--end-condition TEXT]
+                             [--allow-abi-change]
                              ...
 
 positional arguments:
@@ -48,3 +49,10 @@ options:
                         one that fails
   --force               with --verify, publish a stage that fails; the journal
                         records it
+  --end-condition TEXT  when the take over of a forwarder should end; valid only
+                        when a module is a forwarder; printed when the path is
+                        given back
+  --allow-abi-change    take over a forwarder with a generation whose libraries
+                        lack exported symbols, change the size of data symbols
+                        or lack version definitions of the provider's; each
+                        difference becomes a warning and the journal records it

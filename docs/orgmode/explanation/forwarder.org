@@ -69,13 +69,66 @@ The path carries the mechanism, so anything that did not go through it keeps its
 - Anything a different =RPATH= entry resolves first, such as an earlier directory on the list with a library of the same name.
 
 =forward= checks that the new tree has every shared-library SONAME that the tree it replaces has.
-It does not check that a symbol a consumer needs exists, that the tree runs on the CPU in use, or that the same SONAME carries a compatible ABI; those are the caller's to check.
+=forward= and the take over by =run= then set the exported interface of each library against the library of the same SONAME in the new tree.
+
+** What the interface check covers and what it does not
+
+The check reads =.dynsym=, =.dynstr= and =.gnu.version_d= of ELF64 little-endian files, with no external tool.
+It refuses a switch when the new library
+
+- lacks a symbol the current one exports (defined, global or weak, function, data object, thread-local or indirect function, default or protected visibility);
+- gives a data or thread-local symbol another size. A consumer that references a data symbol of a shared library usually gets a copy of it in its own data segment, made by a copy relocation, and the size of that copy comes from the library it was linked against. A library that grows or shrinks the symbol then disagrees with every consumer already built;
+- lacks a symbol version definition the current one has, which a consumer built against that version needs to resolve its references.
+
+It does not check:
+
+- types or struct layouts. A function that takes a struct keeps its name when a field moves;
+- function signatures. The dynamic symbol table holds names and sizes, not parameter lists;
+- inline functions, templates and macros. C++ code that a header instantiates in the consumer is compiled into the consumer and invisible here;
+- the sizes of functions, which change with every optimisation;
+- that the tree runs on the CPU in use.
+
+=abidiff= from libabigail, run on the two libraries with debug information, covers types and layouts, and it is a manual step: the debug information of a production build is often stripped, and the report needs a reader.
+A file that is not ELF64 little-endian, or whose tables point outside the file, is reported as skipped and does not stop the switch.
+=--allow-abi-change= accepts the differences it found and records them.
+
+A give back adds one more check, on the libraries themselves: the base stack has to hold new library files before a give back makes sense.
+=--expect-lib-change= refuses a give back to a base whose =lib= and =lib64= files are the bytes the take over replaced; without the flag the give back prints a warning.
+=forward --check= notices the opposite change, a library file under the current target that no longer has the digest recorded for it.
 
 ** What a running process keeps
 
 A switch changes what the path resolves to, and a process keeps what it already loaded.
 A later =dlopen=, a new job step, or MPI ranks started after the switch get the new target, so one job can run two builds of a library.
 Switch Message Passing Interface (MPI) libraries and libraries that a plugin loader opens only when nothing uses them.
+
+** Who still runs the old copy
+
+=forward --users= answers the question a switch leaves open: which processes still run what the link led to before.
+For each forwarder it takes the trees the records name as earlier targets, from the old and new target of each forward record and of each take over by =run=, and sets them against the processes of the node, by the files each process holds under them: its executable, its working directory, an open file, or a mapped file.
+A process that holds a file under an earlier target and none under the current one is running the old copy; a process that started before the switch and later opens a library through the stable path holds files under both.
+The two lists are =stale= and =current=, and the exit status is 1 while a stale process exists, so a script can wait for the old copy to drain.
+
+The scan has three limits.
+It reads one node: =/proc= shows the processes of the node it runs on, so a cluster runs the command on every node, and a job that spans nodes appears once on each.
+It reads what the kernel lets the caller read: for a process of another user the maps are closed, and such a process is counted as =unreadable= and left out of both lists, which is why the output says so, and why a result of no stale process from an ordinary account covers that account's processes only.
+And it identifies a process by the files it holds, so a process of the base stack that never went through the link is listed under the base tree, as a user of that tree, and cannot be told apart from one that did.
+
+** Checking a replacement before a switch
+
+=forward= and the take over by =run= refuse a switch to a tree whose interface differs from the current one, and they do so at the moment of the switch.
+=abi OLD NEW= runs the same comparison on its own, on two trees or two library files, before any forwarder exists, so a site can decide whether a module is worth taking over.
+It selects libraries as a switch does: each shared library under =lib= and =lib64= that carries a SONAME, one file for each SONAME, with the first path in sorted order standing for a SONAME that several files carry.
+It adds the SONAMEs =OLD= provides that =NEW= lacks, which a switch checks through =--allow-missing-soname=.
+
+The comparison is wider than any one consumer needs.
+A library can lose a symbol that nothing installed calls, or grow a data symbol that no installed program copies.
+=--consumer FILE= narrows it to the files that matter, executables or libraries that use =OLD=.
+A symbol that =NEW= lacks counts when a consumer imports it, that is when it is undefined in the consumer's dynamic symbol table or filled by a copy relocation.
+A data symbol whose size changed counts when a consumer holds a copy relocation for it, because the loader copies the symbol into the consumer's own data at the size recorded when the consumer was linked, so a consumer that holds a copy of the old size breaks, while one that reaches the symbol through the global offset table follows the new size.
+The sizes that no consumer copies are listed and do not change the result.
+Names are matched without the SONAME and the symbol version, so a consumer that imports a name from another library still counts it.
+A missing library and a missing symbol version count whatever the consumers import.
 
 ** Files that still name the base path
 
@@ -85,9 +138,15 @@ The guard is EasyBuild's own =--rpath-filter=, with a pattern for the base tree 
 =forward --print-rpath-filter= prints that value for the forwarders of a state root, so a wrapper can export =EASYBUILD_RPATH_FILTER=.
 Judge coverage from the file each needed library resolves to, for instance with =ldd= or =LD_DEBUG=libs=, and not from the presence of a run-path entry: an entry that names the local path does not mean the library came through it.
 
+** The table of forwarders
+
+=forward --list= prints what the state root records, one row for each stable path: the module, what the link leads to now, whether that is a hidden generation, a tree under a base root, or another tree, since when, the reason and the end condition, and whether =--check= has findings.
+The target comes from the link and the rest from the newest records, so a link someone moved by hand shows its real target beside the =findings= flag.
+A site reads it to see what it has taken over and which take overs have an end condition that may have passed.
+
 ** Standing check
 
-=forward --check= walks the recorded forwarders and exits 1 on any finding: a live path that is not a link, a link that leads somewhere other than the last record says, a missing target, a module file that differs from its recorded hash, a base module file that differs from the digest taken at adopt time, and, with =--max-age-days=, a take over older than that.
+=forward --check= walks the recorded forwarders and exits 1 on any finding: a live path that is not a link, a link that leads somewhere other than the last record says, a missing target, a module file that differs from its recorded hash, a base module file that differs from the digest taken at adopt time, a library file under the current target whose digest differs from the recorded one (=generation-libs-changed= for a hidden generation, =base-libs-changed= for the base tree, which is how a republished base library is noticed), and, with =--max-age-days=, a take over older than that.
 It is a mode of =forward= because it reads the same records and takes the same state-root options.
 
 ** Other nodes see the change late
