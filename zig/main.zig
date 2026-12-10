@@ -570,9 +570,8 @@ const retire_help = retire_usage ++
 ;
 const rollback_usage =
     \\usage: eb-staged-rebuild rollback [-h] --state-root STATE_ROOT
-    \\                                  [--lock-timeout LOCK_TIMEOUT] [--to GEN]
-    \\                                  [--latest]
-    \\                                  run_id
+    \\                                  [--lock-timeout LOCK_TIMEOUT]
+    \\                                  (run_id | --latest | --to GEN)
     \\
 ;
 const rollback_help = rollback_usage ++
@@ -1261,9 +1260,8 @@ test "with a default, --state-root is in brackets and the usage wraps as argpars
     , StateRoot.bracketed(verify_usage));
     try expect(
         \\usage: eb-staged-rebuild rollback [-h] [--state-root STATE_ROOT]
-        \\                                  [--lock-timeout LOCK_TIMEOUT] [--to GEN]
-        \\                                  [--latest]
-        \\                                  run_id
+        \\                                  [--lock-timeout LOCK_TIMEOUT]
+        \\                                  (run_id | --latest | --to GEN)
         \\
     , StateRoot.bracketed(rollback_usage));
     try expect(
