@@ -21,6 +21,7 @@ const pyfmt = @import("pyfmt.zig");
 const probe = @import("probe.zig");
 const publish = @import("publish.zig");
 const soname = @import("soname.zig");
+const abi_mod = @import("abi.zig");
 const swap = @import("swap.zig");
 const run_mod = @import("run.zig");
 const pathwalk = @import("pathwalk.zig");
@@ -56,6 +57,8 @@ pub const Options = struct {
     lock_timeout: f64 = 0,
     ledger_config: ?[]const u8 = null,
     allow_missing: []const []const u8 = &.{},
+    allow_abi_change: bool = false,
+    expect_lib_change: bool = false,
 };
 
 /// What a forward does to the stable path, by what the path is.
@@ -76,6 +79,16 @@ const Plan = struct {
     old_libs: []const soname.Digest = &.{},
     /// The hidden generation the old link led to, when it is one.
     old_generation: ?[]const u8 = null,
+    /// The interface differences between the current provider and the tree.
+    abi: abi_mod.Report = .{},
+    /// Whether --allow-abi-change turned differences into warnings.
+    abi_override: bool = false,
+    /// For a give back to the base: whether the base libraries differ from
+    /// the ones recorded when the take over replaced them; null when the
+    /// action is no give back or no record names them.
+    base_libs_changed: ?bool = null,
+    /// The warnings and notes to print once the plan is chosen.
+    notices: []const []const u8 = &.{},
 };
 
 /// The CPU target a path names: the components between `software/linux/`
@@ -278,9 +291,7 @@ fn linkTarget(a: Allocator, live: []const u8, link_text: []const u8) []const u8 
 }
 
 fn libsDoc(a: Allocator, libs: []const soname.Digest) Py {
-    const out = a.alloc(Py.Entry, libs.len) catch oom();
-    for (libs, out) |l, *slot| slot.* = .{ .key = l.name, .value = Py.s(l.sha256) };
-    return .{ .dict = out };
+    return soname.digestsPy(a, libs) catch oom();
 }
 
 fn stringList(a: Allocator, items: []const []const u8) Py {
@@ -290,6 +301,56 @@ fn stringList(a: Allocator, items: []const []const u8) Py {
 }
 
 // ---- the checks -----------------------------------------------------------
+
+/// The library digests recorded for the base tree that a take over replaced.
+const Baseline = struct { libs: Py, run_id: []const u8 };
+
+/// The digests of the libraries of the base tree `tree` as the take over that
+/// made `generation` found them, from its record; when that record has none,
+/// the digests the newest complete forward recorded for `tree`.
+fn baselineLibs(c: *admin.Ctx, state_root: []const u8, live: []const u8, generation: []const u8, tree: []const u8) ?Baseline {
+    const a = c.a;
+    var adopt: ?Baseline = null;
+    var adopt_at: f64 = -1;
+    for (main_mod.listJournals(a, state_root)) |j| {
+        if (!std.mem.eql(u8, text(pyfmt.get(j, "state")), "complete")) continue;
+        const done = when(pyfmt.get(j, "completed_at")) orelse 0;
+        if (admin.eqlStr(pyfmt.get(j, "kind"), "forward")) {
+            if (!std.mem.eql(u8, text(pyfmt.get(entryOf(j), "live_software")), live)) continue;
+            if (!std.mem.eql(u8, admin.abspath(a, text(pyfmt.get(j, "new_target"))), tree)) continue;
+            const libs = pyfmt.get(j, "new_libs") orelse continue;
+            if (done >= adopt_at) {
+                adopt = .{ .libs = libs, .run_id = text(pyfmt.get(j, "run_id")) };
+                adopt_at = done;
+            }
+            continue;
+        }
+        const plan = pyfmt.get(j, "modules_plan") orelse continue;
+        if (plan != .list) continue;
+        for (plan.list) |m| {
+            if (!admin.eqlStr(pyfmt.get(m, "retired_kind"), "generation")) continue;
+            if (!std.mem.eql(u8, text(pyfmt.get(m, "live_software")), live)) continue;
+            if (!std.mem.eql(u8, admin.abspath(a, text(pyfmt.get(m, "retired"))), generation)) continue;
+            if (!std.mem.eql(u8, admin.abspath(a, text(pyfmt.get(m, "old_target"))), tree)) continue;
+            if (pyfmt.get(m, "old_libs")) |libs| return .{ .libs = libs, .run_id = text(pyfmt.get(j, "run_id")) };
+        }
+    }
+    return adopt;
+}
+
+/// Whether the recorded digests `rec` name exactly the libraries `have`, with
+/// the same bytes.
+fn sameLibs(rec: Py, have: []const soname.Digest) bool {
+    if (rec != .dict or rec.dict.len != have.len) return false;
+    for (rec.dict) |e| {
+        var same = false;
+        for (have) |h| {
+            if (std.mem.eql(u8, h.name, e.key)) same = std.mem.eql(u8, h.sha256, text(e.value));
+        }
+        if (!same) return false;
+    }
+    return true;
+}
 
 /// Every check that comes before a change. Each refusal names what failed
 /// and exits with status 2.
@@ -402,9 +463,41 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
             refuse("{s} lacks {d} shared-library SONAME(s) that {s} provides: {s}; pass --allow-missing-soname NAME for each one that no consumer needs", .{ tree, blocking.items.len, live, listed });
         }
     }
+    var report: abi_mod.Report = .{};
+    var notices: std.ArrayList([]const u8) = .empty;
+    var abi_override = false;
+    if (current_exists and !unchanged) {
+        report = abi_mod.compare(a, live, tree) catch oom();
+        const found = abi_mod.lines(a, report, live, tree) catch oom();
+        if (found.len > 0 and !o.allow_abi_change and !o.dry_run) {
+            const listed = std.mem.join(a, "; ", found) catch oom();
+            refuse("the interface of {s} differs from the one of {s}: {s}; pass --allow-abi-change to accept the change", .{ tree, live, listed });
+        }
+        for (found) |line| notices.append(a, a.print("{s}: {s}", .{ if (o.allow_abi_change) "warning" else "would refuse", line }) catch oom()) catch oom();
+        abi_override = o.allow_abi_change and found.len > 0;
+        for (report.notes) |n| notices.append(a, a.print("note: {s}", .{n}) catch oom()) catch oom();
+    }
     const have = soname.digests(a, tree) catch oom();
     const had: []const soname.Digest = if (current_exists) (soname.digests(a, live) catch oom()) else &.{};
+    const give_back = old_generation != null and !isGeneration(live, tree) and !unchanged;
+    var base_changed: ?bool = null;
+    if (give_back) if (baselineLibs(c, state_root, live, old_generation.?, tree)) |b| if (b.libs == .dict and b.libs.dict.len > 0) {
+        const same = sameLibs(b.libs, have);
+        base_changed = !same;
+        if (same) {
+            const what = a.print("the libraries of {s} are the bytes recorded when {s} was taken over (record {s}); the base stack does not hold a new library yet", .{ tree, live, b.run_id }) catch oom();
+            if (o.expect_lib_change and !o.dry_run)
+                refuse("{s}; give back after the base stack publishes new library files, or leave out --expect-lib-change", .{what});
+            notices.append(a, a.print("{s}: {s}; pass --expect-lib-change to refuse such a give back", .{ if (o.expect_lib_change) "would refuse" else "warning", what }) catch oom()) catch oom();
+        }
+    };
+    if (o.expect_lib_change and !give_back and !unchanged)
+        notices.append(a, a.print("note: --expect-lib-change applies to a give back to the base; this forward is a {s}", .{action}) catch oom()) catch oom();
     return .{
+        .abi = report,
+        .abi_override = abi_override,
+        .base_libs_changed = base_changed,
+        .notices = notices.items,
         .base_sha = sha256Hex(a, source),
         .new_libs = have,
         .old_libs = had,
@@ -533,6 +626,10 @@ fn newJournal(c: *admin.Ctx, o: Options, p: Plan, state_root: []const u8, run_id
         .{ .key = "modules_plan", .value = .{ .list = items } },
     };
     for (fields) |f| j = dictSet(a, j, f.key, f.value);
+    if (p.abi_override) {
+        j = dictSet(a, j, "abi_override", .{ .bool = true });
+        j = dictSet(a, j, "abi_findings", abi_mod.toPy(a, p.abi) catch oom());
+    }
     if (std.mem.eql(u8, p.old_kind, "directory")) {
         const exchange = probe.probeRenameExchange(a, p.live) catch |err| refuse("{s}", .{main_mod.osError(a, err, p.live)});
         j = dictSet(a, j, "probes", .{ .dict = a.dupe(Py.Entry, &.{.{ .key = "rename_exchange", .value = exchange }}) catch oom() });
@@ -802,7 +899,10 @@ fn drive(c: *admin.Ctx, state_root: []const u8, path: []const u8, j_in: Py, o: O
 
 fn document(a: Allocator, p: Plan, run_id: ?[]const u8, hidden: ?[]const u8, state: []const u8, dry: bool) Py {
     return .{ .dict = a.dupe(Py.Entry, &.{
+        .{ .key = "abi", .value = abi_mod.toPy(a, p.abi) catch oom() },
+        .{ .key = "abi_notes", .value = abi_mod.notesPy(a, p.abi) catch oom() },
         .{ .key = "action", .value = Py.s(p.action) },
+        .{ .key = "base_libs_changed", .value = if (p.base_libs_changed) |b| .{ .bool = b } else .null },
         .{ .key = "dry_run", .value = .{ .bool = dry } },
         .{ .key = "live_path", .value = Py.s(p.live) },
         .{ .key = "module", .value = Py.s(p.module) },
@@ -833,6 +933,7 @@ fn dryRunLines(p: Plan, hidden: []const u8) void {
         log("would retarget {s}: the link {s} changes from {s} to {s}", .{ p.module, p.live, p.old_target orelse "", p.tree });
     }
     if (!p.unchanged) log("would write the module file {s}", .{p.live_module});
+    for (p.notices) |line| log("{s}", .{line});
 }
 
 // ---- the command ----------------------------------------------------------
@@ -925,7 +1026,7 @@ fn standing(c: *admin.Ctx, state_root: []const u8) []const Standing {
                     .when = at,
                     .take_over_at = at,
                     .run_id = text(pyfmt.get(j, "run_id")),
-                    .libs = .null,
+                    .libs = pyfmt.get(m, "new_libs") orelse .null,
                 };
             } else continue;
             var replaced = false;
@@ -968,6 +1069,25 @@ fn finding(a: Allocator, s_: Standing, what: []const u8, detail: []const u8) Py 
     }) catch oom() };
 }
 
+/// A finding for the recorded library digests of the tree `at` that no longer
+/// match its files: `generation-libs-changed` for a hidden generation of the
+/// stable path, `base-libs-changed` for any other target.
+fn libsChanged(a: Allocator, findings: *std.ArrayList(Py), s_: Standing, at: []const u8) void {
+    const now = soname.digests(a, at) catch oom();
+    var bad: std.ArrayList([]const u8) = .empty;
+    for (s_.libs.dict) |e| {
+        var same = false;
+        for (now) |d| {
+            if (std.mem.eql(u8, d.name, e.key)) same = std.mem.eql(u8, d.sha256, text(e.value));
+        }
+        if (!same) bad.append(a, e.key) catch oom();
+    }
+    if (bad.items.len == 0) return;
+    const what = if (isGeneration(s_.live, at)) "generation-libs-changed" else "base-libs-changed";
+    const listed = abi_mod.joined(a, bad.items) catch oom();
+    findings.append(a, finding(a, s_, what, a.print("{d} library file(s) of {s} differ from the recorded digests or are gone: {s}", .{ bad.items.len, at, listed }) catch oom())) catch oom();
+}
+
 /// forward --check: walk the recorded forwarders and report what drifted.
 /// Returns 0 with no finding, 1 with any.
 fn check(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
@@ -984,7 +1104,11 @@ fn check(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
         if (!std.mem.eql(u8, got, admin.abspath(a, s_.expect_target)))
             findings.append(a, finding(a, s_, "target-changed", a.print("the link leads to {s}; the last record names {s}", .{ got, s_.expect_target }) catch oom())) catch oom();
         if (fsx.statAt(fsx.cwd, s_.live, true)) |st| {
-            if (!st.isDir()) findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
+            if (!st.isDir()) {
+                findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
+            } else if (s_.libs == .dict and std.mem.eql(u8, got, admin.abspath(a, s_.expect_target))) {
+                libsChanged(a, &findings, s_, got);
+            }
         } else |_| findings.append(a, finding(a, s_, "target-missing", a.print("a lookup through {s} fails", .{s_.live}) catch oom())) catch oom();
         if (s_.live_module.len > 0) {
             if (!std.mem.eql(u8, kindOf(s_.live_module), "file")) {
@@ -1052,15 +1176,27 @@ fn printRpathFilter(c: *admin.Ctx, state_root: []const u8) u8 {
     return 0;
 }
 
-/// The end condition of the newest complete forward record of `live` that
-/// has one.
+/// Whether the journal `j` is a forward of `live`, or a run that took the link
+/// at `live` over.
+fn concerns(j: Py, live: []const u8) bool {
+    if (admin.eqlStr(pyfmt.get(j, "kind"), "forward"))
+        return std.mem.eql(u8, text(pyfmt.get(entryOf(j), "live_software")), live);
+    const plan = pyfmt.get(j, "modules_plan") orelse return false;
+    if (plan != .list) return false;
+    for (plan.list) |m| {
+        if (admin.eqlStr(pyfmt.get(m, "retired_kind"), "generation") and std.mem.eql(u8, text(pyfmt.get(m, "live_software")), live)) return true;
+    }
+    return false;
+}
+
+/// The end condition of the newest complete forward record of `live`, or run
+/// record that took it over, that has one.
 fn recordedEndCondition(c: *admin.Ctx, state_root: []const u8, live: []const u8) ?[]const u8 {
     var best: ?[]const u8 = null;
     var at: f64 = -1;
     for (main_mod.listJournals(c.a, state_root)) |j| {
-        if (!admin.eqlStr(pyfmt.get(j, "kind"), "forward")) continue;
         if (!std.mem.eql(u8, text(pyfmt.get(j, "state")), "complete")) continue;
-        if (!std.mem.eql(u8, text(pyfmt.get(entryOf(j), "live_software")), live)) continue;
+        if (!concerns(j, live)) continue;
         const end = text(pyfmt.get(j, "end_condition"));
         const done = when(pyfmt.get(j, "completed_at")) orelse 0;
         if (end.len > 0 and done >= at) {
@@ -1118,6 +1254,7 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
         if (o.json) printDocument(a, document(a, p, null, null, "unchanged", false));
         return 0;
     }
+    for (p.notices) |line| log("{s}", .{line});
     const run_id = pick(a, "", o, p, state_root);
     o.run_id = run_id;
     atomic.makedirs(runDir(a, state_root, run_id)) catch |err| refuse("{s}", .{main_mod.osError(a, err, state_root)});
@@ -1156,7 +1293,8 @@ fn resultDocument(a: Allocator, open: Py, path: []const u8) Py {
         .allowed = &.{},
         .unchanged = false,
     };
-    return document(a, p, text(pyfmt.get(open, "run_id")), if (std.mem.eql(u8, old_kind, "directory")) text(pyfmt.get(m, "retired")) else null, "complete", false);
+    const doc = document(a, p, text(pyfmt.get(open, "run_id")), if (std.mem.eql(u8, old_kind, "directory")) text(pyfmt.get(m, "retired")) else null, "complete", false);
+    return dictSet(a, doc, "abi", pyfmt.get(open, "abi_findings") orelse Py{ .dict = &.{} });
 }
 
 // ---- rollback -------------------------------------------------------------

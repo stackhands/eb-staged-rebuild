@@ -76,7 +76,8 @@ usage: eb\-staged\-rebuild run [\-h] [\-\-software SOFTWARE] [\-\-modules MODULE
                              [\-\-prepare PREPARE]
                              [\-\-ledger\-config LEDGER_CONFIG] [\-\-build\-dir DIR]
                              [\-\-min\-free\-bytes BYTES] [\-\-require\-exchange]
-                             [\-\-verify] [\-\-force]
+                             [\-\-verify] [\-\-force] [\-\-end\-condition TEXT]
+                             [\-\-allow\-abi\-change]
                              ...
 
 .TP
@@ -152,6 +153,14 @@ check the stage before the swap, and do not publish one that fails
 .TP
 \fB\-\-force\fR
 with \-\-verify, publish a stage that fails; the journal records it
+
+.TP
+\fB\-\-end\-condition\fR \fI\,TEXT\/\fR
+when the take over of a forwarder should end; valid only when a module is a forwarder; printed when the path is given back
+
+.TP
+\fB\-\-allow\-abi\-change\fR
+take over a forwarder with a generation whose libraries lack exported symbols, change the size of data symbols or lack version definitions of the provider's; each difference becomes a warning and the journal records it
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild resume'\/\fR
 usage: eb\-staged\-rebuild resume [\-h] \-\-state\-root STATE_ROOT
@@ -323,8 +332,9 @@ usage: eb\-staged\-rebuild forward [\-h] [\-\-software SOFTWARE] [\-\-modules MO
                                  [\-\-allow\-target\-mismatch]
                                  [\-\-convert\-directory]
                                  [\-\-end\-condition TEXT]
-                                 [\-\-allow\-missing\-soname NAME] [\-\-dry\-run]
-                                 [\-\-check] [\-\-max\-age\-days N]
+                                 [\-\-allow\-missing\-soname NAME]
+                                 [\-\-allow\-abi\-change] [\-\-expect\-lib\-change]
+                                 [\-\-dry\-run] [\-\-check] [\-\-max\-age\-days N]
                                  [\-\-print\-rpath\-filter] [\-\-json]
                                  [\-\-run\-id RUN_ID]
                                  [\-\-lock\-timeout LOCK_TIMEOUT]
@@ -382,6 +392,14 @@ when the forward should end; printed when the path is given back
 .TP
 \fB\-\-allow\-missing\-soname\fR \fI\,NAME\/\fR
 accept TREE without the shared\-library SONAME NAME that the current provider has; repeatable
+
+.TP
+\fB\-\-allow\-abi\-change\fR
+accept a TREE whose libraries lack exported symbols, change the size of data symbols or lack version definitions of the current provider's; each difference becomes a warning and the journal records it
+
+.TP
+\fB\-\-expect\-lib\-change\fR
+refuse a give back to the base when its libraries are the bytes recorded when the take over replaced them
 
 .TP
 \fB\-\-dry\-run\fR

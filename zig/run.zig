@@ -57,6 +57,8 @@ const prefix_mod = @import("prefix.zig");
 const dirseal = @import("dirseal.zig");
 const faultmount = if (@import("builtin").is_test) @import("faultmount.zig") else struct {};
 const verify_mod = @import("verify.zig");
+const abi_mod = @import("abi.zig");
+const soname = @import("soname.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
@@ -734,6 +736,18 @@ pub fn isForwarder(a: Allocator, path: []const u8, rel: []const u8) bool {
     if (!std.mem.endsWith(u8, resolved, tail)) return false;
     const st = fsx.statAt(fsx.cwd, path, true) catch return false;
     return st.isDir();
+}
+
+/// `--end-condition` is recorded for the forwarders among the modules of a
+/// run; a run with none refuses it.
+fn requireForwarderFor(r: *R, rels: []const []const u8) E!void {
+    if (r.spec.end_condition.len == 0) return;
+    const a = r.a;
+    for (rels) |rel| {
+        const path = admin.abspath(a, try std.fs.path.join(a, &.{ r.spec.software, rel }));
+        if (isForwarder(a, path, rel)) return;
+    }
+    return r.refuse("--end-condition is for a take over of a forwarder, and none of the modules of this run ({s}) is a link made by forward at its install path", .{try std.mem.join(a, ", ", rels)});
 }
 
 fn guardLiveInstall(r: *R, rel: []const u8) E!void {
@@ -2466,6 +2480,7 @@ fn publish(r: *R) E!void {
     }
     try refuseStaleLive(r);
     try validatePublicationSet(r);
+    try checkInterfaces(r);
     const run_id = r.str("run_id");
     for (r.list("modules_plan")) |m| {
         try prepareBackup(r, m);
@@ -2494,12 +2509,58 @@ fn publish(r: *R) E!void {
     _ = a;
 }
 
+/// The tree a link at `live` led to when the plan was made, as an absolute
+/// path: the recorded link text, resolved against the directory of `live`.
+fn recordedProvider(a: Allocator, live: []const u8, link_text: []const u8) []const u8 {
+    if (link_text.len > 0 and link_text[0] == '/') return admin.abspath(a, link_text);
+    const joined = std.fs.path.join(a, &.{ std.fs.path.dirname(live) orelse "/", link_text }) catch return link_text;
+    return admin.abspath(a, joined);
+}
+
+/// Set the exported interface of the provider a forwarder link leads to
+/// against the one of the generation that will replace it, before any
+/// directory moves. A difference refuses the run unless --allow-abi-change is
+/// given; with it, the journal keeps the findings.
+fn checkInterfaces(r: *R) E!void {
+    const a = r.a;
+    for (r.list("modules_plan"), 0..) |m, i| {
+        if (!linkMode(m)) continue;
+        const old = recordedProvider(a, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "old_link_target")));
+        const staged = s(pyfmt.get(m, "staged"));
+        const generation = if (isKind(staged, "dir")) staged else s(pyfmt.get(m, "retired"));
+        const report = try abi_mod.compare(a, old, generation);
+        const found = try abi_mod.lines(a, report, old, generation);
+        for (report.notes) |n| log("note: {s}", .{n});
+        if (found.len == 0) continue;
+        if (!r.spec.allow_abi_change) {
+            const listed = try std.mem.join(a, "; ", found);
+            return r.refuse("the interface of the generation {s} differs from the one of {s}: {s}; pass --allow-abi-change to take over anyway", .{ generation, old, listed });
+        }
+        for (found) |line| log("warning: {s}", .{line});
+        r.setItem("modules_plan", i, "abi_override", .{ .bool = true });
+        r.setItem("modules_plan", i, "abi_findings", try abi_mod.toPy(a, report));
+    }
+}
+
+/// Record the old and the new target of a take over and the digests of the
+/// library files of both, as `forward` records them.
+fn recordTakeOver(r: *R, i: usize, m: Py) E!void {
+    const a = r.a;
+    const old = recordedProvider(a, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "old_link_target")));
+    const new = s(pyfmt.get(m, "retired"));
+    r.setItem("modules_plan", i, "old_target", Py.s(old));
+    r.setItem("modules_plan", i, "new_target", Py.s(new));
+    r.setItem("modules_plan", i, "old_libs", try soname.digestsPy(a, try soname.digests(a, old)));
+    r.setItem("modules_plan", i, "new_libs", try soname.digestsPy(a, try soname.digests(a, new)));
+}
+
 fn publishSteps(r: *R) E!void {
     const a = r.a;
     try normalizeBaseline(r);
     for (r.list("modules_plan"), 0..) |m, i| {
         const rel = s(pyfmt.get(m, "rel"));
         const method = if (linkMode(m)) blk: {
+            try recordTakeOver(r, i, m);
             try retargetLive(r, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "retired")), try a.print("swap:{s}", .{rel}));
             break :blk "link-retarget";
         } else try swapPair(r, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "retired")), r.faults(), try a.print("swap:{s}", .{rel}));
@@ -2848,6 +2909,7 @@ pub fn run(r: *R, probes: Py, ledger_policy: Py) E!Result {
     const learned = try learnRels(r);
     const rels = learned.rels;
     for (rels) |rel| try guardLiveInstall(r, rel);
+    try requireForwarderFor(r, rels);
     const run_id = chooseRunId(a, r.spec);
     const l = try lockRoot(r);
     return released(r, l, startLocked(r, learned, run_id, probes, policy));
@@ -2962,6 +3024,8 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
         .{ .key = "generation_removed_at", .value = .null },
     });
     if (r.spec.build_dir) |bd| try j_entries.append(a, .{ .key = "build_dir", .value = Py.s(admin.abspath(a, bd)) });
+    if (r.spec.end_condition.len > 0) try j_entries.append(a, .{ .key = "end_condition", .value = Py.s(r.spec.end_condition) });
+    if (r.spec.allow_abi_change) try j_entries.append(a, .{ .key = "allow_abi_change", .value = .{ .bool = true } });
     r.journal = .{ .dict = j_entries.items };
     try guardRecordedStage(r);
     atomic.makedirs(runDir(a, r.spec.state_root, run_id)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
@@ -3008,6 +3072,8 @@ fn specFromJournal(a: Allocator, state_root: []const u8, run_id: []const u8, j: 
         .prepare_executable = if (pyfmt.get(j, "prepare_executable")) |p| (if (p == .str) p.str else null) else null,
         .ledger_config = if (pyfmt.get(j, "ledger_config")) |p| (if (p == .str and p.str.len > 0) p.str else null) else null,
         .build_dir = if (pyfmt.get(j, "build_dir")) |p| (if (p == .str and p.str.len > 0) p.str else null) else null,
+        .end_condition = s(pyfmt.get(j, "end_condition")),
+        .allow_abi_change = pyfmt.truthy(pyfmt.get(j, "allow_abi_change")),
     };
 }
 

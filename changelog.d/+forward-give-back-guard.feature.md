@@ -1,0 +1,1 @@
+`forward --expect-lib-change` refuses a give back to the base when the libraries of the base tree have the digests recorded when the take over replaced them, since the base then lacks the fix. Without the flag that case prints a warning and proceeds. `forward --json` carries `base_libs_changed`.

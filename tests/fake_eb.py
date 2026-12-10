@@ -46,13 +46,26 @@ def _write(path, data):
     os.replace(tmp, path)
 
 
-def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide=True, little=True, soname=None):
+def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide=True, little=True, soname=None, symbols=(), versions=()):
     """A tiny ELF shared object with these dynamic entries, readable by ``readelf -d``.
 
     Its one PT_LOAD maps the whole file, so the dynamic string table is found
     the way the loader finds it; ``interp`` adds a PT_INTERP.
+
+    ``symbols`` adds a .dynsym with these entries and ``versions`` a
+    .gnu.version_d with these version names, behind a section header table
+    (ELF64 little-endian only). An entry of ``symbols`` is ``(name, type,
+    size)`` or a dict with ``name``, ``type``, ``size`` and optionally
+    ``bind``, ``visibility`` and ``defined``. ``type`` is ``func``, ``object``,
+    ``tls``, ``ifunc`` or ``notype``; ``bind`` is ``global`` (the default),
+    ``weak`` or ``local``; ``visibility`` is ``default``, ``protected``,
+    ``hidden`` or ``internal``; ``defined`` false makes an undefined symbol.
     """
     import struct
+
+    extended = bool(symbols) or bool(versions)
+    if extended and not (wide and little):
+        raise ValueError("symbols and versions need an ELF64 little-endian file")
 
     order = "<" if little else ">"
     dynstr = b"\x00"
@@ -61,6 +74,29 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
         if value is not None:
             tags.append((tag, len(dynstr)))
             dynstr += value.encode("utf-8") + b"\x00"
+    sym_rows = []
+    ver_rows = []
+    if extended:
+        kinds = {"notype": 0, "object": 1, "func": 2, "tls": 6, "ifunc": 10}
+        binds = {"local": 0, "global": 1, "weak": 2}
+        visibilities = {"default": 0, "internal": 1, "hidden": 2, "protected": 3}
+        for entry in symbols:
+            if not isinstance(entry, dict):
+                entry = dict(zip(("name", "type", "size"), entry))
+            sym_rows.append(
+                (
+                    len(dynstr),
+                    (binds[entry.get("bind", "global")] << 4) | kinds[entry["type"]],
+                    visibilities[entry.get("visibility", "default")],
+                    1 if entry.get("defined", True) else 0,
+                    entry.get("size", 0),
+                )
+            )
+            dynstr += entry["name"].encode("utf-8") + b"\x00"
+        if versions:
+            for name in [soname or "libfake.so"] + list(versions):
+                ver_rows.append(len(dynstr))
+                dynstr += name.encode("utf-8") + b"\x00"
     ehsize, phsize, dynsize = (64, 56, 16) if wide else (52, 32, 8)
     count = 3 if interp is not None else 2
     interp_off = ehsize + phsize * count
@@ -72,7 +108,36 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
     file_size = str_off + len(dynstr)
     ident = b"\x7fELF" + bytes([2 if wide else 1, 1 if little else 2, 1, 0, 0]) + b"\x00" * 7
     head = "HHIQQQIHHHHHH" if wide else "HHIIIIIHHHHHH"
-    ehdr = ident + struct.pack(order + head, 3, machine, 1, 0, ehsize, 0, 0, ehsize, phsize, count, 0, 0, 0)
+    tail = b""
+    shoff = shnum = shentsize = 0
+    if extended:
+        sym_off = (file_size + 7) // 8 * 8
+        syms = b"\x00" * 24 + b"".join(
+            struct.pack("<IBBHQQ", name, info, other, shndx, 0, size) for name, info, other, shndx, size in sym_rows
+        )
+        ver_off = sym_off + len(syms)
+        verdefs = b""
+        for index, name_off in enumerate(ver_rows):
+            last = index == len(ver_rows) - 1
+            verdefs += struct.pack("<HHHHIII", 1, 1 if index == 0 else 0, index + 1, 1, 0, 20, 0 if last else 28)
+            verdefs += struct.pack("<II", name_off, 0)
+        shoff = (ver_off + len(verdefs) + 7) // 8 * 8
+        sections = [
+            (0, 0, 0, 0, 0, 0),
+            (3, str_off, len(dynstr), 0, 0, 0),
+            (11, sym_off, len(syms), 1, 1, 24),
+        ]
+        if ver_rows:
+            sections.append((0x6FFFFFFD, ver_off, len(verdefs), 1, len(ver_rows), 0))
+        table_bytes = b"".join(
+            struct.pack("<IIQQQQIIQQ", 0, kind, 0, 0, off, size, link, info, 8, entsize)
+            for kind, off, size, link, info, entsize in sections
+        )
+        tail = (
+            b"\x00" * (sym_off - file_size) + syms + verdefs + b"\x00" * (shoff - ver_off - len(verdefs)) + table_bytes
+        )
+        shnum, shentsize = len(sections), 64
+    ehdr = ident + struct.pack(order + head, 3, machine, 1, 0, ehsize, shoff, 0, ehsize, phsize, count, shentsize, shnum, 0)
 
     def phdr(p_type, p_offset, p_vaddr, p_filesz, p_align):
         if wide:
@@ -87,7 +152,7 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
         for tag, value in entries
     )
     padding = b"\x00" * (dyn_off - interp_off - len(interp_bytes))
-    return ehdr + table + interp_bytes + padding + dyns + dynstr
+    return ehdr + table + interp_bytes + padding + dyns + dynstr + tail
 
 
 def _record_prefix(generation, root):

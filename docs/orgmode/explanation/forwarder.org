@@ -69,7 +69,32 @@ The path carries the mechanism, so anything that did not go through it keeps its
 - Anything a different =RPATH= entry resolves first, such as an earlier directory on the list with a library of the same name.
 
 =forward= checks that the new tree has every shared-library SONAME that the tree it replaces has.
-It does not check that a symbol a consumer needs exists, that the tree runs on the CPU in use, or that the same SONAME carries a compatible ABI; those are the caller's to check.
+=forward= and the take over by =run= then set the exported interface of each library against the library of the same SONAME in the new tree.
+
+** What the interface check covers and what it does not
+
+The check reads =.dynsym=, =.dynstr= and =.gnu.version_d= of ELF64 little-endian files, with no external tool.
+It refuses a switch when the new library
+
+- lacks a symbol the current one exports (defined, global or weak, function, data object, thread-local or indirect function, default or protected visibility);
+- gives a data or thread-local symbol another size. A consumer that references a data symbol of a shared library usually gets a copy of it in its own data segment, made by a copy relocation, and the size of that copy comes from the library it was linked against. A library that grows or shrinks the symbol then disagrees with every consumer already built;
+- lacks a symbol version definition the current one has, which a consumer built against that version needs to resolve its references.
+
+It does not check:
+
+- types or struct layouts. A function that takes a struct keeps its name when a field moves;
+- function signatures. The dynamic symbol table holds names and sizes, not parameter lists;
+- inline functions, templates and macros. C++ code that a header instantiates in the consumer is compiled into the consumer and invisible here;
+- the sizes of functions, which change with every optimisation;
+- that the tree runs on the CPU in use.
+
+=abidiff= from libabigail, run on the two libraries with debug information, covers types and layouts, and it is a manual step: the debug information of a production build is often stripped, and the report needs a reader.
+A file that is not ELF64 little-endian, or whose tables point outside the file, is reported as skipped and does not stop the switch.
+=--allow-abi-change= accepts the differences it found and records them.
+
+A give back adds one more check, on the libraries themselves: the base stack has to hold new library files before a give back makes sense.
+=--expect-lib-change= refuses a give back to a base whose =lib= and =lib64= files are the bytes the take over replaced; without the flag the give back prints a warning.
+=forward --check= notices the opposite change, a library file under the current target that no longer has the digest recorded for it.
 
 ** What a running process keeps
 
@@ -87,7 +112,7 @@ Judge coverage from the file each needed library resolves to, for instance with 
 
 ** Standing check
 
-=forward --check= walks the recorded forwarders and exits 1 on any finding: a live path that is not a link, a link that leads somewhere other than the last record says, a missing target, a module file that differs from its recorded hash, a base module file that differs from the digest taken at adopt time, and, with =--max-age-days=, a take over older than that.
+=forward --check= walks the recorded forwarders and exits 1 on any finding: a live path that is not a link, a link that leads somewhere other than the last record says, a missing target, a module file that differs from its recorded hash, a base module file that differs from the digest taken at adopt time, a library file under the current target whose digest differs from the recorded one (=generation-libs-changed= for a hidden generation, =base-libs-changed= for the base tree, which is how a republished base library is noticed), and, with =--max-age-days=, a take over older than that.
 It is a mode of =forward= because it reads the same records and takes the same state-root options.
 
 ** Other nodes see the change late
