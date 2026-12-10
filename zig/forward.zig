@@ -1228,10 +1228,9 @@ fn currentTarget(a: Allocator, live: []const u8) ?[]const u8 {
 }
 
 /// How the forwarder `s_` relates to `target`: a hidden generation beside the
-/// stable path, the base stack's tree, or anything else.
+/// stable path, a tree under a base root its record names, or anything else.
 fn targetKind(a: Allocator, s_: Standing, target: []const u8) []const u8 {
     if (isGeneration(s_.live, target)) return "generation";
-    if (s_.base_target.len > 0 and std.mem.eql(u8, admin.abspath(a, s_.base_target), target)) return "base";
     for (s_.base_roots) |root| if (admin.isWithin(a, target, admin.abspath(a, root))) return "base";
     return "other";
 }
