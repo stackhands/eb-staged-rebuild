@@ -508,6 +508,21 @@ fn prepare(c: *admin.Ctx, j: Py, p_text: []const u8) void {
     if (!prepared_ok) writeFileAt(c, prepared, p_text, a.print("forward.prepare:{s}", .{rel}) catch oom(), if (existed) live_module else null);
 }
 
+/// The module text a journal in state `created` stands for: the prepared
+/// file when it was written, else the module file of the other stack read
+/// again with its tree path replaced by the stable path.
+fn preparedText(c: *admin.Ctx, j: Py) []const u8 {
+    const m = entryOf(j);
+    const prepared = text(pyfmt.get(m, "prepared"));
+    if (std.mem.eql(u8, kindOf(prepared), "file")) return readAll(c, prepared);
+    const source = text(pyfmt.get(j, "module_file"));
+    if (!std.mem.eql(u8, kindOf(source), "file")) refuse("{s} is not a regular file; the forward cannot be continued", .{source});
+    var count: usize = 0;
+    const out = redirect(c.a, readAll(c, source), text(pyfmt.get(j, "new_target")), text(pyfmt.get(m, "live_software")), &count);
+    if (count == 0) refuse("{s} no longer contains {s}", .{ source, text(pyfmt.get(j, "new_target")) });
+    return out;
+}
+
 /// Put the forwarder at the stable path. Safe to run again after a stop at
 /// any step: what is on disk says how far the last attempt got.
 fn install(c: *admin.Ctx, j_in: Py, path: []const u8) Py {
@@ -632,8 +647,7 @@ fn drive(c: *admin.Ctx, state_root: []const u8, path: []const u8, j_in: Py, o: O
             const left = deliver(c, state_root, j, "started", "outbox.forward.started", null);
             if (pendingExit(c, left, "nothing was changed", "run forward again", pol)) |code| return code;
         }
-        const source = plan_text orelse readAll(c, text(pyfmt.get(entryOf(j), "prepared")));
-        prepare(c, j, source);
+        prepare(c, j, plan_text orelse preparedText(c, j));
         j = dictSet(a, j, "state", Py.s("publishing"));
         j = save(c, path, j, "journal.forward.publishing");
     } else if (pol != null) {
