@@ -29,10 +29,10 @@ pub const Mount = struct { device: []const u8, root: []const u8, point: []const 
 /// device.
 pub const Source = struct { device: []const u8, path: []const u8 };
 
-const links = [_]struct { name: []const u8, what: []const u8 }{
-    .{ .name = "exe", .what = "runs a program in it" },
-    .{ .name = "cwd", .what = "has its working directory in it" },
-    .{ .name = "root", .what = "has its root directory in it" },
+const links = [_]struct { name: []const u8, what: []const u8, label: []const u8 }{
+    .{ .name = "exe", .what = "runs a program in it", .label = "executable" },
+    .{ .name = "cwd", .what = "has its working directory in it", .label = "working directory" },
+    .{ .name = "root", .what = "has its root directory in it", .label = "root directory" },
 };
 
 fn octal(b: u8) bool {
@@ -572,6 +572,257 @@ fn usersLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit
         while (lines.next()) |line| scan.uses(pid, mapped(line), "maps a file in it");
     }
     return found;
+}
+
+// ---- who holds a tree -----------------------------------------------------
+//
+// `holders` answers a different question from `users`: not whether anything
+// uses a tree, but which processes do, for several trees at once. It reads
+// the same places in /proc and keeps what each process holds, as data;
+// `classify` sets that data against the trees, so a test needs no /proc.
+
+/// One path a process holds: its executable, working directory, root
+/// directory, an open file or a mapped file.
+pub const Held = struct {
+    path: []const u8,
+    what: []const u8,
+    /// The path is the leading part of a longer one, cut at the length the
+    /// kernel returned.
+    truncated: bool = false,
+};
+
+/// What /proc says of one process.
+pub const Proc = struct {
+    pid: u64,
+    /// The real user id.
+    uid: u32,
+    comm: []const u8,
+    /// Seconds since the epoch.
+    start: f64,
+    held: []const Held,
+    /// False when the files of the process could not be read, for a process
+    /// of another user, or a path too long to read.
+    readable: bool = true,
+};
+
+/// A process that holds a path under a tree, with the first such path.
+pub const Holder = struct {
+    pid: u64,
+    uid: u32,
+    comm: []const u8,
+    start: f64,
+    path: []const u8,
+    what: []const u8,
+};
+
+pub const Classified = struct {
+    /// For each tree given, in order, the processes that hold a path under it.
+    trees: []const []const Holder,
+    /// How many processes could not be read.
+    unreadable: usize,
+};
+
+fn startsWith(path: []const u8, prefix: []const u8) bool {
+    return std.mem.startsWith(u8, path, prefix);
+}
+
+/// Whether `held` lies under `tree`. A truncated path counts when it starts
+/// with the tree or the tree starts with it.
+fn under(held: Held, tree: []const u8) bool {
+    if (held.truncated) return startsWith(held.path, tree) or startsWith(tree, held.path);
+    return within(held.path, tree);
+}
+
+/// The processes of `procs` that hold a path under each of `trees`, one entry
+/// for each process and tree, in the order of `procs`. A tree that is another
+/// one's prefix is not special: a path under both appears under both.
+pub fn classify(a: Allocator, trees: []const []const u8, procs: []const Proc) Classified {
+    const out = a.alloc([]const Holder, trees.len) catch oom();
+    var unreadable: usize = 0;
+    for (procs) |p| if (!p.readable) {
+        unreadable += 1;
+    };
+    for (trees, out) |tree, *slot| {
+        var found: std.ArrayList(Holder) = .empty;
+        for (procs) |p| {
+            for (p.held) |h| if (under(h, tree)) {
+                found.append(a, .{ .pid = p.pid, .uid = p.uid, .comm = p.comm, .start = p.start, .path = h.path, .what = h.what }) catch oom();
+                break;
+            };
+        }
+        slot.* = found.items;
+    }
+    return .{ .trees = out, .unreadable = unreadable };
+}
+
+/// The pid-independent fields of /proc/PID/stat that holders reads.
+const StatFields = struct { flags: u64, start_ticks: u64 };
+
+/// `flags` (field 9) and `starttime` (field 22) of a /proc/PID/stat line. The
+/// command name, field 2, sits in parentheses and may hold spaces and
+/// parentheses, so the fields count from the last closing one.
+fn parseStat(text: []const u8) ?StatFields {
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
+    var index: usize = 0;
+    var flags: ?u64 = null;
+    while (it.next()) |tok| : (index += 1) {
+        const clean = std.mem.trim(u8, tok, "\n");
+        if (index == 6) flags = std.fmt.parseInt(u64, clean, 10) catch return null;
+        if (index == 19) {
+            const ticks = std.fmt.parseInt(u64, clean, 10) catch return null;
+            return .{ .flags = flags orelse return null, .start_ticks = ticks };
+        }
+    }
+    return null;
+}
+
+const Status = struct { name: []const u8, uid: u32 };
+
+/// The `Name` and the real user id of a /proc/PID/status text.
+fn parseStatus(text: []const u8) ?Status {
+    var name: ?[]const u8 = null;
+    var uid: ?u32 = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (startsWith(line, "Name:")) name = std.mem.trim(u8, line["Name:".len..], " \t");
+        if (startsWith(line, "Uid:")) {
+            var it = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
+            uid = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+        }
+    }
+    return .{ .name = name orelse return null, .uid = uid orelse return null };
+}
+
+/// The boot time in seconds since the epoch from the text of /proc/stat.
+fn bootTime(text: []const u8) ?f64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!startsWith(line, "btime ")) continue;
+        const n = std.fmt.parseInt(u64, std.mem.trim(u8, line["btime ".len..], " \t"), 10) catch return null;
+        return @floatFromInt(n);
+    }
+    return null;
+}
+
+/// The clock tick of the times in /proc/PID/stat: the kernel's USER_HZ, which
+/// is 100 on every architecture this program supports.
+const user_hz = 100.0;
+
+/// The kernel marks its own threads with this flag in /proc/PID/stat.
+const pf_kthread = 0x00200000;
+
+const Fetched = union(enum) { ok: []const u8, denied, gone, failed };
+
+fn fetch(a: Allocator, path: []const u8) Fetched {
+    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch |err| return switch (err) {
+        error.AccessDenied => .denied,
+        error.NotFound, error.NoProcess => .gone,
+        else => .failed,
+    };
+    defer sys.close(fd);
+    const bytes = fsx.readAll(a, fd, 1 << 30) catch |err| switch (err) {
+        error.AccessDenied => return .denied,
+        error.NoProcess, error.NotFound => return .gone,
+        error.OutOfMemory => oom(),
+        else => return .failed,
+    };
+    return .{ .ok = bytes };
+}
+
+fn underAny(trees: []const []const u8, held: Held) bool {
+    for (trees) |t| if (under(held, t)) return true;
+    return false;
+}
+
+const Collect = struct {
+    a: Allocator,
+    trees: []const []const u8,
+    held: std.ArrayList(Held) = .empty,
+    readable: bool = true,
+
+    fn add(c: *Collect, path: []const u8, what: []const u8, truncated: bool) void {
+        const h: Held = .{ .path = path, .what = what, .truncated = truncated };
+        if (!underAny(c.trees, h)) return;
+        for (c.held.items) |x| if (std.mem.eql(u8, x.path, path) and x.truncated == truncated) return;
+        c.held.append(c.a, .{ .path = c.a.dupe(u8, path) catch oom(), .what = what, .truncated = truncated }) catch oom();
+    }
+
+    fn link(c: *Collect, t: Allocator, path: []const u8, what: []const u8, limit: usize) void {
+        if (readlink(t, path, limit)) |got| {
+            if (got) |l| c.add(l.path, what, l.filled);
+        } else |_| c.readable = false;
+    }
+};
+
+/// Every process of this node's /proc, with the paths of it that lie under
+/// one of `trees`. `a` holds the answer; each process is read into an arena
+/// on `scratch`, reset before the next. A kernel thread and a process that
+/// exits during the scan are left out.
+pub fn readProcs(a: Allocator, scratch: Allocator, trees: []const []const u8) []const Proc {
+    return readProcsLimit(a, scratch, trees, sys.path_max);
+}
+
+fn readProcsLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit: usize) []const Proc {
+    var out: std.ArrayList(Proc) = .empty;
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const boot: f64 = switch (fetch(a, "/proc/stat")) {
+        .ok => |text| bootTime(text) orelse 0,
+        else => 0,
+    };
+    for (numbers(a, "/proc")) |pid| {
+        _ = arena.reset(.retain_capacity);
+        const t = arena.allocator();
+        const base = t.print("/proc/{d}/", .{pid}) catch oom();
+        const stat_text = switch (fetch(t, std.mem.concat(t, u8, &.{ base, "stat" }) catch oom())) {
+            .ok => |x| x,
+            else => continue,
+        };
+        const stat = parseStat(stat_text) orelse continue;
+        if (stat.flags & pf_kthread != 0) continue;
+        const status_text = switch (fetch(t, std.mem.concat(t, u8, &.{ base, "status" }) catch oom())) {
+            .ok => |x| x,
+            else => continue,
+        };
+        const status = parseStatus(status_text) orelse continue;
+        var c: Collect = .{ .a = a, .trees = trees };
+        const maps = fetch(t, std.mem.concat(t, u8, &.{ base, "maps" }) catch oom());
+        switch (maps) {
+            .gone => continue,
+            .denied, .failed => c.readable = false,
+            .ok => |text| {
+                var lines = std.mem.splitScalar(u8, text, '\n');
+                while (lines.next()) |line| if (mapped(line)) |path| c.add(path, "mapped file", false);
+            },
+        }
+        if (c.readable) {
+            for (links) |l| c.link(t, std.mem.concat(t, u8, &.{ base, l.name }) catch oom(), l.label, limit);
+            const fds = std.mem.concat(t, u8, &.{ base, "fd" }) catch oom();
+            for (numbers(t, fds)) |fd| c.link(t, t.print("{s}/{d}", .{ fds, fd }) catch oom(), "open file", limit);
+        }
+        out.append(a, .{
+            .pid = pid,
+            .uid = status.uid,
+            .comm = a.dupe(u8, status.name) catch oom(),
+            .start = boot + @as(f64, @floatFromInt(stat.start_ticks)) / user_hz,
+            .held = c.held.items,
+            .readable = c.readable,
+        }) catch oom();
+    }
+    return out.items;
+}
+
+/// For each of `trees`, the processes on this node that hold a path under it,
+/// and how many processes could not be read. A tree is looked up by its real
+/// path, as `users` does; one that no longer exists is looked up as given.
+pub fn holders(a: Allocator, scratch: Allocator, trees: []const []const u8) Classified {
+    const real = a.alloc([]const u8, trees.len) catch oom();
+    for (trees, real) |t, *r| {
+        var rb: [sys.path_max]u8 = undefined;
+        r.* = if (fsx.realpath(fsx.cwd, t, &rb)) |p| a.dupe(u8, p) catch oom() else |_| t;
+    }
+    return classify(a, real, readProcs(a, scratch, real));
 }
 
 const dirent_name_at = @offsetOf(linux.dirent64, "name");
@@ -1827,4 +2078,107 @@ test "a directory chain a few thousand levels deep on a 64 KiB stack returns nul
     thread.join();
     const found = try box.result;
     try std.testing.expect(found == null);
+}
+
+test "classify lists each process once under each tree it holds a path in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const procs = [_]Proc{
+        .{ .pid = 10, .uid = 1000, .comm = "solver", .start = 100, .held = &.{
+            .{ .path = "/old/lib/libx.so.1", .what = "mapped file" },
+            .{ .path = "/old/lib/liby.so.1", .what = "mapped file" },
+            .{ .path = "/new/lib/libz.so.1", .what = "mapped file" },
+        } },
+        .{ .pid = 11, .uid = 1001, .comm = "shell", .start = 200, .held = &.{.{ .path = "/new/work", .what = "working directory" }} },
+        .{ .pid = 12, .uid = 1002, .comm = "other", .start = 300, .held = &.{.{ .path = "/older/lib/libx.so.1", .what = "mapped file" }} },
+        .{ .pid = 13, .uid = 0, .comm = "daemon", .start = 400, .held = &.{}, .readable = false },
+    };
+    const got = classify(a, &.{ "/old", "/new" }, &procs);
+    try std.testing.expectEqual(@as(usize, 1), got.unreadable);
+    try std.testing.expectEqual(@as(usize, 1), got.trees[0].len);
+    try std.testing.expectEqual(@as(u64, 10), got.trees[0][0].pid);
+    try std.testing.expectEqual(@as(u32, 1000), got.trees[0][0].uid);
+    try std.testing.expectEqualStrings("solver", got.trees[0][0].comm);
+    try std.testing.expectEqualStrings("/old/lib/libx.so.1", got.trees[0][0].path);
+    try std.testing.expectEqual(@as(usize, 2), got.trees[1].len);
+    try std.testing.expectEqual(@as(u64, 10), got.trees[1][0].pid);
+    try std.testing.expectEqual(@as(u64, 11), got.trees[1][1].pid);
+    try std.testing.expectEqualStrings("working directory", got.trees[1][1].what);
+}
+
+test "classify matches a deleted file, a truncated path and the tree itself" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const procs = [_]Proc{
+        .{ .pid = 1, .uid = 1, .comm = "a", .start = 0, .held = &.{.{ .path = "/t/bin/x (deleted)", .what = "executable" }} },
+        .{ .pid = 2, .uid = 1, .comm = "b", .start = 0, .held = &.{.{ .path = "/t/very/long/pre", .what = "open file", .truncated = true }} },
+        .{ .pid = 3, .uid = 1, .comm = "c", .start = 0, .held = &.{.{ .path = "/t", .what = "working directory" }} },
+        .{ .pid = 4, .uid = 1, .comm = "d", .start = 0, .held = &.{.{ .path = "/tt/x", .what = "mapped file" }} },
+        .{ .pid = 5, .uid = 1, .comm = "e", .start = 0, .held = &.{.{ .path = "/other/long", .what = "open file", .truncated = true }} },
+    };
+    const got = classify(a, &.{"/t"}, &procs);
+    try std.testing.expectEqual(@as(usize, 3), got.trees[0].len);
+    try std.testing.expectEqual(@as(u64, 1), got.trees[0][0].pid);
+    try std.testing.expectEqual(@as(u64, 2), got.trees[0][1].pid);
+    try std.testing.expectEqual(@as(u64, 3), got.trees[0][2].pid);
+    try std.testing.expectEqual(@as(usize, 0), got.unreadable);
+}
+
+test "classify with no process or no tree is empty" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none = classify(a, &.{"/t"}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), none.trees.len);
+    try std.testing.expectEqual(@as(usize, 0), none.trees[0].len);
+    const no_tree = classify(a, &.{}, &.{.{ .pid = 1, .uid = 1, .comm = "a", .start = 0, .held = &.{} }});
+    try std.testing.expectEqual(@as(usize, 0), no_tree.trees.len);
+}
+
+test "parseStat reads the flags and the start time after a command name with spaces and parentheses" {
+    const line = "4242 (my (odd) cmd) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 100 18446744073709551615\n";
+    const got = parseStat(line).?;
+    try std.testing.expectEqual(@as(u64, 4194304), got.flags);
+    try std.testing.expectEqual(@as(u64, 987654), got.start_ticks);
+    try std.testing.expect(parseStat("4242 (short) S 1 2 3") == null);
+    try std.testing.expect(parseStat("no parenthesis") == null);
+    try std.testing.expect(parseStat("1 (x) S 1 4242 4242 0 -1 x 100 0 0 0 1 2 0 0 20 0 1 0 5 1") == null);
+}
+
+test "parseStatus reads the name and the real user id" {
+    const text = "Name:\tpython3\nUmask:\t0022\nState:\tS (sleeping)\nUid:\t1000\t1001\t1002\t1003\nGid:\t1\t1\t1\t1\n";
+    const got = parseStatus(text).?;
+    try std.testing.expectEqualStrings("python3", got.name);
+    try std.testing.expectEqual(@as(u32, 1000), got.uid);
+    try std.testing.expect(parseStatus("Name:\tx\n") == null);
+    try std.testing.expect(parseStatus("Uid:\t5\n") == null);
+    try std.testing.expect(parseStatus("Name:\tx\nUid:\tnope\n") == null);
+}
+
+test "bootTime reads btime" {
+    try std.testing.expectEqual(@as(f64, 1700000000), bootTime("cpu  1 2 3\nbtime 1700000000\nprocesses 5\n").?);
+    try std.testing.expect(bootTime("cpu 1\n") == null);
+}
+
+test "readProcs finds this process by its working directory and leaves out other trees" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const procs = readProcs(a, std.testing.allocator, &.{cwd});
+    var me: ?Proc = null;
+    for (procs) |p| if (p.pid == @as(u64, @intCast(linux.getpid()))) {
+        me = p;
+    };
+    try std.testing.expect(me != null);
+    try std.testing.expect(me.?.readable);
+    try std.testing.expect(me.?.start > 1.0e9);
+    var found = false;
+    for (me.?.held) |h| found = found or (std.mem.eql(u8, h.what, "working directory") and std.mem.eql(u8, h.path, cwd));
+    try std.testing.expect(found);
+    const unrelated = readProcs(a, std.testing.allocator, &.{"/nonexistent-tree-for-the-test"});
+    for (unrelated) |p| try std.testing.expectEqual(@as(usize, 0), p.held.len);
 }
