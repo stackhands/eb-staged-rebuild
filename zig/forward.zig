@@ -305,9 +305,9 @@ fn stringList(a: Allocator, items: []const []const u8) Py {
 /// The library digests recorded for the base tree that a take over replaced.
 const Baseline = struct { libs: Py, run_id: []const u8 };
 
-/// The digests of the base libraries as the take over that made `generation`
-/// found them, from its record; when that record has none, the digests the
-/// newest complete forward recorded for the base tree `tree`.
+/// The digests of the libraries of the base tree `tree` as the take over that
+/// made `generation` found them, from its record; when that record has none,
+/// the digests the newest complete forward recorded for `tree`.
 fn baselineLibs(c: *admin.Ctx, state_root: []const u8, live: []const u8, generation: []const u8, tree: []const u8) ?Baseline {
     const a = c.a;
     var adopt: ?Baseline = null;
@@ -331,6 +331,7 @@ fn baselineLibs(c: *admin.Ctx, state_root: []const u8, live: []const u8, generat
             if (!admin.eqlStr(pyfmt.get(m, "retired_kind"), "generation")) continue;
             if (!std.mem.eql(u8, text(pyfmt.get(m, "live_software")), live)) continue;
             if (!std.mem.eql(u8, admin.abspath(a, text(pyfmt.get(m, "retired"))), generation)) continue;
+            if (!std.mem.eql(u8, admin.abspath(a, text(pyfmt.get(m, "old_target"))), tree)) continue;
             if (pyfmt.get(m, "old_libs")) |libs| return .{ .libs = libs, .run_id = text(pyfmt.get(j, "run_id")) };
         }
     }
