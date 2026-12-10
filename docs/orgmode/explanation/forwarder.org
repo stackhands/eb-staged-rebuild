@@ -1,0 +1,65 @@
+#+TITLE: Why a forwarder
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Why a forwarder
+
+A site layer on top of a read-only base stack often has to fix one package: a patch, a flag, a rebuilt dependency.
+Each package built in the layer afterwards records where it found that package, and the path it records decides which copy runs later.
+=forward= makes that path the local one before the fix exists, and lets the fix arrive, or go away, without a rebuild of the consumers.
+
+** What a forwarder is
+
+For a module that the base stack provides, a forwarder is two things in the local layer:
+
+- =software/NAME/VERSION= as a symbolic link to the base stack's tree of the same name and version;
+- a copy of the base module file, with every occurrence of the base tree's path replaced by the local =software/NAME/VERSION=.
+
+=module load NAME/VERSION= from the local layer then sets =EBROOTNAME= to the local path, and a consumer built with that module loaded finds the library through the local path, which the link resolves to the base tree.
+
+** Why the local path is the one binaries record
+
+EasyBuild links a consumer with the directories its dependencies' modules name, and writes them into =DT_RPATH= (or =DT_RUNPATH=).
+A consumer built against the base module records the base path, so a later fix in the local layer does not reach it: the loader goes to the base tree whatever the local layer contains.
+A consumer built against the forwarder's module file records the local path, =software/NAME/VERSION= in the local layer.
+That name stays the same while the thing behind it changes:
+
+#+begin_example
+adopt        local/software/demo/1  ->  base/software/demo/1
+take over    local/software/demo/1  =   a local build, a real directory
+give back    local/software/demo/1  ->  base/software/demo/1
+#+end_example
+
+Taking over exchanges the link for a local tree at the same path, as =run= does for any live directory.
+Giving back exchanges the local tree for a link to the base tree.
+The local generation is not deleted at once: it stays at =software/NAME/.VERSION.RUN_ID=, where =rollback= restores it and =gc= collects it by the rules that cover every hidden tree, the grace period, the usage log and =--check-in-use=.
+The consumer built before either change never needs a rebuild, because the path in its =RPATH= keeps its meaning.
+
+** What a forwarder does not reach
+
+The path carries the mechanism, so anything that did not go through it keeps its old behaviour:
+
+- Binaries of the base stack itself. They record the base paths, and the local layer never sees them.
+- Statically linked consumers. They carry a copy of the library and look at no path.
+- Consumers built before the forwarder existed. They record whatever path their build used, the base one if they were built against the base module.
+- Another CPU target. A forwarder belongs to one =software= tree, and a software tree belongs to one CPU target, so each target needs its own forwarder, from the base tree built for that target.
+- Anything a different =RPATH= entry resolves first, such as an earlier directory on the list with a library of the same name.
+
+=forward= checks that the new tree has every shared-library SONAME that the tree it replaces has.
+It does not check that a symbol a consumer needs exists, that the tree runs on the CPU in use, or that the same SONAME carries a compatible ABI; those are the caller's to check.
+
+** Why the exchange keeps the path in place
+
+Giving back a local directory means a link replaces a directory.
+=renameat2(RENAME_EXCHANGE)= exchanges two entries whatever they are, so one call puts the link in place and the directory under the hidden name, and a reader of the path sees either one.
+The fallback for a filesystem that refuses that flag is three ordinary renames, because a plain =rename= cannot replace a directory with a link.
+The live path is missing between the first two of them, as in the fallback of =run=; the journal records each step, and running =forward= again, or =rollback=, restores the names from what is on disk.
+Retargeting a link needs none of this: a new link renames over the old one, which is atomic.
+
+** Other nodes see the change late
+
+A link retarget is a change to a directory entry.
+A client of a network file system caches entries and attributes: on a Network File System (NFS) client the default attribute cache lasts up to 60 seconds, so a node can keep resolving the old target for that long after =forward= finished on the node that ran it.
+A process that already loaded a library keeps what it loaded; the next load resolves the path again.
+After a retarget or a give-back, wait out the cache of the clients, or look at the path from a second node, before starting work that must use the new tree.
+Taking over changes a directory entry too, and shows the same delay.

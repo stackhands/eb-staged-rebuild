@@ -599,7 +599,7 @@ def forward_fixture(root, kind):
             handle.write(f"from {name}\n")
         os.makedirs(os.path.join(root, name, "modules", "all", "demo"))
         with open(os.path.join(root, name, "modules", "all", "demo", "1.lua"), "w") as handle:
-            handle.write(f'local root = "{tree}"\nsetenv("EBROOTDEMO", root)\n')
+            handle.write(f'local root = "{tree}"\nsetenv("EBROOTDEMO", root)\n-- from {name}\n')
     live = os.path.join(root, "software", "demo", "1")
     module = os.path.join(root, "modules", "all", "demo", "1.lua")
     if kind == "give back" or kind == "give back, rename fallback":
@@ -609,7 +609,7 @@ def forward_fixture(root, kind):
     if kind == "retarget":
         os.symlink(os.path.join(root, "other", "software", "demo", "1"), live)
         with open(module, "w") as handle:
-            handle.write(f'local root = "{live}"\nsetenv("EBROOTDEMO", root)\n')
+            handle.write(f'local root = "{live}"\nsetenv("EBROOTDEMO", root)\n-- from other\n')
 
 
 def forward_args(root):
@@ -653,14 +653,14 @@ def forward_forced(root, kind):
 
 def forward_expected(root, kind, rolled_back):
     """The outcome a forward, or its rollback, must end with."""
-    forwarded = 'local root = "W/software/demo/1"\nsetenv("EBROOTDEMO", root)\n'
+    forwarded = 'local root = "W/software/demo/1"\nsetenv("EBROOTDEMO", root)\n-- from base\n'
     if not rolled_back:
         hidden = [".1.f1"] if kind.startswith("give back") else []
         return {"live": "link W/base/software/demo/1", "payload": "from base\n", "module": forwarded, "hidden": hidden, "state": "complete"}
     if kind == "adopt":
         return {"live": "missing", "payload": None, "module": None, "hidden": [], "state": "rolled_back"}
     if kind == "retarget":
-        return {"live": "link W/other/software/demo/1", "payload": "from other\n", "module": forwarded, "hidden": [], "state": "rolled_back"}
+        return {"live": "link W/other/software/demo/1", "payload": "from other\n", "module": forwarded.replace("from base", "from other"), "hidden": [], "state": "rolled_back"}
     original = 'local root = "W/software/demo/1"\nsetenv("EBROOTDEMO", root)\n'
     return {"live": "dir", "payload": "old\n", "module": original, "hidden": [], "state": "rolled_back"}
 

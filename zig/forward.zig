@@ -755,11 +755,14 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
         if (o.json) printDocument(a, document(a, p, null, if (p.unchanged or !std.mem.eql(u8, p.old_kind, "directory")) null else hidden, "dry-run", true));
         return 0;
     }
-    const l = admin.lock(c, state_root, o.lock_timeout);
-    defer admin.release(l);
     const parts = splitModule(o.module) orelse
         refuse("--module must be NAME/VERSION, two names with one slash between them: '{s}'", .{o.module});
     const live = admin.abspath(a, std.fs.path.join(a, &.{ o.software, parts.name, parts.version }) catch oom());
+    // The checks run once before the lock, so a refusal leaves the state
+    // root as it was, and again under it.
+    if (unfinished(c, state_root, live) == null) _ = inspect(c, o, state_root);
+    const l = admin.lock(c, state_root, o.lock_timeout);
+    defer admin.release(l);
     if (unfinished(c, state_root, live)) |open| {
         const same = std.mem.eql(u8, text(pyfmt.get(open, "new_target")), admin.abspath(a, o.to));
         if (!same) refuse("forward {s} of {s} is unfinished with another provider tree; run it again with --to {s}, or roll it back", .{ text(pyfmt.get(open, "run_id")), live, text(pyfmt.get(open, "new_target")) });

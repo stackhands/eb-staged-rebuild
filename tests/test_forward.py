@@ -36,8 +36,12 @@ class ForwardCase(unittest.TestCase):
             write(os.path.join(tree, "lib", soname + ".0"), elf_bytes(soname=soname))
             os.symlink(soname + ".0", os.path.join(tree, "lib", soname))
         module_file = os.path.join(self.root, name, "modules", "all", "demo", "1.lua")
-        write(module_file, lua(tree))
+        write(module_file, lua(tree) + "-- from the base stack\n")
         return tree, module_file
+
+    def forwarded(self):
+        """The module file a forward writes for the base1 provider."""
+        return lua(self.live) + "-- from the base stack\n"
 
     def forward(self, provider, *extra, reason="test", run_id=None):
         tree, module_file = provider
@@ -82,7 +86,7 @@ class AdoptTests(ForwardCase):
         self.assertTrue(os.path.islink(self.live))
         self.assertEqual(os.readlink(self.live), self.base[0])
         self.assertEqual(_read(os.path.join(self.live, "PAYLOAD")), "from base 1\n")
-        self.assertEqual(_read(self.module), lua(self.live))
+        self.assertEqual(_read(self.module), self.forwarded())
         journal = self.journal("f1")
         self.assertEqual(journal["kind"], "forward")
         self.assertEqual(journal["state"], "complete")
@@ -195,7 +199,7 @@ class GiveBackTests(ForwardCase):
         self.assertTrue(os.path.islink(self.live))
         kept = os.path.join(self.software, "demo", ".1.f1")
         self.assertEqual(_read(os.path.join(kept, "PAYLOAD")), "old\n")
-        self.assertEqual(_read(self.module), lua(self.live))
+        self.assertEqual(_read(self.module), self.forwarded())
         journal = self.journal("f1")
         self.assertEqual(journal["old_kind"], "directory")
         self.assertEqual(journal["modules_plan"][0]["retired"], kept)
@@ -263,7 +267,7 @@ class RetargetTests(ForwardCase):
         self.ok(self.forward(self.other, run_id="f2"))
         self.ok(self.rollback("f2"))
         self.assertEqual(os.readlink(self.live), self.base[0])
-        self.assertEqual(_read(self.module), lua(self.live))
+        self.assertEqual(_read(self.module), self.forwarded())
 
     def test_a_target_without_the_sonames_of_the_current_one_is_refused(self):
         bare = self._provider("base3", "from base 3\n", sonames=())
