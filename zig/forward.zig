@@ -38,10 +38,18 @@ pub const Options = struct {
     software: []const u8,
     modules: []const u8,
     state_root: []const u8,
-    module: []const u8,
-    to: []const u8,
-    module_file: []const u8,
-    reason: []const u8,
+    module: []const u8 = "",
+    to: []const u8 = "",
+    module_file: []const u8 = "",
+    reason: []const u8 = "",
+    base_roots: []const []const u8 = &.{},
+    allow_foreign: bool = false,
+    allow_mismatch: bool = false,
+    convert_directory: bool = false,
+    end_condition: []const u8 = "",
+    check: bool = false,
+    max_age_days: ?f64 = null,
+    print_rpath_filter: bool = false,
     run_id: ?[]const u8 = null,
     dry_run: bool = false,
     json: bool = false,
@@ -63,7 +71,65 @@ const Plan = struct {
     action: []const u8,
     allowed: []const []const u8,
     unchanged: bool,
+    base_sha: []const u8 = "",
+    new_libs: []const soname.Digest = &.{},
+    old_libs: []const soname.Digest = &.{},
+    /// The hidden generation the old link led to, when it is one.
+    old_generation: ?[]const u8 = null,
 };
+
+/// The CPU target a path names: the components between `software/linux/`
+/// and the next `software` component, such as `x86_64/amd/zen2` or
+/// `x86_64/amd/zen2/accel/nvidia/cc80`. Null when the path has no
+/// `software/linux/ARCH/software` part.
+pub fn cpuTarget(path: []const u8) ?[]const u8 {
+    const marker = "/software/linux/";
+    const at = std.mem.find(u8, path, marker) orelse return null;
+    const rest = path[at + marker.len ..];
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, rest, pos, "software")) |at_sw| {
+        const end = at_sw + "software".len;
+        if (at_sw > 0 and rest[at_sw - 1] == '/' and (end == rest.len or rest[end] == '/')) return rest[0 .. at_sw - 1];
+        pos = at_sw + 1;
+    }
+    return null;
+}
+
+/// Whether `target` lies under one of the trusted roots: a base root given
+/// by --base-root, or a hidden generation beside the live path.
+fn trusted(a: Allocator, o: Options, live: []const u8, target: []const u8) bool {
+    for (o.base_roots) |root| if (admin.isWithin(a, target, admin.abspath(a, root))) return true;
+    return isGeneration(live, target);
+}
+
+/// Whether `target` is a hidden generation of `live`: a sibling named
+/// `.VERSION.RUN_ID`.
+fn isGeneration(live: []const u8, target: []const u8) bool {
+    const dir = std.fs.path.dirname(live) orelse return false;
+    const tdir = std.fs.path.dirname(target) orelse return false;
+    if (!std.mem.eql(u8, dir, tdir)) return false;
+    const prefix_ok = std.mem.startsWith(u8, std.fs.path.basename(target), ".");
+    const want = std.fmt.allocPrint(std.heap.page_allocator, ".{s}.", .{std.fs.path.basename(live)}) catch return false;
+    return prefix_ok and std.mem.startsWith(u8, std.fs.path.basename(target), want);
+}
+
+test "cpuTarget reads the arch parts between software/linux and the next software" {
+    const e = std.testing.expectEqualStrings;
+    try e("x86_64/amd/zen2", cpuTarget("/cvmfs/r/versions/2025.06/software/linux/x86_64/amd/zen2/software/demo/1").?);
+    try e("x86_64/generic", cpuTarget("/opt/software/linux/x86_64/generic/software/demo/1").?);
+    try e("aarch64/neoverse_v1", cpuTarget("/p/software/linux/aarch64/neoverse_v1/software/demo/1").?);
+    try e("x86_64/amd/zen3/accel/nvidia/cc80", cpuTarget("/p/software/linux/x86_64/amd/zen3/accel/nvidia/cc80/software/demo/1").?);
+    try std.testing.expect(cpuTarget("/opt/site/software/demo/1") == null);
+    try std.testing.expect(cpuTarget("/p/software/linux/x86_64/amd/zen2/demo/1") == null);
+    try std.testing.expect(cpuTarget("/p/software/linux/software/demo/1") == null);
+}
+
+test "isGeneration names the hidden siblings of the live path" {
+    try std.testing.expect(isGeneration("/s/demo/1", "/s/demo/.1.fix"));
+    try std.testing.expect(!isGeneration("/s/demo/1", "/s/demo/.2.fix"));
+    try std.testing.expect(!isGeneration("/s/demo/1", "/s/other/.1.fix"));
+    try std.testing.expect(!isGeneration("/s/demo/1", "/s/demo/1"));
+}
 
 var quiet = false;
 
@@ -211,6 +277,12 @@ fn linkTarget(a: Allocator, live: []const u8, link_text: []const u8) []const u8 
     return admin.abspath(a, joined);
 }
 
+fn libsDoc(a: Allocator, libs: []const soname.Digest) Py {
+    const out = a.alloc(Py.Entry, libs.len) catch oom();
+    for (libs, out) |l, *slot| slot.* = .{ .key = l.name, .value = Py.s(l.sha256) };
+    return .{ .dict = out };
+}
+
 fn stringList(a: Allocator, items: []const []const u8) Py {
     const out = a.alloc(Py, items.len) catch oom();
     for (items, out) |x, *slot| slot.* = Py.s(x);
@@ -274,25 +346,38 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
     if (deviceOf(c, existingAncestor(a, parent)) != deviceOf(c, existingAncestor(a, state_root)))
         refuse("{s} and the state root {s} are on different filesystems; forward keeps the tree it replaces beside the stable path, so put --state-root on the filesystem of the software tree", .{ live, state_root });
 
+    if (!trusted(a, o, live, tree) and !o.allow_foreign)
+        refuse("the target {s} is under no trusted root: pass --base-root with the base repository root that holds it, or --allow-foreign-target to accept it; whoever can write the target decides what every consumer of {s} runs", .{ tree, live });
+    if (cpuTarget(live)) |lt| if (cpuTarget(tree)) |tt| if (!std.mem.eql(u8, lt, tt) and !o.allow_mismatch)
+        refuse("the CPU target of {s} is {s} and the one of {s} is {s}; pass --allow-target-mismatch to forward across targets", .{ live, lt, tree, tt });
+
     const lk = kindOf(live);
     var old_kind: []const u8 = undefined;
     var old_target: ?[]const u8 = null;
     var action: []const u8 = undefined;
     var unchanged = false;
     var current_exists = false;
+    var old_generation: ?[]const u8 = null;
     if (std.mem.eql(u8, lk, "missing")) {
         old_kind = "missing";
         action = "adopt";
     } else if (std.mem.eql(u8, lk, "dir")) {
+        if (!o.convert_directory)
+            refuse("{s} is a real directory. forward does not convert a directory to a link: no rename replaces a directory with a link, so the path would be missing while it is converted, and a process that starts then fails to load or falls through to a later run-path entry. Adopt the name while its path is absent, or drain the users and pass --convert-directory", .{live});
         old_kind = "directory";
-        action = "give back";
+        action = "convert";
         current_exists = true;
     } else if (std.mem.eql(u8, lk, "symlink")) {
         old_kind = "link";
         action = "retarget";
         const link_text = readLink(a, live) orelse refuse("cannot read the link {s}", .{live});
         old_target = link_text;
-        if (std.mem.eql(u8, linkTarget(a, live, link_text), tree)) {
+        const resolved_old = linkTarget(a, live, link_text);
+        if (isGeneration(live, resolved_old)) {
+            old_generation = resolved_old;
+            action = "give back";
+        }
+        if (std.mem.eql(u8, resolved_old, tree)) {
             unchanged = true;
             action = "unchanged";
         }
@@ -317,7 +402,13 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
             refuse("{s} lacks {d} shared-library SONAME(s) that {s} provides: {s}; pass --allow-missing-soname NAME for each one that no consumer needs", .{ tree, blocking.items.len, live, listed });
         }
     }
+    const have = soname.digests(a, tree) catch oom();
+    const had: []const soname.Digest = if (current_exists) (soname.digests(a, live) catch oom()) else &.{};
     return .{
+        .base_sha = sha256Hex(a, source),
+        .new_libs = have,
+        .old_libs = had,
+        .old_generation = old_generation,
         .module = o.module,
         .live = live,
         .tree = tree,
@@ -406,6 +497,8 @@ fn newJournal(c: *admin.Ctx, o: Options, p: Plan, state_root: []const u8, run_id
         .{ .key = "status", .value = Py.s("pending") },
         .{ .key = "swap_method", .value = .null },
         .{ .key = "published_at", .value = .null },
+        .{ .key = "retired_kind", .value = if (p.old_generation != null) Py.s("generation") else .null },
+        .{ .key = "old_link_target", .value = Py.opt(p.old_target) },
     }) catch oom() };
     const items = a.alloc(Py, 1) catch oom();
     items[0] = entry;
@@ -426,6 +519,11 @@ fn newJournal(c: *admin.Ctx, o: Options, p: Plan, state_root: []const u8, run_id
         .{ .key = "old_target", .value = Py.opt(p.old_target) },
         .{ .key = "new_target", .value = Py.s(p.tree) },
         .{ .key = "allowed_missing_sonames", .value = stringList(a, p.allowed) },
+        .{ .key = "end_condition", .value = Py.s(o.end_condition) },
+        .{ .key = "base_module_sha256", .value = Py.s(p.base_sha) },
+        .{ .key = "new_libs", .value = libsDoc(a, p.new_libs) },
+        .{ .key = "old_libs", .value = libsDoc(a, p.old_libs) },
+        .{ .key = "base_roots", .value = stringList(a, o.base_roots) },
         .{ .key = "created_at", .value = .{ .float = t } },
         .{ .key = "updated_at", .value = .{ .float = t } },
         .{ .key = "completed_at", .value = .null },
@@ -464,6 +562,22 @@ fn linksTo(a: Allocator, path: []const u8, target: []const u8) bool {
     if (!std.mem.eql(u8, kindOf(path), "symlink")) return false;
     const got = readLink(a, path) orelse return false;
     return std.mem.eql(u8, got, target);
+}
+
+/// Refuse unless a lookup through `live` reaches the directory `target`
+/// names. The link text is not enough: on a parallel file system the lookup
+/// can lag the text by a few milliseconds, so the check retries for 2 s.
+fn reaches(a: Allocator, live: []const u8, target: []const u8) void {
+    const want = fsx.statAt(fsx.cwd, target, true) catch |err| refuse("{s}", .{main_mod.osError(a, err, target)});
+    var tries: usize = 0;
+    while (tries < 40) : (tries += 1) {
+        if (fsx.statAt(fsx.cwd, live, true)) |got| {
+            if (got.dev == want.dev and got.ino == want.ino) return;
+        } else |_| {}
+        var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    refuse("a lookup through {s} does not reach {s}", .{ live, target });
 }
 
 /// Whether the stable path already is the forwarder this journal makes.
@@ -567,6 +681,7 @@ fn install(c: *admin.Ctx, j_in: Py, path: []const u8) Py {
     } else {
         method = if (std.mem.eql(u8, old_kind, "directory")) "renameat2-exchange" else "rename";
     }
+    reaches(a, live, tree);
     j = setEntry(a, j, "status", Py.s("swapped"));
     j = setEntry(a, j, "swap_method", Py.s(method));
     j = setEntry(a, j, "published_at", .{ .float = admin.nowSeconds() });
@@ -733,6 +848,202 @@ fn unfinished(c: *admin.Ctx, state_root: []const u8, live: []const u8) ?Py {
     return null;
 }
 
+// ---- standing check and run-path filter -------------------------------------
+
+/// One forwarder the state root records: the newest complete record for a
+/// stable path, from a forward or from a run that took the link over.
+const Standing = struct {
+    live: []const u8,
+    module: []const u8,
+    expect_target: []const u8,
+    module_file: []const u8,
+    live_module: []const u8,
+    module_hash: []const u8,
+    base_source: []const u8,
+    base_target: []const u8,
+    base_hash: []const u8,
+    base_roots: []const []const u8,
+    when: f64,
+    take_over_at: ?f64,
+    run_id: []const u8,
+    libs: Py,
+};
+
+fn when(v: ?Py) ?f64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .int => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+/// The forwarders of a state root, one per stable path, newest record wins.
+/// A rolled back or unfinished record names nothing.
+fn standing(c: *admin.Ctx, state_root: []const u8) []const Standing {
+    const a = c.a;
+    var out: std.ArrayList(Standing) = .empty;
+    for (main_mod.listJournals(a, state_root)) |j| {
+        const kind = text(pyfmt.get(j, "kind"));
+        const is_forward = std.mem.eql(u8, kind, "forward");
+        if (!std.mem.eql(u8, text(pyfmt.get(j, "state")), "complete")) continue;
+        const plan = pyfmt.get(j, "modules_plan") orelse continue;
+        if (plan != .list) continue;
+        const at = when(pyfmt.get(j, "completed_at")) orelse 0;
+        for (plan.list) |m| {
+            var s_: Standing = undefined;
+            const live = text(pyfmt.get(m, "live_software"));
+            if (is_forward) {
+                s_ = .{
+                    .live = live,
+                    .module = text(pyfmt.get(j, "module")),
+                    .expect_target = text(pyfmt.get(j, "new_target")),
+                    .module_file = text(pyfmt.get(j, "module_file")),
+                    .live_module = text(pyfmt.get(m, "live_module")),
+                    .module_hash = text(pyfmt.get(m, "new_hash")),
+                    .base_source = text(pyfmt.get(j, "module_file")),
+                    .base_target = text(pyfmt.get(j, "new_target")),
+                    .base_hash = text(pyfmt.get(j, "base_module_sha256")),
+                    .base_roots = stringsOf(a, pyfmt.get(j, "base_roots")),
+                    .when = at,
+                    .take_over_at = null,
+                    .run_id = text(pyfmt.get(j, "run_id")),
+                    .libs = pyfmt.get(j, "new_libs") orelse .null,
+                };
+            } else if (admin.eqlStr(pyfmt.get(m, "retired_kind"), "generation")) {
+                s_ = .{
+                    .live = live,
+                    .module = "",
+                    .expect_target = text(pyfmt.get(m, "retired")),
+                    .module_file = "",
+                    .live_module = text(pyfmt.get(m, "live_module")),
+                    .module_hash = text(pyfmt.get(m, "new_hash")),
+                    .base_source = "",
+                    .base_target = "",
+                    .base_hash = "",
+                    .base_roots = &.{},
+                    .when = at,
+                    .take_over_at = at,
+                    .run_id = text(pyfmt.get(j, "run_id")),
+                    .libs = .null,
+                };
+            } else continue;
+            var replaced = false;
+            for (out.items) |*e| if (std.mem.eql(u8, e.live, live)) {
+                replaced = true;
+                if (e.when <= s_.when) {
+                    // A take over keeps what the forward before it recorded.
+                    if (s_.take_over_at != null) {
+                        s_.module = e.module;
+                        s_.module_file = e.module_file;
+                        s_.base_source = e.base_source;
+                        s_.base_target = e.base_target;
+                        s_.base_hash = e.base_hash;
+                        s_.base_roots = e.base_roots;
+                    }
+                    e.* = s_;
+                }
+            };
+            if (!replaced) out.append(a, s_) catch oom();
+        }
+    }
+    return out.items;
+}
+
+fn stringsOf(a: Allocator, v: ?Py) []const []const u8 {
+    const l = v orelse return &.{};
+    if (l != .list) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (l.list) |x| if (admin.str(x)) |sv| out.append(a, sv) catch oom();
+    return out.items;
+}
+
+fn finding(a: Allocator, s_: Standing, what: []const u8, detail: []const u8) Py {
+    return .{ .dict = a.dupe(Py.Entry, &.{
+        .{ .key = "live", .value = Py.s(s_.live) },
+        .{ .key = "module", .value = Py.s(s_.module) },
+        .{ .key = "finding", .value = Py.s(what) },
+        .{ .key = "detail", .value = Py.s(detail) },
+        .{ .key = "run_id", .value = Py.s(s_.run_id) },
+    }) catch oom() };
+}
+
+/// forward --check: walk the recorded forwarders and report what drifted.
+/// Returns 0 with no finding, 1 with any.
+fn check(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
+    const a = c.a;
+    var findings: std.ArrayList(Py) = .empty;
+    const rows = standing(c, state_root);
+    for (rows) |s_| {
+        const lk = kindOf(s_.live);
+        if (!std.mem.eql(u8, lk, "symlink")) {
+            findings.append(a, finding(a, s_, "not-a-link", a.print("{s} is {s}, not a link", .{ s_.live, lk }) catch oom())) catch oom();
+            continue;
+        }
+        const got = linkTarget(a, s_.live, readLink(a, s_.live) orelse "");
+        if (!std.mem.eql(u8, got, admin.abspath(a, s_.expect_target)))
+            findings.append(a, finding(a, s_, "target-changed", a.print("the link leads to {s}; the last record names {s}", .{ got, s_.expect_target }) catch oom())) catch oom();
+        if (fsx.statAt(fsx.cwd, s_.live, true)) |st| {
+            if (!st.isDir()) findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
+        } else |_| findings.append(a, finding(a, s_, "target-missing", a.print("a lookup through {s} fails", .{s_.live}) catch oom())) catch oom();
+        if (s_.live_module.len > 0) {
+            if (!std.mem.eql(u8, kindOf(s_.live_module), "file")) {
+                findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} is not a file", .{s_.live_module}) catch oom())) catch oom();
+            } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.live_module)), s_.module_hash)) {
+                findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} differs from the recorded text", .{s_.live_module}) catch oom())) catch oom();
+            }
+        }
+        if (s_.base_hash.len > 0 and s_.base_source.len > 0) {
+            if (!std.mem.eql(u8, kindOf(s_.base_source), "file")) {
+                findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} is gone", .{s_.base_source}) catch oom())) catch oom();
+            } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.base_source)), s_.base_hash)) {
+                findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} differs from its digest at adopt time", .{s_.base_source}) catch oom())) catch oom();
+            }
+        }
+        if (o.max_age_days) |days| if (s_.take_over_at) |at| {
+            const age = (admin.nowSeconds() - at) / 86400.0;
+            if (age > days) findings.append(a, finding(a, s_, "take-over-old", a.print("taken over {d:.1} days ago; the limit is {d}", .{ age, days }) catch oom())) catch oom();
+        };
+    }
+    if (o.json) {
+        const doc: Py = .{ .dict = a.dupe(Py.Entry, &.{
+            .{ .key = "state_root", .value = Py.s(state_root) },
+            .{ .key = "forwarders", .value = .{ .int = @intCast(rows.len) } },
+            .{ .key = "findings", .value = .{ .list = findings.items } },
+        }) catch oom() };
+        printDocument(a, doc);
+    } else {
+        for (findings.items) |f| log("{s}: {s}: {s}", .{ text(pyfmt.get(f, "live")), text(pyfmt.get(f, "finding")), text(pyfmt.get(f, "detail")) });
+        log("{d} forwarder(s) checked, {d} finding(s)", .{ rows.len, findings.items.len });
+    }
+    return if (findings.items.len == 0) 0 else 1;
+}
+
+/// The value for EASYBUILD_RPATH_FILTER: the two default patterns, which the
+/// option replaces, then the base root of each forwarder.
+fn printRpathFilter(c: *admin.Ctx, state_root: []const u8) u8 {
+    const a = c.a;
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.append(a, "/lib.*") catch oom();
+    parts.append(a, "/usr.*") catch oom();
+    for (standing(c, state_root)) |s_| {
+        var roots = s_.base_roots;
+        if (roots.len == 0 and s_.base_target.len > 0) {
+            const tree = std.fs.path.dirname(std.fs.path.dirname(s_.base_target) orelse "") orelse "";
+            if (tree.len > 0) roots = a.dupe([]const u8, &.{tree}) catch oom();
+        }
+        for (roots) |r| {
+            var dup = false;
+            for (parts.items) |q| dup = dup or std.mem.eql(u8, q, r);
+            if (!dup) parts.append(a, admin.abspath(a, r)) catch oom();
+        }
+    }
+    const joined = std.mem.join(a, ",", parts.items) catch oom();
+    cli.put(1, joined);
+    cli.put(1, "\n");
+    return 0;
+}
+
 /// forward: returns the exit status.
 pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
     var o = o_in;
@@ -748,6 +1059,8 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
         };
     } else null;
     const state_root = admin.abspath(a, o.state_root);
+    if (o.check) return check(c, o, state_root);
+    if (o.print_rpath_filter) return printRpathFilter(c, state_root);
     if (o.dry_run) {
         const p = inspect(c, o, state_root);
         const hidden = hiddenOf(a, p.live, o.run_id orelse "RUN_ID");

@@ -183,6 +183,60 @@ pub fn collect(a: Allocator, tree: []const u8) Allocator.Error![]const []const u
     return names;
 }
 
+fn fileSha(fd: sys.fd_t) ?[]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const rc = linux.pread(fd, &buf, buf.len, @intCast(off));
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return null,
+        }
+        if (rc == 0) break;
+        h.update(buf[0..rc]);
+        off += rc;
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    const hex = std.fmt.bytesToHex(out, .lower);
+    return std.heap.page_allocator.dupe(u8, &hex) catch null;
+}
+
+/// One shared library of an installation and the SHA-256 of its bytes.
+pub const Digest = struct { name: []const u8, sha256: []const u8 };
+
+/// The regular files whose name holds `.so` directly in `tree`/lib and
+/// `tree`/lib64, each as `lib/NAME` or `lib64/NAME` with its digest, sorted by
+/// name. A link is followed. A file or directory that cannot be read adds
+/// nothing.
+pub fn digests(a: Allocator, tree: []const u8) Allocator.Error![]const Digest {
+    var found: std.ArrayList(Digest) = .empty;
+    for (library_dirs) |sub| {
+        const dir_path = try std.fs.path.join(a, &.{ tree, sub });
+        const dir = pathwalk.openDir(dir_path, true) catch continue;
+        defer sys.close(dir);
+        var it = fsx.DirIter.init(a, dir) catch continue;
+        defer it.deinit(a);
+        while (it.next() catch null) |e| {
+            if (std.mem.find(u8, e.name, ".so") == null) continue;
+            const path = try std.fs.path.join(a, &.{ dir_path, e.name });
+            const f = pathwalk.openFile(path, true) catch continue;
+            defer sys.close(f.fd);
+            if (!f.stat.isReg()) continue;
+            const sha = fileSha(f.fd) orelse continue;
+            try found.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}/{s}", .{ sub, e.name }), .sha256 = sha });
+        }
+    }
+    std.mem.sort(Digest, found.items, {}, struct {
+        fn lt(_: void, x: Digest, y: Digest) bool {
+            return std.mem.lessThan(u8, x.name, y.name);
+        }
+    }.lt);
+    return found.items;
+}
+
 /// The names in `want` that `have` lacks, in the order of `want`.
 pub fn missing(a: Allocator, want: []const []const u8, have: []const []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -292,6 +346,12 @@ test "collect reads the SONAME of each library in lib and lib64" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("libbar.so.4", names[0]);
     try std.testing.expectEqualStrings("libfoo.so.1", names[1]);
+    const sums = try digests(a, root);
+    try std.testing.expectEqual(@as(usize, 4), sums.len);
+    try std.testing.expectEqualStrings("lib/libfoo.so.1", sums[0].name);
+    try std.testing.expectEqualStrings("lib/libfoo.so.1.2.3", sums[1].name);
+    try std.testing.expectEqualStrings(sums[0].sha256, sums[1].sha256);
+    try std.testing.expectEqualStrings("lib64/libbar.so.4", sums[3].name);
     const gone = try missing(a, names, &.{"libfoo.so.1"});
     try std.testing.expectEqual(@as(usize, 1), gone.len);
     try std.testing.expectEqualStrings("libbar.so.4", gone[0]);

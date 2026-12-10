@@ -1298,7 +1298,31 @@ pub fn gc(
         };
         for (p.mods, 0..) |m, mi| {
             if (pyfmt.truthy(pyfmt.get(m, "retired_removed_at"))) continue;
-            const retired = safeRetiredPath(c, m);
+            var retired = safeRetiredPath(c, m);
+            // A run that took over a forwarder published a hidden generation
+            // that the live link names. The tree to collect is the generation
+            // the link named before, never the base tree, and the published
+            // generation only once the link no longer names it.
+            if (eqlStr(pyfmt.get(m, "retired_kind"), "generation")) {
+                const live_path = abspath(a, str(pyfmt.get(m, "live_software")) orelse "");
+                const now_target: []const u8 = if (std.mem.eql(u8, main_mod.lstatKind(live_path), "symlink")) readLink(c, live_path) else "";
+                const now_abs = if (std.fs.path.isAbsolute(now_target)) now_target else std.fs.path.join(a, &.{ dirname(live_path), now_target }) catch oom();
+                const st_run = str(pyfmt.get(j, "state"));
+                const rolled = st_run != null and std.mem.eql(u8, st_run.?, "rolled_back");
+                var cand: []const u8 = retired;
+                if (!rolled) {
+                    const old_raw = str(pyfmt.get(m, "old_link_target")) orelse "";
+                    cand = if (std.fs.path.isAbsolute(old_raw)) old_raw else std.fs.path.join(a, &.{ dirname(live_path), old_raw }) catch oom();
+                    const prefix = a.print(".{s}.", .{std.fs.path.basename(live_path)}) catch "";
+                    if (!std.mem.eql(u8, dirname(cand), dirname(live_path)) or !std.mem.startsWith(u8, std.fs.path.basename(cand), prefix)) continue;
+                }
+                if (std.mem.eql(u8, abspath(a, now_abs), abspath(a, cand))) {
+                    p.actions.append(a, .{ .path = cand, .action = "keep", .reason = "the live link names it" }) catch oom();
+                    settled = false;
+                    continue;
+                }
+                retired = cand;
+            }
             // A landed rollback leaves state complete and the new tree at
             // the retired path. The live module still names the other tree,
             // so the reference check would not keep this one.

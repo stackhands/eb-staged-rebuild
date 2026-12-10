@@ -549,11 +549,18 @@ fn cmdStatus(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
 const forward_usage =
     \\usage: eb-staged-rebuild forward [-h] [--software SOFTWARE]
     \\                                 [--modules MODULES]
-    \\                                 [--state-root STATE_ROOT] --module
-    \\                                 NAME/VERSION --to TREE --module-file
-    \\                                 MODULE_FILE --reason REASON
+    \\                                 [--state-root STATE_ROOT]
+    \\                                 [--module NAME/VERSION] [--to TREE]
+    \\                                 [--module-file MODULE_FILE]
+    \\                                 [--reason REASON] [--base-root DIR]
+    \\                                 [--allow-foreign-target]
+    \\                                 [--allow-target-mismatch]
+    \\                                 [--convert-directory]
+    \\                                 [--end-condition TEXT]
     \\                                 [--allow-missing-soname NAME] [--dry-run]
-    \\                                 [--json] [--run-id RUN_ID]
+    \\                                 [--check] [--max-age-days N]
+    \\                                 [--print-rpath-filter] [--json]
+    \\                                 [--run-id RUN_ID]
     \\                                 [--lock-timeout LOCK_TIMEOUT]
     \\                                 [--ledger-config LEDGER_CONFIG]
     \\
@@ -579,10 +586,28 @@ const forward_help = forward_usage ++
     \\                        replaced by the live install path
     \\  --reason REASON       why the path is forwarded; kept in the journal and
     \\                        the ledger record
+    \\  --base-root DIR       a trusted root for TREE, normally the root of the
+    \\                        base repository; repeatable. A hidden generation in
+    \\                        the same software tree is always trusted
+    \\  --allow-foreign-target
+    \\                        accept a TREE under no trusted root
+    \\  --allow-target-mismatch
+    \\                        accept a TREE whose CPU target differs from the live
+    \\                        path's
+    \\  --convert-directory   convert a live path that is a real directory; the
+    \\                        path is missing between two renames, so drain its
+    \\                        users first
+    \\  --end-condition TEXT  when the forward should end; printed when the path
+    \\                        is given back
     \\  --allow-missing-soname NAME
     \\                        accept TREE without the shared-library SONAME NAME
     \\                        that the current provider has; repeatable
     \\  --dry-run             check and print what would change, change nothing
+    \\  --check               verify the recorded forwarders of the state root;
+    \\                        exit 1 on any finding
+    \\  --max-age-days N      with --check, report a take over older than N days
+    \\  --print-rpath-filter  print the EASYBUILD_RPATH_FILTER value for the
+    \\                        forwarders of the state root
     \\  --json                print the result as JSON
     \\  --run-id RUN_ID
     \\  --lock-timeout LOCK_TIMEOUT
@@ -600,15 +625,30 @@ fn cmdForward(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         refuse("--software and --modules (or EASYBUILD_INSTALLPATH_SOFTWARE and EASYBUILD_INSTALLPATH_MODULES) are required", .{});
     const state_root = nonEmpty(sub.value("state-root")) orelse nonEmpty(env.get("EB_STAGED_REBUILD_STATE_ROOT")) orelse
         (std.fs.path.join(a, &.{ std.fs.path.dirname(admin.abspath(a, software.?)) orelse "/", ".eb-staged-rebuild" }) catch oom());
-    if (sub.value("reason").?.len == 0) refuse("--reason must say why the path is forwarded; it is empty", .{});
+    const reporting = sub.seen("check") or sub.seen("print-rpath-filter");
+    if (!reporting) {
+        for ([_][]const u8{ "module", "to", "module-file", "reason" }) |name|
+            if (sub.value(name) == null) refuse("--{s} is required", .{name});
+        if (sub.value("reason").?.len == 0) refuse("--reason must say why the path is forwarded; it is empty", .{});
+    }
+    const max_age: ?f64 = if (sub.value("max-age-days")) |v| (std.fmt.parseFloat(f64, v) catch refuse("--max-age-days must be a number: '{s}'", .{v})) else null;
+    if (max_age != null and !sub.seen("check")) refuse("--max-age-days belongs to --check", .{});
     return forward_mod.forward(a, env, .{
+        .base_roots = sub.values("base-root"),
+        .allow_foreign = sub.seen("allow-foreign-target"),
+        .allow_mismatch = sub.seen("allow-target-mismatch"),
+        .convert_directory = sub.seen("convert-directory"),
+        .end_condition = sub.value("end-condition") orelse "",
+        .check = sub.seen("check"),
+        .max_age_days = max_age,
+        .print_rpath_filter = sub.seen("print-rpath-filter"),
         .software = software.?,
         .modules = modules.?,
         .state_root = state_root,
-        .module = sub.value("module").?,
-        .to = sub.value("to").?,
-        .module_file = sub.value("module-file").?,
-        .reason = sub.value("reason").?,
+        .module = sub.value("module") orelse "",
+        .to = sub.value("to") orelse "",
+        .module_file = sub.value("module-file") orelse "",
+        .reason = sub.value("reason") orelse "",
         .run_id = sub.value("run-id"),
         .dry_run = sub.seen("dry-run"),
         .json = sub.seen("json"),
@@ -1193,10 +1233,18 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "software", .kind = .value },
         .{ .name = "modules", .kind = .value },
         .{ .name = "state-root", .kind = .value },
-        .{ .name = "module", .kind = .value, .required = true },
-        .{ .name = "to", .kind = .value, .required = true },
-        .{ .name = "module-file", .kind = .value, .required = true },
-        .{ .name = "reason", .kind = .value, .required = true },
+        .{ .name = "module", .kind = .value },
+        .{ .name = "to", .kind = .value },
+        .{ .name = "module-file", .kind = .value },
+        .{ .name = "reason", .kind = .value },
+        .{ .name = "base-root", .kind = .append },
+        .{ .name = "allow-foreign-target", .kind = .flag },
+        .{ .name = "allow-target-mismatch", .kind = .flag },
+        .{ .name = "convert-directory", .kind = .flag },
+        .{ .name = "end-condition", .kind = .value },
+        .{ .name = "check", .kind = .flag },
+        .{ .name = "max-age-days", .kind = .value },
+        .{ .name = "print-rpath-filter", .kind = .flag },
         .{ .name = "allow-missing-soname", .kind = .append },
         .{ .name = "dry-run", .kind = .flag },
         .{ .name = "json", .kind = .flag },
