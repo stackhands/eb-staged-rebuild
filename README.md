@@ -33,7 +33,7 @@ Linux only. The `eb-staged-rebuild` command is one static Zig binary. The Python
 The static binary, one file per architecture, from the [latest release](https://github.com/stackhands/eb-staged-rebuild/releases/latest) (v3.1.0):
 
 ```bash
-v=3.1.0 arch=x86_64   # or aarch64
+v=3.1.1 arch=x86_64   # or aarch64
 curl -fsSLO "https://github.com/stackhands/eb-staged-rebuild/releases/download/v${v}/eb-staged-rebuild-${v}-${arch}-linux-musl"
 curl -fsSLO "https://github.com/stackhands/eb-staged-rebuild/releases/download/v${v}/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
@@ -64,7 +64,9 @@ eb-staged-rebuild status --state-root /opt/site/.eb-staged-rebuild example-1
 ```
 
 `probe` reports the sandboxes the machine has and whether the filesystem exchanges two directories in one call. `run` builds into `/opt/site/.eb-staged-rebuild/generations/example-1`, in the default state root for that software tree, and swaps the new tree in for `software/Example/1.0-GCCcore-15.2.0`, then its module file. With `--verify`, it first checks the new tree as `verify` does, and leaves a tree that fails unpublished unless `--force` is given. Arguments after `--` go to `eb`. `rollback` with the run id swaps the previous tree back, and `rollback --to RUN_ID` goes back over every run published after that one. The [how-to guide](https://stackhands.github.io/eb-staged-rebuild/howto/rebuild.html) covers the dry run and the output of each step, and the guides after it cover the checks, failed runs, rollback and `gc`.
-Sites that keep a filesystem reserve can add `--min-free-bytes BYTES` to `run`; without it, the command does not check free space.
+Sites that keep a filesystem reserve can add `--min-free-bytes BYTES` to `run`; without it, and without `EB_STAGED_REBUILD_MIN_FREE_BYTES` in the environment, the command does not check free space.
+
+`forward` makes a stable install path a link to the same tree of another stack, for a package that a read-only base stack provides, and writes that stack's module file with the root replaced by the stable path. Consumers built in the local layer then record the local path. `run` takes the link over by pointing it at a local build, and `forward` gives the path back to the base tree by pointing the link at it again; the stable path stays a link throughout. `forward --check` reports drift of the recorded forwarders. [Take a base module over for a fix and give it back](https://stackhands.github.io/eb-staged-rebuild/howto/take-over-a-base-module.html) shows the commands, and [Why a forwarder](https://stackhands.github.io/eb-staged-rebuild/explanation/forwarder.html) says what a forwarder does not reach.
 
 ## Changelog
 
@@ -73,6 +75,12 @@ A change adds a news fragment, `changelog.d/+<name>.<type>.md`, with type `featu
 ## License
 
 MIT, see [LICENSE](LICENSE). Author: Rohit Goswami &lt;rgoswami@ieee.org&gt;.
+
+## Lesson
+
+The [stackhands lesson](https://supersurf.rgoswami.me/stackhands/) runs `eb-staged-rebuild` on a production cluster. Each step shows the command, the output it printed, and the EasyBuild, EESSI and Slurm commands that do the same job by hand. Its [reference page](https://supersurf.rgoswami.me/stackhands/reference.html) maps every command to an episode.
+
+- [Live rebuilds, durable logs and provenance](https://supersurf.rgoswami.me/stackhands/05-safe-rebuilds-logs-and-provenance.html)
 
 <!-- stackhands:begin -->
 ## Part of stackhands

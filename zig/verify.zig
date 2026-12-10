@@ -347,13 +347,18 @@ const Stage = struct {
             if (readElf(s.a, f.fd, size)) |e| s.elf(path, shown, e);
         }
         if (std.mem.eql(u8, rel, "easybuild") or std.mem.startsWith(u8, rel, "easybuild/") or st.size > scan_limit) return;
-        const data = fsx.readAll(s.a, f.fd, 1 << 40) catch |err| {
+        // Use a per-file scratch arena so scanning large trees does not retain
+        // every file body in the long-lived verification arena.
+        var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer file_arena.deinit();
+        const fa = file_arena.allocator();
+        const data = fsx.readAll(fa, f.fd, scan_limit + 1) catch |err| {
             s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
             return;
         };
-        for (s.build_dirs) |root| if (find(s.a, data, root, s.exempt, false)) |token|
+        for (s.build_dirs) |root| if (find(fa, data, root, s.exempt, false)) |token|
             s.add(references_check, "{s}: names {s}, in the build directory {s}", .{ shown, token, root });
-        for (s.tmp_dirs) |root| if (find(s.a, data, root, s.exempt, true)) |token|
+        for (s.tmp_dirs) |root| if (find(fa, data, root, s.exempt, true)) |token|
             s.add(references_check, "{s}: names {s}, an EasyBuild temporary directory", .{ shown, token });
     }
 
@@ -660,18 +665,40 @@ fn xattrCall(f: anytype, args: anytype) sys.Error!usize {
 fn directoryAcls(a: Allocator, path: []const u8) sys.Error![]const Xattr {
     const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
     defer sys.close(fd);
-    const list_buf = a.alloc(u8, 64 << 10) catch oom();
-    const n = xattrCall(atomic.ops.flistxattr, .{ fd, list_buf }) catch |err| switch (err) {
-        error.Unsupported => return &.{},
-        else => |e| return e,
+    var list_cap: usize = 64 << 10;
+    var list_buf: []u8 = &.{};
+    const n = while (true) {
+        list_buf = a.alloc(u8, list_cap) catch oom();
+        if (xattrCall(atomic.ops.flistxattr, .{ fd, list_buf })) |got| {
+            break got;
+        } else |err| switch (err) {
+            error.Unsupported => return &.{},
+            error.Range => {
+                if (list_cap >= 16 << 20) return err;
+                list_cap *= 2;
+            },
+            else => |e| return e,
+        }
     };
     var out: std.ArrayList(Xattr) = .empty;
     var it = std.mem.splitScalar(u8, list_buf[0..n], 0);
     while (it.next()) |name| {
         if (!std.mem.startsWith(u8, name, "system.")) continue;
         const zname = a.dupeSentinel(u8, name, 0) catch oom();
-        const value_buf = a.alloc(u8, 64 << 10) catch oom();
-        const got = try xattrCall(atomic.ops.fgetxattr, .{ fd, zname, value_buf });
+        var val_cap: usize = 64 << 10;
+        var value_buf: []u8 = &.{};
+        const got = while (true) {
+            value_buf = a.alloc(u8, val_cap) catch oom();
+            if (xattrCall(atomic.ops.fgetxattr, .{ fd, zname, value_buf })) |vlen| {
+                break vlen;
+            } else |err| switch (err) {
+                error.Range => {
+                    if (val_cap >= 16 << 20) return err;
+                    val_cap *= 2;
+                },
+                else => |e| return e,
+            }
+        };
         out.append(a, .{ .name = zname, .value = value_buf[0..got] }) catch oom();
     }
     std.mem.sort(Xattr, out.items, {}, struct {

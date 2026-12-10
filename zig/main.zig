@@ -16,6 +16,7 @@ const engine = @import("engine.zig");
 const generations = @import("generations.zig");
 const build_options = @import("build_options");
 const pathwalk = @import("pathwalk.zig");
+const forward_mod = @import("forward.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
@@ -35,7 +36,7 @@ const version_text = cli.versionLine(prog, version, build_options.commit);
 
 const top_usage =
     \\usage: eb-staged-rebuild [-h] [--version]
-    \\                         {probe,run,resume,verify,rollback,gc,retire,status,list,resolve} ...
+    \\                         {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
     \\
 ;
 
@@ -45,7 +46,7 @@ const top_help = top_usage ++
     \\with the stable live directory.
     \\
     \\positional arguments:
-    \\  {probe,run,resume,verify,rollback,gc,retire,status,list,resolve}
+    \\  {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve}
     \\    probe               report bwrap, user namespaces, RENAME_EXCHANGE, and
     \\                        EasyBuild
     \\    run                 build and atomically swap a staged tree
@@ -56,6 +57,8 @@ const top_help = top_usage ++
     \\    gc                  remove hidden retired siblings after the grace period
     \\    retire              move a module file out of the module tree after its
     \\                        package is published elsewhere
+    \\    forward             make a stable install path a link to another stack's
+    \\                        tree, take it back, or retarget it
     \\    status              show run journals
     \\    list                show each install path's live tree and the generations
     \\                        kept beside it
@@ -432,6 +435,10 @@ fn statusDocument(a: Allocator, journals: []const Py) Py {
             runs.append(a, .{ .dict = row.items }) catch oom();
             continue;
         }
+        if (kind != null and kind.? == .str and std.mem.eql(u8, kind.?.str, "forward")) {
+            runs.append(a, forward_mod.statusRow(a, j)) catch oom();
+            continue;
+        }
         const plan = pyfmt.get(j, "modules_plan");
         const mods: []const Py = if (pyfmt.truthy(plan)) switch (plan.?) {
             .list => |l| l,
@@ -496,6 +503,10 @@ fn cmdStatus(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
             line(a, &b);
             continue;
         }
+        if (kind != null and kind.? == .str and std.mem.eql(u8, kind.?.str, "forward")) {
+            cli.put(1, forward_mod.statusText(a, j));
+            continue;
+        }
         const plan = pyfmt.get(j, "modules_plan");
         const mods: []const Py = if (pyfmt.truthy(plan)) switch (plan.?) {
             .list => |l| l,
@@ -535,6 +546,118 @@ fn cmdStatus(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     return 0;
 }
 
+const forward_usage =
+    \\usage: eb-staged-rebuild forward [-h] [--software SOFTWARE]
+    \\                                 [--modules MODULES]
+    \\                                 [--state-root STATE_ROOT]
+    \\                                 [--module NAME/VERSION] [--to TREE]
+    \\                                 [--module-file MODULE_FILE]
+    \\                                 [--reason REASON] [--base-root DIR]
+    \\                                 [--allow-foreign-target]
+    \\                                 [--allow-target-mismatch]
+    \\                                 [--convert-directory]
+    \\                                 [--end-condition TEXT]
+    \\                                 [--allow-missing-soname NAME] [--dry-run]
+    \\                                 [--check] [--max-age-days N]
+    \\                                 [--print-rpath-filter] [--json]
+    \\                                 [--run-id RUN_ID]
+    \\                                 [--lock-timeout LOCK_TIMEOUT]
+    \\                                 [--ledger-config LEDGER_CONFIG]
+    \\
+;
+const forward_help = forward_usage ++
+    \\
+    \\options:
+    \\  -h, --help            show this help message and exit
+    \\  --software SOFTWARE   live EASYBUILD_INSTALLPATH_SOFTWARE; if not given, the
+    \\                        variable of that name is used
+    \\  --modules MODULES     live EASYBUILD_INSTALLPATH_MODULES; if not given,
+    \\                        the variable of that name is used
+    \\  --state-root STATE_ROOT
+    \\                        journal and stage root (default:
+    \\                        EB_STAGED_REBUILD_STATE_ROOT, else <parent of
+    \\                        software>/.eb-staged-rebuild)
+    \\  --module NAME/VERSION
+    \\                        the module whose install path becomes a link
+    \\  --to TREE             the NAME/VERSION directory of the other stack that
+    \\                        the link leads to
+    \\  --module-file MODULE_FILE
+    \\                        that stack's module file; it is copied with TREE
+    \\                        replaced by the live install path
+    \\  --reason REASON       why the path is forwarded; kept in the journal and
+    \\                        the ledger record
+    \\  --base-root DIR       a trusted root for TREE, normally the root of the
+    \\                        base repository; repeatable. A hidden generation in
+    \\                        the same software tree is always trusted
+    \\  --allow-foreign-target
+    \\                        accept a TREE under no trusted root
+    \\  --allow-target-mismatch
+    \\                        accept a TREE whose CPU target differs from the live
+    \\                        path's
+    \\  --convert-directory   convert a live path that is a real directory; the
+    \\                        path is missing between two renames, so stop its
+    \\                        users first
+    \\  --end-condition TEXT  when the forward should end; printed when the path
+    \\                        is given back
+    \\  --allow-missing-soname NAME
+    \\                        accept TREE without the shared-library SONAME NAME
+    \\                        that the current provider has; repeatable
+    \\  --dry-run             check and print what would change, change nothing
+    \\  --check               verify the recorded forwarders of the state root;
+    \\                        exit 1 on any finding
+    \\  --max-age-days N      with --check, report a take over older than N days
+    \\  --print-rpath-filter  print the EASYBUILD_RPATH_FILTER value for the
+    \\                        forwarders of the state root
+    \\  --json                print the result as JSON
+    \\  --run-id RUN_ID
+    \\  --lock-timeout LOCK_TIMEOUT
+    \\  --ledger-config LEDGER_CONFIG
+    \\                        JSON eb-stack ledger configuration; a started record
+    \\                        precedes the change
+    \\
+;
+
+fn cmdForward(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
+    const timeout: f64 = if (sub.value("lock-timeout")) |v| parseLockTimeout(v) catch unreachable else 0;
+    const software = nonEmpty(sub.value("software")) orelse nonEmpty(env.get("EASYBUILD_INSTALLPATH_SOFTWARE"));
+    const modules = nonEmpty(sub.value("modules")) orelse nonEmpty(env.get("EASYBUILD_INSTALLPATH_MODULES"));
+    if (software == null or modules == null)
+        refuse("--software and --modules (or EASYBUILD_INSTALLPATH_SOFTWARE and EASYBUILD_INSTALLPATH_MODULES) are required", .{});
+    const state_root = nonEmpty(sub.value("state-root")) orelse nonEmpty(env.get("EB_STAGED_REBUILD_STATE_ROOT")) orelse
+        (std.fs.path.join(a, &.{ std.fs.path.dirname(admin.abspath(a, software.?)) orelse "/", ".eb-staged-rebuild" }) catch oom());
+    const reporting = sub.seen("check") or sub.seen("print-rpath-filter");
+    if (!reporting) {
+        for ([_][]const u8{ "module", "to", "module-file", "reason" }) |name|
+            if (sub.value(name) == null) refuse("--{s} is required", .{name});
+        if (sub.value("reason").?.len == 0) refuse("--reason must say why the path is forwarded; it is empty", .{});
+    }
+    const max_age: ?f64 = if (sub.value("max-age-days")) |v| (std.fmt.parseFloat(f64, v) catch refuse("--max-age-days must be a number: '{s}'", .{v})) else null;
+    if (max_age != null and !sub.seen("check")) refuse("--max-age-days belongs to --check", .{});
+    return forward_mod.forward(a, env, .{
+        .base_roots = sub.values("base-root"),
+        .allow_foreign = sub.seen("allow-foreign-target"),
+        .allow_mismatch = sub.seen("allow-target-mismatch"),
+        .convert_directory = sub.seen("convert-directory"),
+        .end_condition = sub.value("end-condition") orelse "",
+        .check = sub.seen("check"),
+        .max_age_days = max_age,
+        .print_rpath_filter = sub.seen("print-rpath-filter"),
+        .software = software.?,
+        .modules = modules.?,
+        .state_root = state_root,
+        .module = sub.value("module") orelse "",
+        .to = sub.value("to") orelse "",
+        .module_file = sub.value("module-file") orelse "",
+        .reason = sub.value("reason") orelse "",
+        .run_id = sub.value("run-id"),
+        .dry_run = sub.seen("dry-run"),
+        .json = sub.seen("json"),
+        .lock_timeout = timeout,
+        .ledger_config = sub.value("ledger-config"),
+        .allow_missing = sub.values("allow-missing-soname"),
+    });
+}
+
 const retire_usage =
     \\usage: eb-staged-rebuild retire [-h] --state-root STATE_ROOT
     \\                                --module-file MODULE_FILE [--reason REASON]
@@ -570,9 +693,8 @@ const retire_help = retire_usage ++
 ;
 const rollback_usage =
     \\usage: eb-staged-rebuild rollback [-h] --state-root STATE_ROOT
-    \\                                  [--lock-timeout LOCK_TIMEOUT] [--to GEN]
-    \\                                  [--latest]
-    \\                                  run_id
+    \\                                  [--lock-timeout LOCK_TIMEOUT]
+    \\                                  (run_id | --latest | --to GEN)
     \\
 ;
 const rollback_help = rollback_usage ++
@@ -1107,6 +1229,36 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .options = &retire_opts,
     };
 
+    const forward_opts = [_]argparse.OptionSpec{
+        .{ .name = "software", .kind = .value },
+        .{ .name = "modules", .kind = .value },
+        .{ .name = "state-root", .kind = .value },
+        .{ .name = "module", .kind = .value },
+        .{ .name = "to", .kind = .value },
+        .{ .name = "module-file", .kind = .value },
+        .{ .name = "reason", .kind = .value },
+        .{ .name = "base-root", .kind = .append },
+        .{ .name = "allow-foreign-target", .kind = .flag },
+        .{ .name = "allow-target-mismatch", .kind = .flag },
+        .{ .name = "convert-directory", .kind = .flag },
+        .{ .name = "end-condition", .kind = .value },
+        .{ .name = "check", .kind = .flag },
+        .{ .name = "max-age-days", .kind = .value },
+        .{ .name = "print-rpath-filter", .kind = .flag },
+        .{ .name = "allow-missing-soname", .kind = .append },
+        .{ .name = "dry-run", .kind = .flag },
+        .{ .name = "json", .kind = .flag },
+        .{ .name = "run-id", .kind = .value },
+        lock_opt,
+        .{ .name = "ledger-config", .kind = .value },
+    };
+    const forward_spec = argparse.CommandSpec{
+        .prog = prog ++ " forward",
+        .usage = forward_usage,
+        .help = forward_help,
+        .options = &forward_opts,
+    };
+
     const status_opts = [_]argparse.OptionSpec{
         stateOpt(status_sr.default != null),
         .{ .name = "json", .kind = .flag },
@@ -1154,6 +1306,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "rollback", .command = &rollback_spec },
         .{ .name = "gc", .command = &gc_spec },
         .{ .name = "retire", .command = &retire_spec },
+        .{ .name = "forward", .command = &forward_spec },
         .{ .name = "status", .command = &status_spec },
         .{ .name = "list", .command = &list_spec },
         .{ .name = "resolve", .command = &resolve_spec },
@@ -1179,6 +1332,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
             if (std.mem.eql(u8, name, "probe")) return cmdProbe(a, sub, env);
             if (std.mem.eql(u8, name, "retire")) return cmdRetire(a, sub, env);
             if (std.mem.eql(u8, name, "rollback")) return cmdRollback(a, sub, env);
+            if (std.mem.eql(u8, name, "forward")) return cmdForward(a, sub, env);
             if (std.mem.eql(u8, name, "gc")) return cmdGc(a, sub, env);
             if (std.mem.eql(u8, name, "run")) return cmdRun(a, sub, env);
             if (std.mem.eql(u8, name, "resume")) return cmdResume(a, sub, env);
@@ -1223,6 +1377,8 @@ test {
     _ = @import("run.zig");
     _ = @import("publish.zig");
     _ = @import("swap.zig");
+    _ = @import("soname.zig");
+    _ = forward_mod;
     _ = @import("livecheck.zig");
     _ = @import("discover.zig");
     _ = @import("builders.zig");
@@ -1261,9 +1417,8 @@ test "with a default, --state-root is in brackets and the usage wraps as argpars
     , StateRoot.bracketed(verify_usage));
     try expect(
         \\usage: eb-staged-rebuild rollback [-h] [--state-root STATE_ROOT]
-        \\                                  [--lock-timeout LOCK_TIMEOUT] [--to GEN]
-        \\                                  [--latest]
-        \\                                  run_id
+        \\                                  [--lock-timeout LOCK_TIMEOUT]
+        \\                                  (run_id | --latest | --to GEN)
         \\
     , StateRoot.bracketed(rollback_usage));
     try expect(

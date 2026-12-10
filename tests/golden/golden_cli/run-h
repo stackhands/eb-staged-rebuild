@@ -17,10 +17,13 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --software SOFTWARE   live EASYBUILD_INSTALLPATH_SOFTWARE
-  --modules MODULES     live EASYBUILD_INSTALLPATH_MODULES
+  --software SOFTWARE   live EASYBUILD_INSTALLPATH_SOFTWARE; if not given, the
+                        variable of that name is used
+  --modules MODULES     live EASYBUILD_INSTALLPATH_MODULES; if not given,
+                        the variable of that name is used
   --state-root STATE_ROOT
-                        journal and stage root (default: <parent of
+                        journal and stage root (default:
+                        EB_STAGED_REBUILD_STATE_ROOT, else <parent of
                         software>/.eb-staged-rebuild)
   --eb EB               EasyBuild executable
   --backend {auto,bwrap,userns,installpath}

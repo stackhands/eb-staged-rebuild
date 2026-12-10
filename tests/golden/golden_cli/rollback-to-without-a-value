@@ -2,9 +2,8 @@ exit 2
 --- out
 --- err
 usage: eb-staged-rebuild rollback [-h] --state-root STATE_ROOT
-                                  [--lock-timeout LOCK_TIMEOUT] [--to GEN]
-                                  [--latest]
-                                  run_id
+                                  [--lock-timeout LOCK_TIMEOUT]
+                                  (run_id | --latest | --to GEN)
 eb-staged-rebuild rollback: error: argument --to: expected one argument
 --- journals
 {

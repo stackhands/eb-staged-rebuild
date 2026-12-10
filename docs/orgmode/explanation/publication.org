@@ -45,6 +45,16 @@ A close or a flush that fails after a rename has landed keeps the new names. The
 Any other error from the exchange leaves both names as they were.
 The journal records which of the two each module got, as =swap_method=.
 With =--require-exchange=, an unavailable exchange is refused before the journal and build.
+
+What =probe= has printed on file systems it was run on:
+
+| File system | Kernel | =RENAME_EXCHANGE= | Source |
+|---+---+---+---|
+| ext4 | not recorded | yes | the tutorial's run |
+| GPFS (IBM Storage Scale) | 5.14 (RHEL 9) | no, =EINVAL= | a production cluster's scratch, December 2026 |
+
+One line of =probe= on the file system of the software tree decides which of the two sequences a site gets.
+Run it there, not on a home directory or a build node's local disk: those are often a different file system and give a different answer.
 The journal records that policy, and publication, recovery and rollback refuse an unsupported exchange instead of entering the ordinary-rename sequence.
 [[zig:swap.swapDirectories]] does the exchange.
 

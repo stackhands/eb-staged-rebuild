@@ -1,13 +1,13 @@
 exit 0
 --- stdout
 usage: eb-staged-rebuild [-h] [--version]
-                         {probe,run,resume,verify,rollback,gc,retire,status,list,resolve} ...
+                         {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
 
 Build EasyBuild software in a staged tree, then exchange the complete tree
 with the stable live directory.
 
 positional arguments:
-  {probe,run,resume,verify,rollback,gc,retire,status,list,resolve}
+  {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve}
     probe               report bwrap, user namespaces, RENAME_EXCHANGE, and
                         EasyBuild
     run                 build and atomically swap a staged tree
@@ -18,6 +18,8 @@ positional arguments:
     gc                  remove hidden retired siblings after the grace period
     retire              move a module file out of the module tree after its
                         package is published elsewhere
+    forward             make a stable install path a link to another stack's
+                        tree, take it back, or retarget it
     status              show run journals
     list                show each install path's live tree and the generations
                         kept beside it

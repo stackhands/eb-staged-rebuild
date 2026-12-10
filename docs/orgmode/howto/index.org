@@ -22,6 +22,7 @@ The title names the task.
    remove-old-trees
    export-metrics
    retire
+   take-over-a-base-module
    record-in-a-ledger
    add-a-site-hook
 #+end_export

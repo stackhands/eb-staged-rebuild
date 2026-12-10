@@ -24,6 +24,7 @@ It has to be on the filesystem of the software tree, and its path must not pass 
 | =runs/RUN_ID/events/NNNN.json=     | The bytes of each record, as =eb-stack ledger append= reads them.                                                                                                                               |
 | =generations/RUN_ID/=              | The generation: =software/= and =modules/=, as EasyBuild installed them, and =bwrap_info.json= with the =bwrap= backend. Each =software/NAME/VERSION= moves out when the run publishes; =gc= removes what remains once the run's hidden trees are settled. |
 | =runs/retire-STAMP/journal.json=   | The record of a =retire=.                                                                                                                                                                       |
+| =runs/forward-STAMP/journal.json=  | The record of a =forward=, with =prepared/= and =backups/= beside it for the module file it wrote and the one it replaced.                                                                       |
 | =retired/STAMP/PATH=               | The module file =retire= moved, under its absolute path, until a =rollback= puts it back.                                                                                                       |
 
 =gc= never removes journals.

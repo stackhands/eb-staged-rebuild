@@ -353,6 +353,73 @@ pub fn retireRecords(
     return records.items;
 }
 
+/// The ledger records of a forward: action `forward`, or `unforward` that
+/// corrects an acknowledged `forward` when the journal is rolled back. The
+/// module, the stable path and the module file sit where retire records put
+/// them; what the stable path was, and what it leads to, ride in `build`.
+pub fn forwardRecords(
+    a: Allocator,
+    config: Py,
+    journal: Py,
+    stage: []const u8,
+    now: f64,
+    unforward_corrects: ?Py,
+) Error![]const Py {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(s(pyfmt.get(journal, "state_root")), &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const scope = hex[0..16];
+    const run_id = s(pyfmt.get(journal, "run_id"));
+    const mod_name = s(pyfmt.get(journal, "module"));
+    const plan = pyfmt.get(journal, "modules_plan") orelse Py{ .list = &.{} };
+    const entry: Py = if (plan == .list and plan.list.len > 0) plan.list[0] else .{ .dict = &.{} };
+    const live = s(pyfmt.get(entry, "live_software"));
+    const mod_path = s(pyfmt.get(entry, "live_module"));
+    const event_stage = if (unforward_corrects != null) try a.print("rollback-{s}", .{stage}) else stage;
+
+    var build: std.ArrayList(Py.Entry) = .empty;
+    try build.appendSlice(a, &.{
+        .{ .key = "event_id", .value = Py.s(try a.print("eb-staged-rebuild/{s}/{s}/{s}/{s}", .{ scope, run_id, mod_name, event_stage })) },
+        .{ .key = "run_id", .value = Py.s(run_id) },
+        .{ .key = "module_file", .value = Py.s(mod_path) },
+        .{ .key = "tool", .value = Py.s("eb-staged-rebuild") },
+        .{ .key = "old_kind", .value = pyfmt.get(journal, "old_kind") orelse .null },
+        .{ .key = "old_target", .value = pyfmt.get(journal, "old_target") orelse .null },
+        .{ .key = "new_target", .value = pyfmt.get(journal, "new_target") orelse .null },
+        .{ .key = "old_libs", .value = pyfmt.get(journal, "old_libs") orelse .null },
+        .{ .key = "new_libs", .value = pyfmt.get(journal, "new_libs") orelse .null },
+        .{ .key = "base_module_sha256", .value = pyfmt.get(journal, "base_module_sha256") orelse .null },
+        .{ .key = "end_condition", .value = pyfmt.get(journal, "end_condition") orelse .null },
+    });
+
+    var entries: std.ArrayList(Py.Entry) = .empty;
+    try entries.appendSlice(a, &.{
+        .{ .key = "ts", .value = Py.s(utc(a, now)) },
+        .{ .key = "actor", .value = pyfmt.get(config, "actor").? },
+        .{ .key = "stack", .value = pyfmt.get(config, "stack").? },
+        .{ .key = "target", .value = pyfmt.get(config, "target").? },
+        .{ .key = "module", .value = Py.s(mod_name) },
+        .{ .key = "location", .value = Py.s(live) },
+        .{ .key = "action", .value = if (unforward_corrects != null) Py.s("unforward") else Py.s("forward") },
+        .{ .key = "stage", .value = Py.s(stage) },
+        .{ .key = "modulefile", .value = .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "path", .value = Py.s(mod_path) },
+            .{ .key = "sha256", .value = pyfmt.get(entry, "new_hash") orelse .null },
+        }) } },
+        .{ .key = "build", .value = .{ .dict = build.items } },
+    });
+    if (unforward_corrects) |corr| {
+        try entries.append(a, .{ .key = "corrects", .value = corr });
+        try entries.append(a, .{ .key = "reason", .value = Py.s(try a.print("run {s} was rolled back", .{run_id})) });
+    } else {
+        const r = s(pyfmt.get(journal, "reason"));
+        if (r.len > 0) try entries.append(a, .{ .key = "reason", .value = Py.s(r) });
+    }
+    var records: std.ArrayList(Py) = .empty;
+    try records.append(a, .{ .dict = entries.items });
+    return records.items;
+}
+
 fn forcedVerify(a: Allocator, journal: Py) Error!?Py {
     const verify = pyfmt.get(journal, "verify") orelse return null;
     const forced = pyfmt.get(verify, "forced") orelse return null;
@@ -375,7 +442,13 @@ fn outboxPath(a: Allocator, run_dir: []const u8) []const u8 {
 /// intervention.
 pub fn load(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!Py {
     const path = outboxPath(a, run_dir);
-    if (fsx.statAt(fsx.cwd, path, false)) |_| {} else |_| return .{ .dict = try a.dupe(Py.Entry, &.{ .{ .key = "schema", .value = .{ .int = 1 } }, .{ .key = "events", .value = .{ .list = &.{} } } }) };
+    if (fsx.statAt(fsx.cwd, path, false)) |_| {} else |err| switch (err) {
+        error.NotFound => return .{ .dict = try a.dupe(Py.Entry, &.{ .{ .key = "schema", .value = .{ .int = 1 } }, .{ .key = "events", .value = .{ .list = &.{} } } }) },
+        else => {
+            why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+            return error.NeedsIntervention;
+        },
+    }
     const f = pathwalk.openFile(path, true) catch |err| {
         why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
         return error.NeedsIntervention;
@@ -517,7 +590,9 @@ pub var ledger_pgid = std.atomic.Value(i32).init(0);
 /// member has exited. A writer that left the group gets EPIPE. A program
 /// that cannot be executed is "cannot start", as Popen's OSError.
 fn bounded(a: Allocator, envp: common.proc.Envp, argv: []const []const u8, config: Py) error{ Publisher, OutOfMemory }!Bounded {
-    const ms: u32 = @intFromFloat(@min(timeoutSeconds(config) * 1000, 4.0e9));
+    const secs = timeoutSeconds(config);
+    const ms_raw: u32 = @intFromFloat(@min(@max(secs, 0) * 1000, 4.0e9));
+    const ms: u32 = if (secs > 0 and ms_raw == 0) 1 else ms_raw;
     const r = common.proc.run(a, argv[0], argv, envp, .{
         .stdout_limit = output_limit,
         .stdout_overflow = .truncate,

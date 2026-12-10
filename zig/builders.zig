@@ -32,10 +32,14 @@ fn nowMs() i64 {
 }
 
 /// _kill_group: SIGKILL the group and wait, with no limit, until no member
-/// is alive, as a member keeps its descriptors until it exits.
+/// is alive, as a member keeps its descriptors until it exits. Re-sends
+/// SIGKILL while members remain so a concurrent fork cannot survive.
 fn killGroup(pgid: linux.pid_t) void {
-    _ = linux.kill(-pgid, .KILL);
-    while (common.proc.groupAlive(pgid)) sleepMs(10);
+    while (true) {
+        _ = linux.kill(-pgid, .KILL);
+        if (!common.proc.groupAlive(pgid)) break;
+        sleepMs(10);
+    }
 }
 
 fn exited(pid: linux.pid_t) bool {
@@ -130,10 +134,16 @@ pub fn runCommand(a: Allocator, exe: []const u8, argv: []const []const u8, envp:
         }
         _ = linux.sigprocmask(linux.SIG.SETMASK, &empty, null);
         // Close every inherited descriptor but the report pipe, which
-        // execve closes.
+        // execve closes. Fall back to a direct loop if close_range is ENOSYS.
         const w: linux.fd_t = report[1];
-        if (w > 3) _ = linux.close_range(3, w - 1, .{ .UNSHARE = false, .CLOEXEC = false });
-        _ = linux.close_range(w + 1, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+        const cr_lo = if (w > 3) linux.errno(linux.close_range(3, w - 1, .{ .UNSHARE = false, .CLOEXEC = false })) else linux.E.SUCCESS;
+        const cr_hi = linux.errno(linux.close_range(w + 1, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false }));
+        if (cr_lo == .NOSYS or cr_hi == .NOSYS) {
+            var fd_i: linux.fd_t = 3;
+            while (fd_i < 1024) : (fd_i += 1) {
+                if (fd_i != w) _ = linux.close(fd_i);
+            }
+        }
         applyEasybuildUmask(.{ .envp = envp });
         const exec_rc = linux.execve(zexe.ptr, zargv.ptr, envp);
         const code: u32 = @backingInt(linux.errno(exec_rc));
@@ -162,7 +172,7 @@ pub fn runCommand(a: Allocator, exe: []const u8, argv: []const []const u8, envp:
     if (sig != 0) {
         _ = linux.kill(-pid, .TERM);
         const deadline = nowMs() + 2000;
-        while (nowMs() < deadline) sleepMs(20);
+        while (nowMs() < deadline and common.proc.groupAlive(pid)) sleepMs(20);
     }
     killGroup(pid);
     var status: i32 = 0;
