@@ -351,6 +351,15 @@ class TakeOverTests(ForwardCase):
         self.ok(self.rollback("f2"))
         self.assertEqual(_read(os.path.join(self.live, "PAYLOAD")), "local build\n")
 
+    def test_gc_unlinks_the_forwarder_after_the_grace_period(self):
+        self.ok(self.site.run(verify=False, FAKE_EB_PAYLOAD="local build\n"))
+        kept = os.path.join(self.software, "demo", ".1.r1")
+        self.ok(self.site.cli("gc", "--state-root", self.state, "--grace-hours", "1000"))
+        self.assertTrue(os.path.islink(kept))
+        self.ok(self.site.cli("gc", "--state-root", self.state, "--grace-hours", "0"))
+        self.assertFalse(os.path.lexists(kept))
+        self.assertEqual(_read(os.path.join(self.live, "PAYLOAD")), "local build\n")
+
     def test_the_bwrap_backend_is_refused_with_the_way_out(self):
         done = self.site.cli(
             "run", "--software", self.software, "--modules", self.modules, "--state-root", self.state,
