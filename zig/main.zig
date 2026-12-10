@@ -557,8 +557,9 @@ const forward_usage =
     \\                                 [--allow-target-mismatch]
     \\                                 [--convert-directory]
     \\                                 [--end-condition TEXT]
-    \\                                 [--allow-missing-soname NAME] [--dry-run]
-    \\                                 [--check] [--max-age-days N]
+    \\                                 [--allow-missing-soname NAME]
+    \\                                 [--allow-abi-change] [--expect-lib-change]
+    \\                                 [--dry-run] [--check] [--max-age-days N]
     \\                                 [--print-rpath-filter] [--json]
     \\                                 [--run-id RUN_ID]
     \\                                 [--lock-timeout LOCK_TIMEOUT]
@@ -602,6 +603,13 @@ const forward_help = forward_usage ++
     \\  --allow-missing-soname NAME
     \\                        accept TREE without the shared-library SONAME NAME
     \\                        that the current provider has; repeatable
+    \\  --allow-abi-change    accept a TREE whose libraries lack exported symbols,
+    \\                        change the size of data symbols or lack version
+    \\                        definitions of the current provider's; each
+    \\                        difference becomes a warning and the journal records
+    \\                        it
+    \\  --expect-lib-change   refuse a give back to the base when its libraries are
+    \\                        the bytes recorded when the take over replaced them
     \\  --dry-run             check and print what would change, change nothing
     \\  --check               verify the recorded forwarders of the state root;
     \\                        exit 1 on any finding
@@ -655,6 +663,8 @@ fn cmdForward(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         .lock_timeout = timeout,
         .ledger_config = sub.value("ledger-config"),
         .allow_missing = sub.values("allow-missing-soname"),
+        .allow_abi_change = sub.seen("allow-abi-change"),
+        .expect_lib_change = sub.seen("expect-lib-change"),
     });
 }
 
@@ -1246,6 +1256,8 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "max-age-days", .kind = .value },
         .{ .name = "print-rpath-filter", .kind = .flag },
         .{ .name = "allow-missing-soname", .kind = .append },
+        .{ .name = "allow-abi-change", .kind = .flag },
+        .{ .name = "expect-lib-change", .kind = .flag },
         .{ .name = "dry-run", .kind = .flag },
         .{ .name = "json", .kind = .flag },
         .{ .name = "run-id", .kind = .value },
