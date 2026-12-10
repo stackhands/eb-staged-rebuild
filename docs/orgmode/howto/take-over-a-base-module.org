@@ -5,10 +5,11 @@
 * Take a base module over for a fix and give it back
 
 A read-only base stack provides =demo/1=, and your site layer sits on top of it.
-This guide makes the layer's =software/demo/1= a link to the base tree, builds a consumer in the layer, takes the package over with a local build, and gives it back to the base tree, so that the consumer needs no rebuild at any point.
+This guide makes the layer's =software/demo/1= a link to the base tree, builds a consumer in the layer, takes the package over with a local build, gives it back to the base tree, and collects the local tree, so that the consumer needs no rebuild at any point.
+The stable path stays a symbolic link throughout: a take over builds into a hidden generation, =software/demo/.1.fix=, and publishes by renaming a new link over the old one; a give back points the link at the base tree again and leaves the generation for =gc=.
 [[file:../explanation/forwarder.org][Why a forwarder]] explains why that works and what it does not reach.
 
-The commands below ran against fixture trees under =~/forward-howto=, with a stand-in for EasyBuild that writes a complete generation, as the [[file:../tutorials/first-staged-rebuild.org][tutorial]] does.
+The commands below ran against fixture trees under =~/forward-howto=, with a stand-in for EasyBuild that writes a whole generation, as the [[file:../tutorials/first-staged-rebuild.org][tutorial]] does.
 =docs/examples/forward.sh= in the repository runs them and stops at the first one that does not do what this page says.
 
 ** Before you start
@@ -16,13 +17,13 @@ The commands below ran against fixture trees under =~/forward-howto=, with a sta
 - The base stack's tree, =base/software/demo/1=, and its module file, =base/modules/all/demo/1.lua=, whose =root= names that tree.
 - The layer's =software= and =modules= trees, and a state root on the filesystem of the =software= tree; the default, =.eb-staged-rebuild= beside it, does.
 - =EASYBUILD_INSTALLPATH_SOFTWARE= and =EASYBUILD_INSTALLPATH_MODULES= set to the layer, or =--software= and =--modules= on each command.
+- The base root, =base=, which =--base-root= names as the tree that may be a link target.
 
 ** Adopt the base module
 
 Check what would change:
-
 #+begin_src bash
-eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --reason 'use the base demo until the fix is built' --dry-run
+eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --base-root /home/user/forward-howto/base --reason 'use the base demo until the fix is built' --dry-run
 #+end_src
 
 #+begin_example
@@ -30,10 +31,9 @@ eb-staged-rebuild: would adopt demo/1: /home/user/forward-howto/local/software/d
 eb-staged-rebuild: would write the module file /home/user/forward-howto/local/modules/all/demo/1.lua
 #+end_example
 
-Forward the path, with the reason to keep in the record:
-
+Forward the path, with the reason to keep in the record and the condition that ends the take over:
 #+begin_src bash
-eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --reason 'use the base demo until the fix is built' --run-id adopt
+eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --base-root /home/user/forward-howto/base --reason 'use the base demo until the fix is built' --end-condition 'base 1.1 ships the fix' --run-id adopt
 #+end_src
 
 #+begin_example
@@ -43,17 +43,17 @@ eb-staged-rebuild: published module /home/user/forward-howto/local/modules/all/d
 eb-staged-rebuild: forwarded /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1
 #+end_example
 
-The path is a link to the base tree, and the module file in the layer names the layer's path:
-
+The path is a link to the base tree:
 #+begin_src bash
 ls -l local/software/demo
 #+end_src
 
 #+begin_example
-total 4
-lrwxrwxrwx 1 user user 65 Dec 10 13:18 1 -> /home/user/forward-howto/base/software/demo/1
+total 0
+lrwxrwxrwx 1 user user 64 Dec 10 10:00 1 -> /home/user/forward-howto/base/software/demo/1
 #+end_example
 
+The module file in the layer names the layer's path:
 #+begin_src bash
 cat local/modules/all/demo/1.lua
 #+end_src
@@ -65,15 +65,34 @@ setenv("EBROOTDEMO", root)
 setenv("EBVERSIONDEMO", "1")
 #+end_example
 
+Check the recorded forwarders:
+#+begin_src bash
+eb-staged-rebuild forward --check
+#+end_src
+
+#+begin_example
+eb-staged-rebuild: 1 forwarder(s) checked, 0 finding(s)
+#+end_example
+
+Print the value for =EASYBUILD_RPATH_FILTER= that covers the forwarders: the two default patterns, then the base tree of each forwarder.
+A wrapper exports it so that EasyBuild leaves the base tree's run-path entries out of a build:
+#+begin_src bash
+eb-staged-rebuild forward --print-rpath-filter
+#+end_src
+
+#+begin_example
+/lib.*,/usr.*,/home/user/forward-howto/base/software/demo/1/.*
+#+end_example
+
 ** Build a consumer in the layer
 
 A consumer built with that module loaded records the layer's path.
-Here a small program is linked with the layer's path as its =RPATH=, as EasyBuild does for a package built against =demo/1=:
-
+Link a small program with the layer's path as its =RPATH=, as EasyBuild does for a package built against =demo/1=:
 #+begin_src bash
 cc -o local/consumer main.c -L local/software/demo/1/lib -ldemo -Wl,--disable-new-dtags,-rpath,/home/user/forward-howto/local/software/demo/1/lib
 #+end_src
 
+Read the =RPATH= back:
 #+begin_src bash
 sh -c 'readelf -d local/consumer | grep -E "RPATH|RUNPATH"'
 #+end_src
@@ -87,8 +106,7 @@ The path in the binary stays the same while the tree behind it changes.
 ** Take the module over with =run=
 
 Build =demo/1= in the layer.
-=run= exchanges the staged tree with the link, and keeps the link at the hidden path, so =rollback= can bring it back:
-
+=run= builds into the hidden generation =software/demo/.1.fix= and renames a new link to it over =software/demo/1=:
 #+begin_src bash
 eb-staged-rebuild run --backend installpath --run-id fix -- demo-1.eb
 #+end_src
@@ -97,21 +115,23 @@ eb-staged-rebuild run --backend installpath --run-id fix -- demo-1.eb
 eb-staged-rebuild: module preflight: eb --dry-run demo-1.eb --rebuild
 eb-staged-rebuild: run fix backend installpath generation /home/user/forward-howto/local/.eb-staged-rebuild/generations/fix
 eb-staged-rebuild: running eb --installpath-software=/home/user/forward-howto/local/.eb-staged-rebuild/generations/fix/software --installpath-modules=/home/user/forward-howto/local/.eb-staged-rebuild/generations/fix/modules demo-1.eb --rebuild
-eb-staged-rebuild: swapped all/demo/1.lua (renameat2-exchange)
+eb-staged-rebuild: swapped all/demo/1.lua (link-retarget)
 eb-staged-rebuild: published module all/demo/1.lua
 eb-staged-rebuild: run fix published 1 module(s)
 #+end_example
 
+The link now leads to the hidden generation:
 #+begin_src bash
 ls -lA local/software/demo
 #+end_src
 
 #+begin_example
-total 8
-lrwxrwxrwx 1 user user 65 Dec 10 13:18 .1.fix -> /home/user/forward-howto/base/software/demo/1
-drwxr-xr-x 1 user user 92 Dec 10 13:18 1
+total 0
+drwxr-x--- 4 user user 84 Dec 10 10:00 .1.fix
+lrwxrwxrwx 1 user user 70 Dec 10 10:00 1 -> /home/user/forward-howto/local/software/demo/.1.fix
 #+end_example
 
+The build is in place behind the same path:
 #+begin_src bash
 cat local/software/demo/1/PAYLOAD
 #+end_src
@@ -120,6 +140,7 @@ cat local/software/demo/1/PAYLOAD
 payload-local
 #+end_example
 
+The module file still names the layer's path:
 #+begin_src bash
 cat local/modules/all/demo/1.lua
 #+end_src
@@ -131,39 +152,45 @@ setenv("EBROOTDEMO", root)
 setenv("EBVERSIONDEMO", "1")
 #+end_example
 
+The check finds no drift:
+#+begin_src bash
+eb-staged-rebuild forward --check
+#+end_src
+
+#+begin_example
+eb-staged-rebuild: 1 forwarder(s) checked, 0 finding(s)
+#+end_example
+
 The =bwrap= backend cannot mount over a link, so =run= refuses =--backend bwrap= and =--backend auto= for a forwarder and names =installpath= and =userns=.
 
 ** Give the module back
 
-Exchange the local directory for the link to the base tree again.
+Run =forward= again to point the link at the base tree.
 =forward= first checks that the base tree carries every shared-library SONAME of the local one, and refuses, naming the missing ones, when it does not:
-
 #+begin_src bash
-eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --reason 'the fix is upstream' --run-id back
+eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --base-root /home/user/forward-howto/base --reason 'the fix is upstream' --run-id back
 #+end_src
 
 #+begin_example
 eb-staged-rebuild: forward back: give back of /home/user/forward-howto/local/software/demo/1
-eb-staged-rebuild: swapped all/demo/1.lua (renameat2-exchange)
+eb-staged-rebuild: end condition recorded for this take over: base 1.1 ships the fix
+eb-staged-rebuild: swapped all/demo/1.lua (rename-over)
 eb-staged-rebuild: published module /home/user/forward-howto/local/modules/all/demo/1.lua
-eb-staged-rebuild: forwarded /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; the previous directory is kept at /home/user/forward-howto/local/software/demo/.1.back
+eb-staged-rebuild: forwarded /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; the link pointed at /home/user/forward-howto/local/software/demo/.1.fix
 #+end_example
 
-The local tree stays beside the link, at =.1.back=, and the forwarder link from the take-over, =.1.fix=, is still there:
-
+The link leads to the base tree again, and the generation stays beside it:
 #+begin_src bash
 ls -lA local/software/demo
 #+end_src
 
 #+begin_example
-total 12
-drwxr-xr-x 1 user user 92 Dec 10 13:18 .1.back
-lrwxrwxrwx 1 user user 65 Dec 10 13:18 .1.fix -> /home/user/forward-howto/base/software/demo/1
-lrwxrwxrwx 1 user user 65 Dec 10 13:18 1 -> /home/user/forward-howto/base/software/demo/1
+total 0
+drwxr-x--- 4 user user 84 Dec 10 10:00 .1.fix
+lrwxrwxrwx 1 user user 64 Dec 10 10:00 1 -> /home/user/forward-howto/base/software/demo/1
 #+end_example
 
 The records show both forwards and the run between them:
-
 #+begin_src bash
 eb-staged-rebuild status --state-root /home/user/forward-howto/local/.eb-staged-rebuild
 #+end_src
@@ -173,33 +200,33 @@ adopt  complete  forward  demo/1
   live /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; before: missing
   reason: use the base demo until the fix is built
 back  complete  forward  demo/1
-  live /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; before: a directory, kept at /home/user/forward-howto/local/software/demo/.1.back
+  live /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; before: a link to /home/user/forward-howto/local/software/demo/.1.fix
   reason: the fix is upstream
 fix  complete  backend=installpath  modules=1/1
   published
   published  all/demo/1.lua  live=/home/user/forward-howto/local/software/demo/1 retired=/home/user/forward-howto/local/software/demo/.1.fix
 #+end_example
 
-To undo the give-back, roll it back.
-The directory returns to the path:
-
+To undo the give back, roll it back.
+The rollback retargets the link to the generation:
 #+begin_src bash
 eb-staged-rebuild rollback --state-root /home/user/forward-howto/local/.eb-staged-rebuild back
 #+end_src
 
 #+begin_example
-eb-staged-rebuild: restored the directory /home/user/forward-howto/local/software/demo/1 (renameat2-exchange)
+eb-staged-rebuild: restored the link /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/local/software/demo/.1.fix
 eb-staged-rebuild: run back rolled back; /home/user/forward-howto/local/software/demo/1 restored
 #+end_example
 
+The link leads to the generation, and the payload is the local one:
 #+begin_src bash
 ls -lA local/software/demo
 #+end_src
 
 #+begin_example
-total 8
-lrwxrwxrwx 1 user user 65 Dec 10 13:18 .1.fix -> /home/user/forward-howto/base/software/demo/1
-drwxr-xr-x 1 user user 92 Dec 10 13:18 1
+total 0
+drwxr-x--- 4 user user 84 Dec 10 10:00 .1.fix
+lrwxrwxrwx 1 user user 70 Dec 10 10:00 1 -> /home/user/forward-howto/local/software/demo/.1.fix
 #+end_example
 
 #+begin_src bash
@@ -210,20 +237,20 @@ cat local/software/demo/1/PAYLOAD
 payload-local
 #+end_example
 
-** Collect the old trees
+** Collect the old tree
 
 Forward again, then let =gc= remove what is past its grace period.
-With =--grace-hours 0= it removes the kept directory, the link the take-over left, and the generation of the run:
-
+With =--grace-hours 0= it removes the previous live tree, the generation of the run =fix=:
 #+begin_src bash
-eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --reason 'the fix is upstream' --run-id back2
+eb-staged-rebuild forward --module demo/1 --to /home/user/forward-howto/base/software/demo/1 --module-file /home/user/forward-howto/base/modules/all/demo/1.lua --base-root /home/user/forward-howto/base --reason 'the fix is upstream' --run-id back2
 #+end_src
 
 #+begin_example
 eb-staged-rebuild: forward back2: give back of /home/user/forward-howto/local/software/demo/1
-eb-staged-rebuild: swapped all/demo/1.lua (renameat2-exchange)
+eb-staged-rebuild: end condition recorded for this take over: base 1.1 ships the fix
+eb-staged-rebuild: swapped all/demo/1.lua (rename-over)
 eb-staged-rebuild: published module /home/user/forward-howto/local/modules/all/demo/1.lua
-eb-staged-rebuild: forwarded /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; the previous directory is kept at /home/user/forward-howto/local/software/demo/.1.back2
+eb-staged-rebuild: forwarded /home/user/forward-howto/local/software/demo/1 -> /home/user/forward-howto/base/software/demo/1; the link pointed at /home/user/forward-howto/local/software/demo/.1.fix
 #+end_example
 
 #+begin_src bash
@@ -231,18 +258,17 @@ eb-staged-rebuild gc --state-root /home/user/forward-howto/local/.eb-staged-rebu
 #+end_src
 
 #+begin_example
-remove: /home/user/forward-howto/local/software/demo/.1.back2 (previous live tree)
-remove: /home/user/forward-howto/local/software/demo/.1.fix (forwarder link that a run took over)
-remove: /home/user/forward-howto/local/.eb-staged-rebuild/generations/fix (generation of a complete run)
+remove: /home/user/forward-howto/local/software/demo/.1.fix (previous live tree)
 #+end_example
 
+The link to the base tree remains:
 #+begin_src bash
 ls -lA local/software/demo
 #+end_src
 
 #+begin_example
-total 4
-lrwxrwxrwx 1 user user 65 Dec 10 13:18 1 -> /home/user/forward-howto/base/software/demo/1
+total 0
+lrwxrwxrwx 1 user user 64 Dec 10 10:00 1 -> /home/user/forward-howto/base/software/demo/1
 #+end_example
 
 =gc= keeps a tree for the grace period recorded in its run, 144 hours unless set, and keeps a tree that the usage log or =--check-in-use= shows in use; [[file:remove-old-trees.org][Remove old trees]] has the rules.
