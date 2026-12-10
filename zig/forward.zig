@@ -1019,24 +1019,32 @@ fn check(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
     return if (findings.items.len == 0) 0 else 1;
 }
 
+/// `path` as a regular expression that matches it literally.
+fn regexEscape(a: std.mem.Allocator, path: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (path) |ch| {
+        if (std.mem.indexOfScalar(u8, ".+*?()[]{}|^$\\", ch) != null) out.append(a, '\\') catch oom();
+        out.append(a, ch) catch oom();
+    }
+    return out.items;
+}
+
 /// The value for EASYBUILD_RPATH_FILTER: the two default patterns, which the
-/// option replaces, then the base root of each forwarder.
+/// option replaces, then one pattern per forwarder that matches every
+/// directory under the base tree of that module and nothing else. A pattern
+/// for a whole base root would drop the run-path entries of every base
+/// library, forwarded or not.
 fn printRpathFilter(c: *admin.Ctx, state_root: []const u8) u8 {
     const a = c.a;
     var parts: std.ArrayList([]const u8) = .empty;
     parts.append(a, "/lib.*") catch oom();
     parts.append(a, "/usr.*") catch oom();
     for (standing(c, state_root)) |s_| {
-        var roots = s_.base_roots;
-        if (roots.len == 0 and s_.base_target.len > 0) {
-            const tree = std.fs.path.dirname(std.fs.path.dirname(s_.base_target) orelse "") orelse "";
-            if (tree.len > 0) roots = a.dupe([]const u8, &.{tree}) catch oom();
-        }
-        for (roots) |r| {
-            var dup = false;
-            for (parts.items) |q| dup = dup or std.mem.eql(u8, q, r);
-            if (!dup) parts.append(a, admin.abspath(a, r)) catch oom();
-        }
+        if (s_.base_target.len == 0) continue;
+        const pattern = a.print("{s}/.*", .{regexEscape(a, admin.abspath(a, s_.base_target))}) catch oom();
+        var dup = false;
+        for (parts.items) |q| dup = dup or std.mem.eql(u8, q, pattern);
+        if (!dup) parts.append(a, pattern) catch oom();
     }
     const joined = std.mem.join(a, ",", parts.items) catch oom();
     cli.put(1, joined);
