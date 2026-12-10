@@ -272,4 +272,5 @@ def setup(app):
 # for sphinxcontrib-rust or a nitpick_ignore entry. Event hooks go in a
 # function local_setup(app), which setup() calls.
 # local:begin
+extensions.append("stackhands_a11y")
 # local:end
