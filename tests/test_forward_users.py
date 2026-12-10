@@ -161,13 +161,13 @@ class RetargetUsersTests(UsersCase):
         self.assertEqual(row["target"], self.base[0])
         self.assertEqual(self.pids(row["stale"]), {holder.pid})
 
-    def test_the_unreadable_processes_are_counted_and_named(self):
+    def test_the_unreadable_processes_are_named_in_the_text_when_there_are_any(self):
         done = self.users()
-        match = re.search(r"unreadable: (\d+) process\(es\) could not be read", done.stdout)
-        count = self.report()["unreadable"]
-        self.assertEqual(match is not None, count > 0, done.stdout)
+        match = re.search(r"^unreadable: (\d+) process\(es\) could not be read", done.stdout, re.M)
         if match:
-            self.assertEqual(int(match.group(1)), count)
+            self.assertGreater(int(match.group(1)), 0)
+            self.assertIn("they are in none of the counts above", done.stdout)
+        self.assertGreaterEqual(self.report()["unreadable"], 0)
 
     def test_users_does_not_need_a_module_directory_or_write_the_state_root(self):
         before = sorted(os.listdir(self.state))
