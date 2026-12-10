@@ -83,15 +83,15 @@ easyconfig and eb options, after \-\-
 .SH OPTIONS \fI\,'eb\-staged\-rebuild run'\/\fR
 .TP
 \fB\-\-software\fR \fI\,SOFTWARE\/\fR
-live EASYBUILD_INSTALLPATH_SOFTWARE
+live EASYBUILD_INSTALLPATH_SOFTWARE; if not given, the variable of that name is used
 
 .TP
 \fB\-\-modules\fR \fI\,MODULES\/\fR
-live EASYBUILD_INSTALLPATH_MODULES
+live EASYBUILD_INSTALLPATH_MODULES; if not given, the variable of that name is used
 
 .TP
 \fB\-\-state\-root\fR \fI\,STATE_ROOT\/\fR
-journal and stage root (default: <parent of software>/.eb\-staged\-rebuild)
+journal and stage root (default: EB_STAGED_REBUILD_STATE_ROOT, else <parent of software>/.eb\-staged\-rebuild)
 
 .TP
 \fB\-\-eb\fR \fI\,EB\/\fR
