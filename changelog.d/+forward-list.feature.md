@@ -1,0 +1,1 @@
+`forward --list` prints one row for each recorded forwarder: the module, the stable path, the target the link leads to now and its kind (`base`, `generation` or `other`), since when, the reason, the end condition, and whether `--check` has findings. `--json` carries the same fields.

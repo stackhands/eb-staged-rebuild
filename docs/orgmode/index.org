@@ -59,6 +59,7 @@ Read [[file:explanation/vs-stock-easybuild.org][Why eb-staged-rebuild over stock
 | Install the static Zig binary or Python wheel | [[file:howto/install.org][Install eb-staged-rebuild]] |
 | Rebuild a live production module, verify it, or roll it back | [[file:howto/rebuild.org][Rebuild]], [[file:howto/verify-a-stage.org][Verify a stage]], [[file:howto/roll-back.org][Roll back]] |
 | Recover an interrupted run or garbage-collect old trees | [[file:howto/recover.org][Recover]], [[file:howto/remove-old-trees.org][Remove old trees]] |
+| Compare two provider trees before a switch, or see which processes still run an old tree | [[file:howto/check-a-replacement-before-a-switch.org][Check a replacement before a switch]] |
 | Record publications in an RFC 9162 ledger or export Prometheus metrics | [[file:howto/record-in-a-ledger.org][Record in a ledger]], [[file:howto/export-metrics.org][Export metrics]] |
 | Look up CLI flags, JSON output, exit codes, or Zig/Python APIs | [[file:reference/cli.org][CLI]], [[file:reference/json-output.org][JSON output]], [[file:reference/api.org][API]] |
 

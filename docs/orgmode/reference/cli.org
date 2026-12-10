@@ -45,6 +45,9 @@ eb-staged-rebuild forward --check [--max-age-days N] [--json] [--software DIR]
                           [--modules DIR] [--state-root DIR]
 eb-staged-rebuild forward --print-rpath-filter [--software DIR] [--modules DIR]
                           [--state-root DIR]
+eb-staged-rebuild forward --list [--json] [--software DIR] [--state-root DIR]
+eb-staged-rebuild forward --users [--json] [--software DIR] [--state-root DIR]
+eb-staged-rebuild abi [--consumer FILE]... [--json] OLD NEW
 eb-staged-rebuild status --state-root DIR [--json] [RUN_ID]
 eb-staged-rebuild list --state-root DIR
 eb-staged-rebuild resolve MODULE_FILE
@@ -54,13 +57,13 @@ The binary's help, from =eb-staged-rebuild --help=; the Python package's can wra
 
 #+begin_example
 usage: eb-staged-rebuild [-h] [--version]
-                         {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
+                         {probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve} ...
 
 Build EasyBuild software in a staged tree, then exchange the complete tree
 with the stable live directory.
 
 positional arguments:
-  {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve}
+  {probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve}
     probe               report bwrap, user namespaces, RENAME_EXCHANGE, and
                         EasyBuild
     run                 build and atomically swap a staged tree
@@ -73,6 +76,8 @@ positional arguments:
                         package is published elsewhere
     forward             make a stable install path a link to another stack's
                         tree, take it back, or retarget it
+    abi                 compare the interface of two provider trees or two
+                        shared libraries
     status              show run journals
     list                show each install path's live tree and the generations
                         kept beside it
@@ -306,10 +311,10 @@ The stable path of a forwarded name stays a link: a take over by =run= points it
 
 | Option                    | Meaning                                                                                                                                                                                                   |
 |---------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =--software=              | The live software tree; if not given, =EASYBUILD_INSTALLPATH_SOFTWARE= is used. One of the two is required.                                                                                              |
-| =--modules=               | The live module tree; if not given, =EASYBUILD_INSTALLPATH_MODULES= is used. One of the two is required.                                                                                                 |
+| =--software=              | The live software tree; if not given, =EASYBUILD_INSTALLPATH_SOFTWARE= is used. One of the two is required, except with =--list= and =--users=, which need only a state root.                          |
+| =--modules=               | The live module tree; if not given, =EASYBUILD_INSTALLPATH_MODULES= is used. One of the two is required, except with =--list= and =--users=.                                                              |
 | =--state-root=            | The state root that holds the journal; the default is =EB_STAGED_REBUILD_STATE_ROOT=, else =.eb-staged-rebuild= beside the software tree, as for =run=. It has to be on the filesystem of the software tree. |
-| =--module=                | =NAME/VERSION=, the one install path to forward; required except with =--check= and =--print-rpath-filter=.                                                                                              |
+| =--module=                | =NAME/VERSION=, the one install path to forward; required except with =--check=, =--print-rpath-filter=, =--list= and =--users=.                                                                         |
 | =--to=                    | =TREE=, the =NAME/VERSION= directory the link leads to; required in the same cases.                                                                                                                      |
 | =--module-file=           | The base module file for it; required in the same cases. =forward= writes a copy with every occurrence of =TREE= replaced by the live path.                                                               |
 | =--reason=                | Why the path is forwarded, kept in the journal and the ledger record; required in the same cases.                                                                                                         |
@@ -325,6 +330,8 @@ The stable path of a forwarded name stays a link: a take over by =run= points it
 | =--check=                 | Verify the forwarders the state root records; see below.                                                                                                                                                  |
 | =--max-age-days=          | With =--check=, report a take over older than this many days.                                                                                                                                              |
 | =--print-rpath-filter=    | Print the value for =EASYBUILD_RPATH_FILTER= that covers the forwarders of the state root.                                                                                                               |
+| =--list=                  | Print one row for each forwarder the state root records; see below.                                                                                                                                      |
+| =--users=                 | Print the processes of this node that still hold a tree a forwarder led to before; see below. Exit 1 when there is one.                                                                                   |
 | =--json=                  | Print one JSON document instead of the text.                                                                                                                                                              |
 | =--run-id=                | The name of the record; the default is =forward-STAMP=, where =STAMP= is the UTC time as =YYYYMMDDTHHMMSSZ=.                                                                                               |
 | =--lock-timeout=          | Seconds to wait for the state root's lock; the default is 0, which refuses at once.                                                                                                                       |
@@ -422,6 +429,60 @@ No record of =TREE=, or a give back to a tree the take over did not replace, has
 With =--json= the document has =state_root=, =forwarders= (the count) and =findings=, each with =live=, =module=, =finding=, =detail= and =run_id=.
 The check is a mode of =forward=, not a separate command, because it reads the same records and takes the same options for the state root.
 
+**** forward --list
+
+Prints one row for each forwarder the state root records, one per stable path, sorted by path, from the newest complete record.
+It is the table a site reads to see what it has taken over.
+The columns are:
+
+| Column          | Meaning                                                                                                                              |
+|-----------------+--------------------------------------------------------------------------------------------------------------------------------------|
+| =MODULE=        | =NAME/VERSION=                                                                                                                       |
+| =TARGET-KIND=   | =generation= for a hidden generation beside the stable path, =base= for a tree under a =--base-root= the record names, =other= for any other tree, =none= when the stable path is no link |
+| =SINCE=         | The UTC time the newest record of the path completed, as =YYYY-MM-DDTHH:MM:SSZ=                                                      |
+| =CHECK=         | =ok=, or =findings= when =--check= would report at least one finding; the findings are not printed here                              |
+| =LIVE=          | The stable path                                                                                                                      |
+| =TARGET=        | The tree the link leads to now, read from the link; =-= when there is none                                                           |
+| =REASON=        | The =--reason= of the newest record that has one                                                                                     |
+| =END-CONDITION= | The =--end-condition= of the newest record that has one; =-= when none was given                                                     |
+
+With =--json= the document has =state_root= and =forwarders=, a list with one object for each forwarder: =module=, =live=, =target= (=null= when the path is no link), =target_kind=, =since=, =reason=, =end_condition=, =check_findings= (=true= or =false=) and =run_id= (the newest record).
+The exit status is 0.
+A state root with no forwarder prints =no forwarder is recorded in STATE_ROOT=, or an empty list with =--json=.
+
+**** forward --users
+
+Reports, for each forwarder of the state root, the processes of the node it runs on that hold a file under a tree the forwarder led to before (stale) and under the tree it leads to now (current).
+A process holds a path when that path is its executable, its working directory or root directory, an open file, or a mapped file, as =gc --check-in-use= reads them from =/proc=.
+The trees the forwarder led to before come from the =old_target= and =new_target= of the forward records, the take over records by =run=, and the rollbacks of both, and from the directory a =--convert-directory= moved aside.
+A tree that is the current target is never stale.
+A process counts by the files it holds, not by the route that led it there: one that started from the base stack's own module, and never through the link, is listed for the base tree.
+
+The text gives, for each forwarder:
+
+#+begin_example
+LIVE (MODULE) leads to TARGET
+  stale: N process(es)
+    pid PID uid UID COMM started TIME: WHAT PATH
+  current: M process(es)
+#+end_example
+
+with up to 10 rows under =stale=, then =and K more; --json lists all=.
+=WHAT= is =executable=, =working directory=, =root directory=, =open file= or =mapped file=, and =PATH= is the first file of that process under the tree.
+A line =unreadable: N process(es) could not be read= follows when the node has processes whose maps or links this user may not read, in general those of other users, or a path too long to read; they are in none of the counts, and a count of 0 stale processes does not cover them.
+Run the command as a user that can read them, for instance the one that owns the jobs, to include them.
+The last line is =F forwarder(s) checked on this node, S stale process(es)=.
+The exit status is 0 when no forwarder has a stale process, and 1 when one has.
+
+With =--json= the document has =state_root=, =scope= (=this node=), =forwarders=, =stale_processes= (the total), and =unreadable= (the count).
+Each forwarder has =module=, =live=, =target=, and the lists =stale= and =current=, with every process: =pid=, =uid=, =comm=, =start= (UTC), =what=, =path= and =tree=, the tree it holds a path under.
+
+The command reads one node.
+A cluster runs it on every node: under the site's parallel shell, or as one job step on each node of an allocation, with the same state root, which every node reads from the shared file system.
+The results do not add up across nodes by pid, and the exit status of each run says whether that node has a stale process.
+A process that started before a switch keeps the libraries it loaded, so a stale process runs the old copy until it exits; a later =dlopen= in the same process goes through the path again and gets the new target.
+=--list= and =--users= only read: they take no lock, and write nothing to the state root.
+
 **** forward --print-rpath-filter
 
 Prints one line: the two default patterns of EasyBuild's =rpath-filter=, =/lib.*,/usr.*=, then one pattern for each forwarder, comma separated, so a wrapper can export it as =EASYBUILD_RPATH_FILTER=.
@@ -434,6 +495,55 @@ With =--json=, the document of a forward has the keys =action= (=adopt=, =give b
 =run_id= and =retired_path= are =null= where none exists.
 It also has =abi=, an object with one key per compared SONAME and, for each, =missing_symbols= (a list of names), =resized_objects= (a list of objects with =name=, =old= and =new=) and =missing_versions= (a list of names); =abi_notes=, a list of one line for each library that was skipped; and =base_libs_changed=, =true= or =false= for a give back that has a record to compare with, and =null= otherwise.
 With =--allow-abi-change=, or with =--dry-run=, =abi= holds the differences that were not refused.
+
+*** abi
+
+Compare the exported interface of two provider trees, or of two shared library files, as =forward= and =run= do before a switch.
+It needs no forwarder, journal or state root, and changes nothing.
+It is the check to run before deciding to take a module over, and what a job script otherwise does with =readelf=, =nm= and a script of its own.
+
+#+begin_example
+eb-staged-rebuild abi [--consumer FILE]... [--json] OLD NEW
+#+end_example
+
+=OLD= is the tree or file that is in use, and =NEW= the one that would stand in for it.
+Both have to be directories or both regular files; a link is followed.
+
+For two trees, every shared library under =lib= and =lib64= that has a SONAME and exists in both trees under that SONAME is compared, the selection a switch uses.
+A SONAME that =OLD= has and =NEW= lacks is reported as a missing library.
+A SONAME only =NEW= has is not a finding.
+For two files, the two files are compared, under the SONAME of =OLD= or else its file name.
+What a comparison reports, and what it does not read, is the one of the interface check of =forward=: [[file:../explanation/forwarder.org][Why a forwarder]] lists it.
+
+| Option       | Meaning                                                                                                                                                                                                   |
+|--------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =--consumer= | An executable or library that uses =OLD=. May be repeated. A missing symbol counts only when a consumer imports it (an undefined dynamic symbol, or one a copy relocation fills), and a resized data symbol counts only when a consumer has a copy relocation for it. |
+| =--json=     | Print one JSON document instead of the text.                                                                                                                                                              |
+
+With consumers, a resized data symbol that none of them copies is not a finding: it is reported, in the text on a line that ends in =not counted= and in the JSON under =resized_unreferenced=, and does not make the result incompatible.
+Symbol names are matched without the SONAME and the symbol version, and a missing library and a missing version definition count whatever the consumers import.
+Copy relocations are read for x86-64 (=R_X86_64_COPY=, 5) and AArch64 (=R_AARCH64_COPY=, 1024) from the relocation sections of the dynamic symbol table.
+A consumer that is not an ELF64 little-endian file, or of another machine, is refused.
+
+The text has one line for each finding, a line =note: ...= for each library that was not compared, and a last line:
+
+#+begin_example
+result: NEW can stand in for OLD: N libraries compared, K findings
+#+end_example
+
+=can= becomes =cannot= when there is a finding, and with consumers the line says =for N consumers=.
+With =--json= the document has these keys:
+
+| Key                 | Value                                                                                                                                  |
+|---------------------+----------------------------------------------------------------------------------------------------------------------------------------|
+| =old=, =new=        | The absolute paths                                                                                                                     |
+| =compatible=        | =true= when =NEW= can stand in for =OLD= by this check                                                                                 |
+| =missing_libraries= | The SONAMEs =OLD= has and =NEW= lacks, sorted; empty for two files                                                                     |
+| =abi=               | One object for each compared SONAME with =missing_symbols=, =resized_objects= (objects with =name=, =old= and =new=) and =missing_versions=, and with consumers =resized_unreferenced= too |
+| =notes=             | One line for each library that was skipped, such as a damaged file, and a tree with no library                                         |
+
+The exit status is 0 when =NEW= can stand in for =OLD=, 1 when it cannot, and 2 for a usage error or an unreadable path or consumer.
+[[file:../howto/check-a-replacement-before-a-switch.org][Check a replacement before a switch]] runs it on two trees.
 
 *** status
 

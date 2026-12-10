@@ -23,6 +23,7 @@ The title names the task.
    export-metrics
    retire
    take-over-a-base-module
+   check-a-replacement-before-a-switch
    record-in-a-ledger
    add-a-site-hook
 #+end_export

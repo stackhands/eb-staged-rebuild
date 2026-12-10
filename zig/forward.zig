@@ -25,6 +25,7 @@ const abi_mod = @import("abi.zig");
 const swap = @import("swap.zig");
 const run_mod = @import("run.zig");
 const pathwalk = @import("pathwalk.zig");
+const inuse = @import("inuse.zig");
 
 const sys = common.sys;
 const fsx = common.fsx;
@@ -51,6 +52,8 @@ pub const Options = struct {
     check: bool = false,
     max_age_days: ?f64 = null,
     print_rpath_filter: bool = false,
+    users: bool = false,
+    list: bool = false,
     run_id: ?[]const u8 = null,
     dry_run: bool = false,
     json: bool = false,
@@ -449,9 +452,7 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
 
     var allowed: std.ArrayList([]const u8) = .empty;
     if (current_exists and !unchanged) {
-        const want = soname.collect(a, live) catch oom();
-        const have = soname.collect(a, tree) catch oom();
-        const gone = soname.missing(a, want, have) catch oom();
+        const gone = abi_mod.missingSonames(a, live, tree) catch oom();
         var blocking: std.ArrayList([]const u8) = .empty;
         for (gone) |name| {
             var ok = false;
@@ -1088,47 +1089,51 @@ fn libsChanged(a: Allocator, findings: *std.ArrayList(Py), s_: Standing, at: []c
     findings.append(a, finding(a, s_, what, a.print("{d} library file(s) of {s} differ from the recorded digests or are gone: {s}", .{ bad.items.len, at, listed }) catch oom())) catch oom();
 }
 
+/// The findings for one forwarder: what of its recorded state no longer holds.
+fn rowFindings(c: *admin.Ctx, o: Options, s_: Standing, findings: *std.ArrayList(Py)) void {
+    const a = c.a;
+    const lk = kindOf(s_.live);
+    if (!std.mem.eql(u8, lk, "symlink")) {
+        findings.append(a, finding(a, s_, "not-a-link", a.print("{s} is {s}, not a link", .{ s_.live, lk }) catch oom())) catch oom();
+        return;
+    }
+    const got = linkTarget(a, s_.live, readLink(a, s_.live) orelse "");
+    if (!std.mem.eql(u8, got, admin.abspath(a, s_.expect_target)))
+        findings.append(a, finding(a, s_, "target-changed", a.print("the link leads to {s}; the last record names {s}", .{ got, s_.expect_target }) catch oom())) catch oom();
+    if (fsx.statAt(fsx.cwd, s_.live, true)) |st| {
+        if (!st.isDir()) {
+            findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
+        } else if (s_.libs == .dict and std.mem.eql(u8, got, admin.abspath(a, s_.expect_target))) {
+            libsChanged(a, findings, s_, got);
+        }
+    } else |_| findings.append(a, finding(a, s_, "target-missing", a.print("a lookup through {s} fails", .{s_.live}) catch oom())) catch oom();
+    if (s_.live_module.len > 0) {
+        if (!std.mem.eql(u8, kindOf(s_.live_module), "file")) {
+            findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} is not a file", .{s_.live_module}) catch oom())) catch oom();
+        } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.live_module)), s_.module_hash)) {
+            findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} differs from the recorded text", .{s_.live_module}) catch oom())) catch oom();
+        }
+    }
+    if (s_.base_hash.len > 0 and s_.base_source.len > 0) {
+        if (!std.mem.eql(u8, kindOf(s_.base_source), "file")) {
+            findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} is gone", .{s_.base_source}) catch oom())) catch oom();
+        } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.base_source)), s_.base_hash)) {
+            findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} differs from its digest at adopt time", .{s_.base_source}) catch oom())) catch oom();
+        }
+    }
+    if (o.max_age_days) |days| if (s_.take_over_at) |at| {
+        const age = (admin.nowSeconds() - at) / 86400.0;
+        if (age > days) findings.append(a, finding(a, s_, "take-over-old", a.print("taken over {d:.1} days ago; the limit is {d}", .{ age, days }) catch oom())) catch oom();
+    };
+}
+
 /// forward --check: walk the recorded forwarders and report what drifted.
 /// Returns 0 with no finding, 1 with any.
 fn check(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
     const a = c.a;
     var findings: std.ArrayList(Py) = .empty;
     const rows = standing(c, state_root);
-    for (rows) |s_| {
-        const lk = kindOf(s_.live);
-        if (!std.mem.eql(u8, lk, "symlink")) {
-            findings.append(a, finding(a, s_, "not-a-link", a.print("{s} is {s}, not a link", .{ s_.live, lk }) catch oom())) catch oom();
-            continue;
-        }
-        const got = linkTarget(a, s_.live, readLink(a, s_.live) orelse "");
-        if (!std.mem.eql(u8, got, admin.abspath(a, s_.expect_target)))
-            findings.append(a, finding(a, s_, "target-changed", a.print("the link leads to {s}; the last record names {s}", .{ got, s_.expect_target }) catch oom())) catch oom();
-        if (fsx.statAt(fsx.cwd, s_.live, true)) |st| {
-            if (!st.isDir()) {
-                findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
-            } else if (s_.libs == .dict and std.mem.eql(u8, got, admin.abspath(a, s_.expect_target))) {
-                libsChanged(a, &findings, s_, got);
-            }
-        } else |_| findings.append(a, finding(a, s_, "target-missing", a.print("a lookup through {s} fails", .{s_.live}) catch oom())) catch oom();
-        if (s_.live_module.len > 0) {
-            if (!std.mem.eql(u8, kindOf(s_.live_module), "file")) {
-                findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} is not a file", .{s_.live_module}) catch oom())) catch oom();
-            } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.live_module)), s_.module_hash)) {
-                findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} differs from the recorded text", .{s_.live_module}) catch oom())) catch oom();
-            }
-        }
-        if (s_.base_hash.len > 0 and s_.base_source.len > 0) {
-            if (!std.mem.eql(u8, kindOf(s_.base_source), "file")) {
-                findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} is gone", .{s_.base_source}) catch oom())) catch oom();
-            } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.base_source)), s_.base_hash)) {
-                findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} differs from its digest at adopt time", .{s_.base_source}) catch oom())) catch oom();
-            }
-        }
-        if (o.max_age_days) |days| if (s_.take_over_at) |at| {
-            const age = (admin.nowSeconds() - at) / 86400.0;
-            if (age > days) findings.append(a, finding(a, s_, "take-over-old", a.print("taken over {d:.1} days ago; the limit is {d}", .{ age, days }) catch oom())) catch oom();
-        };
-    }
+    for (rows) |s_| rowFindings(c, o, s_, &findings);
     if (o.json) {
         const doc: Py = .{ .dict = a.dupe(Py.Entry, &.{
             .{ .key = "state_root", .value = Py.s(state_root) },
@@ -1189,23 +1194,290 @@ fn concerns(j: Py, live: []const u8) bool {
     return false;
 }
 
-/// The end condition of the newest complete forward record of `live`, or run
-/// record that took it over, that has one.
-fn recordedEndCondition(c: *admin.Ctx, state_root: []const u8, live: []const u8) ?[]const u8 {
+/// The non-empty `field` of the newest complete forward record of `live`, or
+/// run record that took it over, that has one.
+fn recordedText(c: *admin.Ctx, state_root: []const u8, live: []const u8, field: []const u8) ?[]const u8 {
     var best: ?[]const u8 = null;
     var at: f64 = -1;
     for (main_mod.listJournals(c.a, state_root)) |j| {
         if (!std.mem.eql(u8, text(pyfmt.get(j, "state")), "complete")) continue;
         if (!concerns(j, live)) continue;
-        const end = text(pyfmt.get(j, "end_condition"));
+        const value = text(pyfmt.get(j, field));
         const done = when(pyfmt.get(j, "completed_at")) orelse 0;
-        if (end.len > 0 and done >= at) {
-            best = end;
+        if (value.len > 0 and done >= at) {
+            best = value;
             at = done;
         }
     }
     return best;
 }
+
+/// The end condition of the newest complete forward record of `live`, or run
+/// record that took it over, that has one.
+fn recordedEndCondition(c: *admin.Ctx, state_root: []const u8, live: []const u8) ?[]const u8 {
+    return recordedText(c, state_root, live, "end_condition");
+}
+
+// ---- list and users ---------------------------------------------------------
+
+/// What the link at `live` leads to now, resolved, or null when `live` is no
+/// link.
+fn currentTarget(a: Allocator, live: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, kindOf(live), "symlink")) return null;
+    return linkTarget(a, live, readLink(a, live) orelse return null);
+}
+
+/// How the forwarder `s_` relates to `target`: a hidden generation beside the
+/// stable path, a tree under a base root its record names, or anything else.
+fn targetKind(a: Allocator, s_: Standing, target: []const u8) []const u8 {
+    if (isGeneration(s_.live, target)) return "generation";
+    for (s_.base_roots) |root| if (admin.isWithin(a, target, admin.abspath(a, root))) return "base";
+    return "other";
+}
+
+/// NAME/VERSION of a forwarder: the module its record names, else the last two
+/// components of its stable path.
+fn moduleOf(a: Allocator, s_: Standing) []const u8 {
+    if (s_.module.len > 0) return s_.module;
+    const dir = std.fs.path.dirname(s_.live) orelse return std.fs.path.basename(s_.live);
+    return a.print("{s}/{s}", .{ std.fs.path.basename(dir), std.fs.path.basename(s_.live) }) catch oom();
+}
+
+fn lessStanding(_: void, x: Standing, y: Standing) bool {
+    return std.mem.lessThan(u8, x.live, y.live);
+}
+
+fn isoTime(a: Allocator, t: f64) []const u8 {
+    return admin.gmtimeStamp(a, t, true);
+}
+
+fn dash(v: []const u8) []const u8 {
+    return if (v.len == 0) "-" else v;
+}
+
+/// The forwarders of a state root, by stable path.
+fn sortedStanding(c: *admin.Ctx, state_root: []const u8) []const Standing {
+    const rows = c.a.dupe(Standing, standing(c, state_root)) catch oom();
+    std.mem.sort(Standing, rows, {}, lessStanding);
+    return rows;
+}
+
+/// forward --list: one row for each recorded forwarder. Returns 0.
+fn listForwarders(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
+    const a = c.a;
+    const rows = sortedStanding(c, state_root);
+    const cells = a.alloc([8][]const u8, rows.len) catch oom();
+    var docs: std.ArrayList(Py) = .empty;
+    for (rows, cells) |s_, *cell| {
+        var found: std.ArrayList(Py) = .empty;
+        rowFindings(c, .{ .software = "", .modules = "", .state_root = state_root }, s_, &found);
+        const target = currentTarget(a, s_.live);
+        const kind: []const u8 = if (target) |t| targetKind(a, s_, t) else "none";
+        const since: ?[]const u8 = if (s_.when > 0) isoTime(a, s_.when) else null;
+        const reason = recordedText(c, state_root, s_.live, "reason") orelse "";
+        const end = recordedText(c, state_root, s_.live, "end_condition") orelse "";
+        cell.* = .{ moduleOf(a, s_), kind, dash(since orelse ""), if (found.items.len == 0) "ok" else "findings", s_.live, dash(target orelse ""), dash(reason), dash(end) };
+        docs.append(a, .{ .dict = a.dupe(Py.Entry, &.{
+            .{ .key = "module", .value = Py.s(moduleOf(a, s_)) },
+            .{ .key = "live", .value = Py.s(s_.live) },
+            .{ .key = "target", .value = Py.opt(target) },
+            .{ .key = "target_kind", .value = Py.s(kind) },
+            .{ .key = "since", .value = Py.opt(since) },
+            .{ .key = "reason", .value = Py.s(reason) },
+            .{ .key = "end_condition", .value = Py.s(end) },
+            .{ .key = "check_findings", .value = .{ .bool = found.items.len > 0 } },
+            .{ .key = "run_id", .value = Py.s(s_.run_id) },
+        }) catch oom() }) catch oom();
+    }
+    if (o.json) {
+        printDocument(a, .{ .dict = a.dupe(Py.Entry, &.{
+            .{ .key = "state_root", .value = Py.s(state_root) },
+            .{ .key = "forwarders", .value = .{ .list = docs.items } },
+        }) catch oom() });
+        return 0;
+    }
+    if (rows.len == 0) {
+        cli.out("no forwarder is recorded in {s}\n", .{state_root});
+        return 0;
+    }
+    const header = [8][]const u8{ "MODULE", "TARGET-KIND", "SINCE", "CHECK", "LIVE", "TARGET", "REASON", "END-CONDITION" };
+    var width: [8]usize = @splat(0);
+    for (header, 0..) |h, i| width[i] = h.len;
+    for (cells) |cell| for (cell, 0..) |v, i| {
+        width[i] = @max(width[i], v.len);
+    };
+    var lines: std.ArrayList([8][]const u8) = .empty;
+    lines.append(a, header) catch oom();
+    lines.appendSlice(a, cells) catch oom();
+    for (lines.items) |cell| {
+        var line: std.ArrayList(u8) = .empty;
+        for (cell, 0..) |v, i| {
+            line.appendSlice(a, v) catch oom();
+            if (i + 1 < cell.len) line.appendNTimes(a, ' ', width[i] - v.len + 2) catch oom();
+        }
+        cli.out("{s}\n", .{line.items});
+    }
+    return 0;
+}
+
+/// Add `raw`, a link text or a path, as a tree the link at `live` led to.
+fn addPast(a: Allocator, out: *std.ArrayList([]const u8), live: []const u8, raw: []const u8) void {
+    if (raw.len == 0) return;
+    const tree = linkTarget(a, live, raw);
+    for (out.items) |x| if (std.mem.eql(u8, x, tree)) return;
+    out.append(a, tree) catch oom();
+}
+
+/// The trees the link at `live` led to or was recorded to lead to, from the
+/// forward records, the take over records and their rollbacks: the old and
+/// the new target of each, and the directory a conversion moved aside.
+fn pastTargets(c: *admin.Ctx, state_root: []const u8, live: []const u8) []const []const u8 {
+    const a = c.a;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (main_mod.listJournals(a, state_root)) |j| {
+        const state = text(pyfmt.get(j, "state"));
+        if (!std.mem.eql(u8, state, "complete") and !std.mem.eql(u8, state, "rolled_back")) continue;
+        if (admin.eqlStr(pyfmt.get(j, "kind"), "forward")) {
+            const entry = entryOf(j);
+            if (!std.mem.eql(u8, text(pyfmt.get(entry, "live_software")), live)) continue;
+            addPast(a, &out, live, text(pyfmt.get(j, "old_target")));
+            addPast(a, &out, live, text(pyfmt.get(j, "new_target")));
+            if (std.mem.eql(u8, text(pyfmt.get(j, "old_kind")), "directory")) addPast(a, &out, live, text(pyfmt.get(entry, "retired")));
+            continue;
+        }
+        const plan = pyfmt.get(j, "modules_plan") orelse continue;
+        if (plan != .list) continue;
+        for (plan.list) |m| {
+            if (!admin.eqlStr(pyfmt.get(m, "retired_kind"), "generation")) continue;
+            if (!std.mem.eql(u8, text(pyfmt.get(m, "live_software")), live)) continue;
+            addPast(a, &out, live, text(pyfmt.get(m, "old_target")));
+            addPast(a, &out, live, text(pyfmt.get(m, "new_target")));
+        }
+    }
+    return out.items;
+}
+
+/// One process under a tree of a forwarder.
+const Process = struct {
+    holder: inuse.Holder,
+    /// The tree the process holds a path under.
+    tree: []const u8,
+};
+
+/// What `forward --users` reports for one forwarder.
+const UserRow = struct {
+    s: Standing,
+    target: ?[]const u8,
+    stale: []const Process,
+    current: []const Process,
+};
+
+fn processDoc(a: Allocator, p: Process) Py {
+    return .{ .dict = a.dupe(Py.Entry, &.{
+        .{ .key = "pid", .value = .{ .int = @intCast(p.holder.pid) } },
+        .{ .key = "uid", .value = .{ .int = p.holder.uid } },
+        .{ .key = "comm", .value = Py.s(p.holder.comm) },
+        .{ .key = "start", .value = Py.s(isoTime(a, p.holder.start)) },
+        .{ .key = "what", .value = Py.s(p.holder.what) },
+        .{ .key = "path", .value = Py.s(p.holder.path) },
+        .{ .key = "tree", .value = Py.s(p.tree) },
+    }) catch oom() };
+}
+
+fn processList(a: Allocator, ps: []const Process) Py {
+    const out = a.alloc(Py, ps.len) catch oom();
+    for (ps, out) |p, *slot| slot.* = processDoc(a, p);
+    return .{ .list = out };
+}
+
+fn processLine(a: Allocator, p: Process) []const u8 {
+    return a.print("    pid {d} uid {d} {s} started {s}: {s} {s}", .{ p.holder.pid, p.holder.uid, p.holder.comm, isoTime(a, p.holder.start), p.holder.what, p.holder.path }) catch oom();
+}
+
+/// The first index of `real` in `trees`, appended when it is new.
+fn treeSlot(a: Allocator, trees: *std.ArrayList([]const u8), real: []const u8) usize {
+    for (trees.items, 0..) |t, i| if (std.mem.eql(u8, t, real)) return i;
+    trees.append(a, real) catch oom();
+    return trees.items.len - 1;
+}
+
+/// The processes of one tree slot, as a row's list: one entry for each pid not
+/// in `seen`.
+fn addProcesses(a: Allocator, out: *std.ArrayList(Process), found: []const inuse.Holder, tree: []const u8) void {
+    for (found) |h| {
+        var dup = false;
+        for (out.items) |q| dup = dup or q.holder.pid == h.pid;
+        if (!dup) out.append(a, .{ .holder = h, .tree = tree }) catch oom();
+    }
+}
+
+/// forward --users: the processes on this node that hold a path under a tree
+/// each forwarder led to before, and under the tree it leads to now. Returns
+/// 0 when no forwarder has a stale process, 1 when one has.
+fn userReport(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
+    const a = c.a;
+    const rows = sortedStanding(c, state_root);
+    var trees: std.ArrayList([]const u8) = .empty;
+    const Shape = struct { current: ?usize, stale: []const usize };
+    const shapes = a.alloc(Shape, rows.len) catch oom();
+    for (rows, shapes) |s_, *shape| {
+        const target = currentTarget(a, s_.live);
+        const real_current: ?[]const u8 = if (target) |t| inuse.realTree(a, t) else if (std.mem.eql(u8, kindOf(s_.live), "dir")) inuse.realTree(a, s_.live) else null;
+        shape.current = if (real_current) |r| treeSlot(a, &trees, r) else null;
+        var stale: std.ArrayList(usize) = .empty;
+        for (pastTargets(c, state_root, s_.live)) |past| {
+            const slot = treeSlot(a, &trees, inuse.realTree(a, past));
+            if (shape.current != null and shape.current.? == slot) continue;
+            var dup = false;
+            for (stale.items) |x| dup = dup or x == slot;
+            if (!dup) stale.append(a, slot) catch oom();
+        }
+        shape.stale = stale.items;
+    }
+    const found = inuse.holders(a, std.heap.page_allocator, trees.items);
+    const out = a.alloc(UserRow, rows.len) catch oom();
+    var stale_total: usize = 0;
+    for (rows, shapes, out) |s_, shape, *row| {
+        var stale: std.ArrayList(Process) = .empty;
+        for (shape.stale) |slot| addProcesses(a, &stale, found.trees[slot], trees.items[slot]);
+        var current: std.ArrayList(Process) = .empty;
+        if (shape.current) |slot| addProcesses(a, &current, found.trees[slot], trees.items[slot]);
+        stale_total += stale.items.len;
+        row.* = .{ .s = s_, .target = currentTarget(a, s_.live), .stale = stale.items, .current = current.items };
+    }
+    if (o.json) {
+        const docs = a.alloc(Py, out.len) catch oom();
+        for (out, docs) |row, *slot| slot.* = .{ .dict = a.dupe(Py.Entry, &.{
+            .{ .key = "module", .value = Py.s(moduleOf(a, row.s)) },
+            .{ .key = "live", .value = Py.s(row.s.live) },
+            .{ .key = "target", .value = Py.opt(row.target) },
+            .{ .key = "stale", .value = processList(a, row.stale) },
+            .{ .key = "current", .value = processList(a, row.current) },
+        }) catch oom() };
+        printDocument(a, .{ .dict = a.dupe(Py.Entry, &.{
+            .{ .key = "state_root", .value = Py.s(state_root) },
+            .{ .key = "scope", .value = Py.s("this node") },
+            .{ .key = "forwarders", .value = .{ .list = docs } },
+            .{ .key = "stale_processes", .value = .{ .int = @intCast(stale_total) } },
+            .{ .key = "unreadable", .value = .{ .int = @intCast(found.unreadable) } },
+        }) catch oom() });
+        return if (stale_total == 0) 0 else 1;
+    }
+    for (out) |row| {
+        cli.out("{s} ({s}) leads to {s}\n", .{ row.s.live, moduleOf(a, row.s), row.target orelse "no tree" });
+        cli.out("  stale: {d} process(es)\n", .{row.stale.len});
+        for (row.stale[0..@min(row.stale.len, users_shown)]) |p| cli.out("{s}\n", .{processLine(a, p)});
+        if (row.stale.len > users_shown) cli.out("    and {d} more; --json lists all\n", .{row.stale.len - users_shown});
+        cli.out("  current: {d} process(es)\n", .{row.current.len});
+    }
+    if (found.unreadable > 0)
+        cli.out("unreadable: {d} process(es) could not be read, those of other users or with a path too long to read; they are in none of the counts above\n", .{found.unreadable});
+    cli.out("{d} forwarder(s) checked on this node, {d} stale process(es)\n", .{ rows.len, stale_total });
+    return if (stale_total == 0) 0 else 1;
+}
+
+/// How many stale processes the text lists for one forwarder.
+const users_shown = 10;
 
 /// forward: returns the exit status.
 pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
@@ -1224,6 +1496,8 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
     const state_root = admin.abspath(a, o.state_root);
     if (o.check) return check(c, o, state_root);
     if (o.print_rpath_filter) return printRpathFilter(c, state_root);
+    if (o.list) return listForwarders(c, o, state_root);
+    if (o.users) return userReport(c, o, state_root);
     if (o.dry_run) {
         const p = inspect(c, o, state_root);
         const hidden = hiddenOf(a, p.live, o.run_id orelse "RUN_ID");

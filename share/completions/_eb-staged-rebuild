@@ -5,6 +5,7 @@
 
 _shtab_eb_staged_rebuild_commands() {
   local _commands=(
+    "abi:"
     "forward:"
     "gc:"
     "list:"
@@ -46,10 +47,20 @@ _shtab_eb_staged_rebuild_forward_options=(
   "--check[verify the recorded forwarders of the state root]"
   "--max-age-days[with --check, report a take over older than N days]:max_age_days:"
   "--print-rpath-filter[print the EASYBUILD_RPATH_FILTER value for the forwarders]"
+  "--users[print the processes on this node that hold a tree a forwarder led to before\; exit 1 when one does]"
+  "--list[print one row for each forwarder of the state root]"
   "--json[print the result as JSON]"
   "--run-id[]:run_id:"
   "--lock-timeout[]:lock_timeout:"
   "--ledger-config[JSON eb-stack ledger configuration]:ledger_config:"
+)
+
+_shtab_eb_staged_rebuild_abi_options=(
+  "(- : *)"{-h,--help}"[show this help message and exit]"
+  "*--consumer[an executable or library that uses OLD\; repeatable]:consumer:_files"
+  "--json[print the result as JSON]"
+  ":OLD:_files"
+  ":NEW:_files"
 )
 
 _shtab_eb_staged_rebuild_gc_options=(
@@ -171,6 +182,7 @@ _shtab_eb_staged_rebuild() {
       (( CURRENT += 1 ))
       curcontext="${curcontext%:*:*}:_shtab_eb_staged_rebuild-$line[1]:"
       case $line[1] in
+        abi) _arguments -C -s $_shtab_eb_staged_rebuild_abi_options ;;
         forward) _arguments -C -s $_shtab_eb_staged_rebuild_forward_options ;;
         gc) _arguments -C -s $_shtab_eb_staged_rebuild_gc_options ;;
         list) _arguments -C -s $_shtab_eb_staged_rebuild_list_options ;;
