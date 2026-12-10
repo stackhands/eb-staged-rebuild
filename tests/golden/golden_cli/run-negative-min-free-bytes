@@ -10,7 +10,8 @@ usage: eb-staged-rebuild run [-h] [--software SOFTWARE] [--modules MODULES]
                              [--prepare PREPARE]
                              [--ledger-config LEDGER_CONFIG] [--build-dir DIR]
                              [--min-free-bytes BYTES] [--require-exchange]
-                             [--verify] [--force]
+                             [--verify] [--force] [--end-condition TEXT]
+                             [--allow-abi-change]
                              ...
 eb-staged-rebuild run: error: argument --min-free-bytes: not a number of bytes, 0 or more: '-1'
 --- journals
