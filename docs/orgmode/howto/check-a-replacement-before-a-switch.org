@@ -114,5 +114,5 @@ Both arguments have to be directories or both regular files; a mix exits 2.
 
 ** Next
 
-[[file:take-over-a-base-module.org][Take a base module over for a fix and give it back]] runs the same comparison inside =forward= and =run=, where =--allow-abi-change= accepts a difference.
+=forward= and =run= apply the same comparison before they switch, and =--allow-abi-change= accepts a difference; [[file:take-over-a-base-module.org][Take a base module over for a fix and give it back]] walks through those commands.
 [[file:../reference/cli.org][The CLI reference]] lists every option of =abi=.
