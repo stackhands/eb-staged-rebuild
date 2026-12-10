@@ -449,9 +449,7 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
 
     var allowed: std.ArrayList([]const u8) = .empty;
     if (current_exists and !unchanged) {
-        const want = soname.collect(a, live) catch oom();
-        const have = soname.collect(a, tree) catch oom();
-        const gone = soname.missing(a, want, have) catch oom();
+        const gone = abi_mod.missingSonames(a, live, tree) catch oom();
         var blocking: std.ArrayList([]const u8) = .empty;
         for (gone) |name| {
             var ok = false;
