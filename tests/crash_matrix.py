@@ -584,6 +584,122 @@ def retire_matrix():
     return failures, total
 
 
+# ---- forward ---------------------------------------------------------------
+
+FORWARD_KINDS = ("adopt", "convert", "convert, rename fallback", "retarget")
+
+
+def forward_fixture(root, kind):
+    """A live demo/1 and two other stacks' trees, arranged for the forward `kind` names."""
+    ONE.build(root)
+    for name in ("base", "other"):
+        tree = os.path.join(root, name, "software", "demo", "1")
+        os.makedirs(os.path.join(tree, "lib"))
+        with open(os.path.join(tree, "PAYLOAD"), "w") as handle:
+            handle.write(f"from {name}\n")
+        os.makedirs(os.path.join(root, name, "modules", "all", "demo"))
+        with open(os.path.join(root, name, "modules", "all", "demo", "1.lua"), "w") as handle:
+            handle.write(f'local root = "{tree}"\nsetenv("EBROOTDEMO", root)\n-- from {name}\n')
+    live = os.path.join(root, "software", "demo", "1")
+    module = os.path.join(root, "modules", "all", "demo", "1.lua")
+    if kind == "convert" or kind == "convert, rename fallback":
+        return
+    shutil.rmtree(live)
+    os.unlink(module)
+    if kind == "retarget":
+        os.symlink(os.path.join(root, "other", "software", "demo", "1"), live)
+        with open(module, "w") as handle:
+            handle.write(f'local root = "{live}"\nsetenv("EBROOTDEMO", root)\n-- from other\n')
+
+
+def forward_args(root):
+    return [
+        "forward", "--software", f"{root}/software", "--modules", f"{root}/modules", "--state-root", f"{root}/state",
+        "--module", "demo/1", "--to", f"{root}/base/software/demo/1", "--module-file", f"{root}/base/modules/all/demo/1.lua",
+        "--reason", "crash matrix", "--run-id", "f1", "--base-root", root, "--convert-directory",
+    ]
+
+
+def forward_outcome(root):
+    live = os.path.join(root, "software", "demo", "1")
+    module = os.path.join(root, "modules", "all", "demo", "1.lua")
+    if os.path.islink(live):
+        shape = "link " + os.readlink(live).replace(root, "W")
+    elif os.path.isdir(live):
+        shape = "dir"
+    else:
+        shape = "missing"
+    payload = None
+    if os.path.exists(os.path.join(live, "PAYLOAD")):
+        with open(os.path.join(live, "PAYLOAD")) as handle:
+            payload = handle.read()
+    text = open(module).read().replace(root, "W") if os.path.exists(module) else None
+    parent = os.path.join(root, "software", "demo")
+    hidden = sorted(name for name in os.listdir(parent) if name.startswith("."))
+    state = None
+    if os.path.exists(journal_file(root, "f1")):
+        with open(journal_file(root, "f1")) as handle:
+            state = json.load(handle)["state"]
+    return {"live": shape, "payload": payload, "module": text, "hidden": hidden, "state": state}
+
+
+def forward_forced(root, kind):
+    """For the rename-fallback kind: journal the forward, then record the exchange probe as failed."""
+    if kind != "convert, rename fallback":
+        return
+    assert kill_at(ONE, forward_args(root), "journal.forward.publishing.write", root) == "killed"
+    without_exchange(root, "f1")
+
+
+def forward_expected(root, kind, rolled_back):
+    """The outcome a forward, or its rollback, must end with."""
+    forwarded = 'local root = "W/software/demo/1"\nsetenv("EBROOTDEMO", root)\n-- from base\n'
+    if not rolled_back:
+        hidden = [".1.f1"] if kind.startswith("convert") else []
+        return {"live": "link W/base/software/demo/1", "payload": "from base\n", "module": forwarded, "hidden": hidden, "state": "complete"}
+    if kind == "adopt":
+        return {"live": "missing", "payload": None, "module": None, "hidden": [], "state": "rolled_back"}
+    if kind == "retarget":
+        return {"live": "link W/other/software/demo/1", "payload": "from other\n", "module": forwarded.replace("from base", "from other"), "hidden": [], "state": "rolled_back"}
+    original = 'local root = "W/software/demo/1"\nsetenv("EBROOTDEMO", root)\n'
+    return {"live": "dir", "payload": "old\n", "module": original, "hidden": [], "state": "rolled_back"}
+
+
+def forward_matrix():
+    """A forward, and the rollback of one, killed at every step, then run again."""
+    failures = total = 0
+    for kind in FORWARD_KINDS:
+        for step in golden_steps(f"forward: {kind}"):
+            def body(root):
+                forward_fixture(root, kind)
+                forward_forced(root, kind)
+                how = kill_at(ONE, forward_args(root), step, root)
+                rc = finish(ONE, forward_args(root), root)
+                return {"kill": how, "forward_rc": rc, **forward_outcome(root)}
+            results = fresh("crash-forward", body)
+            label = f"forward {kind}: killed at {step}"
+            ok = settled(label, results) and results["kill"] == "killed" and results["forward_rc"] == 0
+            ok = ok and {k: results[k] for k in forward_expected("", kind, False)} == forward_expected("", kind, False)
+            failures += report(label, results, ok)
+            total += 1
+        for step in golden_steps(f"forward: {kind}, rollback"):
+            def body(root):
+                forward_fixture(root, kind)
+                forward_forced(root, kind)
+                assert finish(ONE, forward_args(root), root) == 0
+                args = ["rollback", "--state-root", f"{root}/state", "f1"]
+                how = kill_at(ONE, args, step, root)
+                rc = finish(ONE, args, root)
+                return {"kill": how, "rollback_rc": rc, **forward_outcome(root)}
+            results = fresh("crash-forward-rb", body)
+            label = f"forward {kind}: rollback killed at {step}"
+            ok = settled(label, results) and results["kill"] == "killed" and results["rollback_rc"] == 0
+            ok = ok and {k: results[k] for k in forward_expected("", kind, True)} == forward_expected("", kind, True)
+            failures += report(label, results, ok)
+            total += 1
+    return failures, total
+
+
 def report(label, results, ok):
     if ok:
         print(f"same {label}: {results.get('states')}")
@@ -607,6 +723,8 @@ def main():
         f, t = rollback_to_matrix(fixture, fallback)
         failures, total = failures + f, total + t
     f, t = retire_matrix()
+    failures, total = failures + f, total + t
+    f, t = forward_matrix()
     failures, total = failures + f, total + t
     write_recorded()
     print(f"{total - failures} of {total} cases match")

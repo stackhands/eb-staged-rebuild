@@ -452,9 +452,15 @@ fn sealGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
 fn sealSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
     const i = sealIndex(name) orelse return sealErrno(.OPNOTSUPP);
     const ino = sealIno(fd) orelse return sealErrno(.IO);
+    // Count only the list writes made once the directory is read-only
+    // again: those are the restore's, whichever order the library puts
+    // the mode and the list back in.
     if (seal_fail_set != 0 and seal_watch[0] == ino and i == seal_native) {
-        seal_sets += 1;
-        if (seal_sets == seal_fail_set) return sealErrno(.IO);
+        const st = fsx.fstat(fd) catch return sealErrno(.IO);
+        if (st.perm() & 0o200 == 0) {
+            seal_sets += 1;
+            if (seal_sets == seal_fail_set) return sealErrno(.IO);
+        }
     }
     const s = sealSlot(fd) orelse return sealErrno(.NOMEM);
     sealStore(s, i, value);
@@ -606,7 +612,7 @@ test "a sealed directory is flushed after its access list is restored" {
         return err;
     };
     const trace = sealTrace();
-    if (std.mem.indexOf(u8, trace, "oWoAoMoAoF") == null or std.mem.indexOf(u8, trace, "oB") != null) {
+    if (std.mem.indexOf(u8, trace, "oMoAoF") == null or std.mem.indexOf(u8, trace, "oB") != null) {
         std.debug.print("trace {s}\n", .{trace});
         return error.TestUnexpectedResult;
     }
@@ -675,7 +681,7 @@ test "a killed list restore retries from the original journal" {
     try sealChmodPath(root, 0o555);
     seal_watch[0] = (try fsx.statAt(fsx.cwd, root, false)).ino;
     seal_sets = 0;
-    seal_fail_set = 2;
+    seal_fail_set = 1;
     var why: []const u8 = "";
     try std.testing.expectError(error.Refused, rewriteTree(a, root, old, "/stable", &why));
     try std.testing.expect(std.mem.indexOf(u8, why, "Input/output error") != null);
@@ -735,8 +741,8 @@ test "a sealed parent is flushed only after its access list is restored" {
     try std.testing.expect(parent_flush < child_write);
     try std.testing.expect(std.mem.indexOf(u8, trace, "oB") == null);
     try std.testing.expect(std.mem.indexOf(u8, trace, "iB") == null);
-    try std.testing.expect(std.mem.indexOf(u8, trace, "oWoAoMoAoF") != null);
-    try std.testing.expect(std.mem.indexOf(u8, trace, "iWiAiMiAiF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "oMoAoF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "iMiAiF") != null);
     try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, root));
     try std.testing.expectEqualStrings("site-nfs4-acl", try sealReadAcl(a, inner));
     try std.testing.expectEqual(@as(u32, 0o555), try sealMode(root));

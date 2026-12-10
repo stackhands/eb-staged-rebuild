@@ -5,6 +5,7 @@
 
 _shtab_eb_staged_rebuild_commands() {
   local _commands=(
+    "forward:"
     "gc:"
     "list:"
     "probe:"
@@ -22,6 +23,31 @@ _shtab_eb_staged_rebuild_commands() {
 _shtab_eb_staged_rebuild_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "(- : *)--version[show program\'s version number and exit]"
+)
+
+_shtab_eb_staged_rebuild_forward_options=(
+  "(- : *)"{-h,--help}"[show this help message and exit]"
+  "--software[live EASYBUILD_INSTALLPATH_SOFTWARE]:software:"
+  "--modules[live EASYBUILD_INSTALLPATH_MODULES]:modules:"
+  "--state-root[journal and stage root]:state_root:"
+  "--module[the module whose install path becomes a link]:module:"
+  "--to[the NAME/VERSION directory of the other stack that the link leads to]:to:"
+  "--module-file[that stack\'s module file, copied with TREE replaced by the live install path]:module_file:"
+  "--reason[why the path is forwarded]:reason:"
+  "--base-root[a trusted root for TREE, normally the base repository root]:base_root:"
+  "--allow-foreign-target[accept a TREE under no trusted root]"
+  "--allow-target-mismatch[accept a TREE whose CPU target differs from the live path\'s]"
+  "--convert-directory[convert a live path that is a real directory]"
+  "--end-condition[when the forward should end]:end_condition:"
+  "--allow-missing-soname[accept TREE without the shared-library SONAME NAME that the current provider has]:allow_missing_soname:"
+  "--dry-run[check and print what would change, change nothing]"
+  "--check[verify the recorded forwarders of the state root]"
+  "--max-age-days[with --check, report a take over older than N days]:max_age_days:"
+  "--print-rpath-filter[print the EASYBUILD_RPATH_FILTER value for the forwarders]"
+  "--json[print the result as JSON]"
+  "--run-id[]:run_id:"
+  "--lock-timeout[]:lock_timeout:"
+  "--ledger-config[JSON eb-stack ledger configuration]:ledger_config:"
 )
 
 _shtab_eb_staged_rebuild_gc_options=(
@@ -141,6 +167,7 @@ _shtab_eb_staged_rebuild() {
       (( CURRENT += 1 ))
       curcontext="${curcontext%:*:*}:_shtab_eb_staged_rebuild-$line[1]:"
       case $line[1] in
+        forward) _arguments -C -s $_shtab_eb_staged_rebuild_forward_options ;;
         gc) _arguments -C -s $_shtab_eb_staged_rebuild_gc_options ;;
         list) _arguments -C -s $_shtab_eb_staged_rebuild_list_options ;;
         probe) _arguments -C -s $_shtab_eb_staged_rebuild_probe_options ;;

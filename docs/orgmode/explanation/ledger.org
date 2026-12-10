@@ -32,7 +32,8 @@ Each names the module and the stable directory, =location=, which is the path th
 Each also carries the SHA-256 of the new module file and of the one it replaced, the run id, and an =event_id= made of the state root, the run, the module file and the stage.
 A rollback adds a =correction= of each =finished= record, again as =started= and =finished=, with =corrects= set to the id of the record it corrects; a rollback of a run that recorded =started= and never =finished= adds an =aborted= record instead.
 A run that =--force= published past the failed checks of =--verify= says so in its =started=, =finished= and =aborted= records, whose =build.verify= holds the result of the checks, =forced=, and the number of problems of each check; its corrections do not.
-=retire= and =gc= add no records.
+A =forward= adds =started= and =finished= records with the action =forward=, carrying the module, the stable path as =location=, the SHA-256 of the module file it wrote, the reason, and in =build= what the path was (=old_kind=, =old_target=) what it leads to (=new_target=), the SHA-256 of the shared libraries of both trees (=old_libs=, =new_libs=), the digest of the base module file (=base_module_sha256=) and the end condition; a rollback adds =unforward= corrections of them in the same way.
+=retire= adds =retire= and =unretire= records in the same way when it is given =--ledger-config=; =gc= adds none.
 
 *** Once, and in order
 

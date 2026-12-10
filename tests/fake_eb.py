@@ -46,7 +46,7 @@ def _write(path, data):
     os.replace(tmp, path)
 
 
-def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide=True, little=True):
+def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide=True, little=True, soname=None):
     """A tiny ELF shared object with these dynamic entries, readable by ``readelf -d``.
 
     Its one PT_LOAD maps the whole file, so the dynamic string table is found
@@ -57,7 +57,7 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
     order = "<" if little else ">"
     dynstr = b"\x00"
     tags = []
-    for tag, value in [(1, name) for name in needed] + [(15, rpath), (29, runpath)]:
+    for tag, value in [(1, name) for name in needed] + [(15, rpath), (29, runpath), (14, soname)]:
         if value is not None:
             tags.append((tag, len(dynstr)))
             dynstr += value.encode("utf-8") + b"\x00"

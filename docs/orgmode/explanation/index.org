@@ -18,4 +18,5 @@ Start with [[file:vs-stock-easybuild.org][Why eb-staged-rebuild over stock EasyB
    journal
    locking
    ledger
+   forwarder
 #+end_export

@@ -80,7 +80,7 @@ fn paths(a: Allocator, m: Py) ?Paths {
 }
 
 fn isRun(j: Py) bool {
-    return !admin.eqlStr(pyfmt.get(j, "kind"), "retire") and text(pyfmt.get(j, "software")) != null;
+    return !admin.eqlStr(pyfmt.get(j, "kind"), "retire") and !admin.eqlStr(pyfmt.get(j, "kind"), "forward") and text(pyfmt.get(j, "software")) != null;
 }
 
 fn module(a: Allocator, j: Py, live: []const u8) ?Py {
