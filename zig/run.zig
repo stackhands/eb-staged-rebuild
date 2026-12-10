@@ -1421,7 +1421,7 @@ fn plan(r: *R) E!void {
     const tree = discover.walkModuleTree(a, roots.modules, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
     if (tree.files.len == 0) return r.refuse("no module files under {s}", .{roots.modules});
     const ordered = discover.orderModuleFiles(a, tree.files, roots.modules, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
-    const Draft = struct { rel: []const u8, staged: []const u8, live: []const u8, retired: []const u8, text: []const u8, live_module: []const u8, path: []const u8, link: bool };
+    const Draft = struct { rel: []const u8, staged: []const u8, live: []const u8, retired: []const u8, text: []const u8, live_module: []const u8, path: []const u8, old_link: ?[]const u8 };
     var drafted: std.ArrayList(Draft) = .empty;
     const run_id = r.str("run_id");
     for (ordered.order) |path| {
@@ -1449,7 +1449,7 @@ fn plan(r: *R) E!void {
         }
         const lk = kind(live_module);
         if (!std.mem.eql(u8, lk, "missing") and !std.mem.eql(u8, lk, "file")) return r.refuse("{s} is not a regular file", .{live_module});
-        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = inst.text, .live_module = live_module, .path = path, .link = forwarder });
+        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = inst.text, .live_module = live_module, .path = path, .old_link = if (forwarder) readlinkText(a, inst.live) else null });
     }
     const rdir = runDir(a, r.spec.state_root, run_id);
     var plan_items: std.ArrayList(Py) = .empty;
@@ -1507,7 +1507,10 @@ fn plan(r: *R) E!void {
             .{ .key = "swap_method", .value = .null },
             .{ .key = "published_at", .value = .null },
         }) });
-        if (d.link) plan_items.items[plan_items.items.len - 1] = .{ .dict = try std.mem.concat(a, Py.Entry, &.{ plan_items.items[plan_items.items.len - 1].dict, &.{.{ .key = "retired_kind", .value = Py.s("link") }} }) };
+        if (d.old_link) |old| plan_items.items[plan_items.items.len - 1] = .{ .dict = try std.mem.concat(a, Py.Entry, &.{ plan_items.items[plan_items.items.len - 1].dict, &.{
+            .{ .key = "retired_kind", .value = Py.s("generation") },
+            .{ .key = "old_link_target", .value = Py.s(old) },
+        } }) };
     }
     var link_items: std.ArrayList(Py) = .empty;
     for (tree.links) |l| {
@@ -2285,6 +2288,52 @@ fn removeCreatedLinks(r: *R) E!void {
     }
 }
 
+/// Whether the plan entry publishes by pointing a forwarder link at the
+/// hidden generation instead of exchanging two directories.
+fn linkMode(m: Py) bool {
+    return admin.eqlStr(pyfmt.get(m, "retired_kind"), "generation");
+}
+
+/// Make the link at `live` lead to `target`: a temporary link beside it is
+/// renamed over it, which names one entry or the other at every instant. The
+/// result is read through the live path, since the link text can be seen
+/// before the lookup through it follows on a parallel file system.
+fn retargetLive(r: *R, live: []const u8, target: []const u8, step: []const u8) E!void {
+    const a = r.a;
+    if (target.len == 0) return r.refuse("{s}: the plan records no link target", .{live});
+    const same = isKind(live, "symlink") and std.mem.eql(u8, readlinkText(a, live), target);
+    if (!same) {
+        const dir = std.fs.path.dirname(live) orelse "/";
+        const next = try std.fs.path.join(a, &.{ dir, try a.print(".{s}.next", .{std.fs.path.basename(live)}) });
+        if (isKind(next, "symlink")) sys.unlinkat(fsx.cwd, next, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, next)});
+        try hit(r, r.faults(), try a.print("{s}.link", .{step}));
+        var zt: [sys.path_max:0]u8 = undefined;
+        var zp: [sys.path_max:0]u8 = undefined;
+        const zt_ = sys.z(&zt, target) catch return r.refuse("bad link target", .{});
+        const zp_ = sys.z(&zp, next) catch return r.refuse("bad link path", .{});
+        if (linux.errno(linux.symlinkat(zt_.ptr, linux.AT.FDCWD, zp_.ptr)) != .SUCCESS) return r.refuse("cannot create {s}", .{next});
+        try hit(r, r.faults(), try a.print("{s}.rename", .{step}));
+        sys.renameat(fsx.cwd, next, fsx.cwd, live) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, live)});
+    }
+    atomic.fsyncDir(std.fs.path.dirname(live) orelse "/") catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, live)});
+    try lookupReaches(r, live, target);
+}
+
+/// Refuse unless a lookup through `live` reaches the directory `target`
+/// names, retrying for a short time: the same inode on both names.
+pub fn lookupReaches(r: *R, live: []const u8, target: []const u8) E!void {
+    const want = fsx.statAt(fsx.cwd, target, true) catch |err| return r.osFail("{s}", .{main_mod.osError(r.a, err, target)});
+    var tries: usize = 0;
+    while (tries < 40) : (tries += 1) {
+        if (fsx.statAt(fsx.cwd, live, true)) |got| {
+            if (got.dev == want.dev and got.ino == want.ino) return;
+        } else |_| {}
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    return r.osFail("a lookup through {s} does not reach {s}", .{ live, target });
+}
+
 fn normalizeBaseline(r: *R) E!void {
     try stopIfLanded(r);
     const run_id = r.str("run_id");
@@ -2296,15 +2345,19 @@ fn normalizeBaseline(r: *R) E!void {
         const live = s(pyfmt.get(m, "live_software"));
         const retired = s(pyfmt.get(m, "retired"));
         try recoverPair(r, live, retired);
-        const lr = treeRunId(r.a, live);
-        const rr = treeRunId(r.a, retired);
-        const live_is = lr != null and std.mem.eql(u8, lr.?, run_id);
-        const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
-        if (live_is and !retired_is) {
-            if (swap.landedStop()) return r.intervene("{s}", .{r.why});
-            _ = try swapPair(r, live, retired, .{}, try r.a.print("recover:{s}", .{s(pyfmt.get(m, "rel"))}));
-        } else if (!(!live_is and retired_is)) {
-            return r.intervene("cannot identify old and staged trees for {s}: live run={s}, retired run={s}", .{ s(pyfmt.get(m, "rel")), reprOpt(r.a, lr), reprOpt(r.a, rr) });
+        if (linkMode(m)) {
+            try retargetLive(r, live, s(pyfmt.get(m, "old_link_target")), try r.a.print("recover:{s}", .{s(pyfmt.get(m, "rel"))}));
+        } else {
+            const lr = treeRunId(r.a, live);
+            const rr = treeRunId(r.a, retired);
+            const live_is = lr != null and std.mem.eql(u8, lr.?, run_id);
+            const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
+            if (live_is and !retired_is) {
+                if (swap.landedStop()) return r.intervene("{s}", .{r.why});
+                _ = try swapPair(r, live, retired, .{}, try r.a.print("recover:{s}", .{s(pyfmt.get(m, "rel"))}));
+            } else if (!(!live_is and retired_is)) {
+                return r.intervene("cannot identify old and staged trees for {s}: live run={s}, retired run={s}", .{ s(pyfmt.get(m, "rel")), reprOpt(r.a, lr), reprOpt(r.a, rr) });
+            }
         }
         try restoreOldModule(r, m, .{});
         r.setItem("modules_plan", i, "status", Py.s("pending"));
@@ -2446,7 +2499,10 @@ fn publishSteps(r: *R) E!void {
     try normalizeBaseline(r);
     for (r.list("modules_plan"), 0..) |m, i| {
         const rel = s(pyfmt.get(m, "rel"));
-        const method = try swapPair(r, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "retired")), r.faults(), try a.print("swap:{s}", .{rel}));
+        const method = if (linkMode(m)) blk: {
+            try retargetLive(r, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "retired")), try a.print("swap:{s}", .{rel}));
+            break :blk "link-retarget";
+        } else try swapPair(r, s(pyfmt.get(m, "live_software")), s(pyfmt.get(m, "retired")), r.faults(), try a.print("swap:{s}", .{rel}));
         r.setItem("modules_plan", i, "status", Py.s("swapped"));
         r.setItem("modules_plan", i, "swap_method", Py.s(method));
         r.setItem("modules_plan", i, "published_at", .{ .float = now() });
@@ -3162,7 +3218,10 @@ fn rollbackSteps(r: *R) E!void {
         const lr = treeRunId(a, live);
         const rr = treeRunId(a, retired);
         const run_id = r.str("run_id");
-        const done_already = !(lr != null and std.mem.eql(u8, lr.?, run_id)) and (rr != null and std.mem.eql(u8, rr.?, run_id));
+        const done_already = if (linkMode(m))
+            isKind(live, "symlink") and std.mem.eql(u8, readlinkText(a, live), s(pyfmt.get(m, "old_link_target")))
+        else
+            !(lr != null and std.mem.eql(u8, lr.?, run_id)) and (rr != null and std.mem.eql(u8, rr.?, run_id));
         // The status is durable before the directories move, and state stays
         // complete. rollback --to saves rolling_back the same way.
         if (!done_already) {
@@ -3171,8 +3230,10 @@ fn rollbackSteps(r: *R) E!void {
         }
         const method = if (done_already)
             (if (s(pyfmt.get(m, "rollback_method")).len > 0) s(pyfmt.get(m, "rollback_method")) else "recovered")
-        else
-            try swapPair(r, live, retired, r.faults(), try a.print("rollback.swap:{s}", .{rel}));
+        else if (linkMode(m)) blk: {
+            try retargetLive(r, live, s(pyfmt.get(m, "old_link_target")), try a.print("rollback.swap:{s}", .{rel}));
+            break :blk "link-retarget";
+        } else try swapPair(r, live, retired, r.faults(), try a.print("rollback.swap:{s}", .{rel}));
         r.setItem("modules_plan", i, "status", Py.s("restoring"));
         r.setItem("modules_plan", i, "rollback_method", Py.s(method));
         try r.save(try a.print("journal.rollback-swap:{s}", .{rel}));
@@ -3216,7 +3277,9 @@ fn restorePublished(r: *R) E!void {
         const rr = treeRunId(r.a, retired);
         const live_is = lr != null and std.mem.eql(u8, lr.?, run_id);
         const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
-        if (!live_is and retired_is) {
+        if (linkMode(m)) {
+            try retargetLive(r, live, retired, try r.a.print("rollback-recover:{s}", .{s(pyfmt.get(m, "rel"))}));
+        } else if (!live_is and retired_is) {
             _ = try swapPair(r, live, retired, .{}, try r.a.print("rollback-recover:{s}", .{s(pyfmt.get(m, "rel"))}));
         } else if (!(live_is and !retired_is)) {
             return r.intervene("cannot restore published tree for {s}", .{s(pyfmt.get(m, "rel"))});
@@ -3468,6 +3531,11 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
     if (!admin.eqlStr(pyfmt.get(target, "state"), "complete")) return r.refuse("run {s} is {s}; rollback --to returns to a complete run", .{ gen, pyStr(a, pyfmt.get(target, "state")) });
     for (journals) |j| if (admin.eqlStr(pyfmt.get(j, "state"), "rolling_back") and !admin.eqlStr(pyfmt.get(j, "rollback_to"), gen)) return r.refuse("{s}", .{rollingBack(a, j)});
     const runs = try runsOver(r, journals, target);
+    for (runs) |over| {
+        const plan_v = pyfmt.get(over.journal, "modules_plan") orelse continue;
+        if (plan_v == .list) for (plan_v.list) |m| if (linkMode(m))
+            return r.refuse("run {s} took over a forwarder; roll it back with rollback {s}, one run at a time", .{ s(pyfmt.get(over.journal, "run_id")), s(pyfmt.get(over.journal, "run_id")) });
+    }
     if (runs.len == 0) {
         for (livePaths(a, target)) |live| {
             const holder = treeRunId(a, live);

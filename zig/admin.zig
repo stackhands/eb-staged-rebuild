@@ -1335,15 +1335,9 @@ pub fn gc(
                 pyfmt.str(&b, a, pyfmt.get(j, "state")) catch oom();
                 why = a.print("state {s} is kept", .{b.items}) catch "";
             }
-            // A symbolic link is not a retired tree. The link a run took over,
-            // a forwarder, goes after the grace period; any other link stays.
+            // A symbolic link is not a retired tree.
             if (!std.mem.eql(u8, main_mod.lstatKind(retired), "dir")) {
-                if (when == null or now - when.? < tree_grace) {
-                    settled = false;
-                } else if (eqlStr(pyfmt.get(m, "retired_kind"), "link") and std.mem.eql(u8, main_mod.lstatKind(retired), "symlink")) {
-                    p.actions.append(a, .{ .path = retired, .action = "remove", .reason = "forwarder link that a run took over" }) catch oom();
-                    p.removals.append(a, .{ .mod = mi, .action = p.actions.items.len - 1 }) catch oom();
-                }
+                if (when == null or now - when.? < tree_grace) settled = false;
                 continue;
             }
             const w = when orelse {
@@ -1417,10 +1411,7 @@ pub fn gc(
                 continue;
             }
             if (dry_run) continue;
-            if (std.mem.eql(u8, main_mod.lstatKind(act.path), "symlink")) {
-                sys.unlinkat(fsx.cwd, act.path, 0) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, act.path)});
-                atomic.fsyncDir(dirname(act.path)) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, act.path)});
-            } else removeTree(c, act.path, dirname(act.path));
+            removeTree(c, act.path, dirname(act.path));
             p.mods[r.mod] = dictSet(a, p.mods[r.mod], "retired_removed_at", .{ .float = now });
             changed = true;
         }
