@@ -81,7 +81,7 @@ Switch Message Passing Interface (MPI) libraries and libraries that a plugin loa
 
 A forwarder exposes the base tree's =pkg-config=, =*-config=, libtool and CMake files unchanged, and these name the base path.
 A consumer whose build takes its link flags from them records the base path first, and never follows a switch.
-The guard is EasyBuild's own =--rpath-filter=, with the base root of each forwarded module added, and the two default patterns =/lib.*,/usr.*= repeated, since the option replaces them.
+The guard is EasyBuild's own =--rpath-filter=, with a pattern for the base tree of each forwarded module added, and the two default patterns =/lib.*,/usr.*= repeated, since the option replaces them.
 =forward --print-rpath-filter= prints that value for the forwarders of a state root, so a wrapper can export =EASYBUILD_RPATH_FILTER=.
 Judge coverage from the file each needed library resolves to, for instance with =ldd= or =LD_DEBUG=libs=, and not from the presence of a run-path entry: an entry that names the local path does not mean the library came through it.
 

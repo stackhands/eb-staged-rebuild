@@ -383,8 +383,9 @@ The check is a mode of =forward=, not a separate command, because it reads the s
 
 **** forward --print-rpath-filter
 
-Prints one line: the two default patterns of EasyBuild's =rpath-filter=, =/lib.*,/usr.*=, then the base root of each forwarder, comma separated, so a wrapper can export it as =EASYBUILD_RPATH_FILTER=.
-The base root of a forwarder is the =--base-root= given at adopt time, or the =software= directory of its target.
+Prints one line: the two default patterns of EasyBuild's =rpath-filter=, =/lib.*,/usr.*=, then one pattern for each forwarder, comma separated, so a wrapper can export it as =EASYBUILD_RPATH_FILTER=.
+The pattern of a forwarder is the path of the base tree it was adopted from, =.../software/NAME/VERSION=, written as a regular expression that matches it literally, followed by =/.*=.
+It matches the directories of that one module in the base stack; run-path entries for every other base module stay.
 The option replaces the defaults, which is why they are repeated.
 [[file:../explanation/forwarder.org][Why a forwarder]] says what the filter guards against.
 
