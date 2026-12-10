@@ -718,11 +718,34 @@ fn finishStaged(a: Allocator, path: []const u8, opened: OpenStop) StageJudgment 
     }
 }
 
+/// Whether `path` is a forwarder: a symbolic link that leads to a directory
+/// whose own path ends in `/REL`, the path of the link under its software
+/// tree. `forward` makes such links; a link to any other place is not one.
+pub fn isForwarder(a: Allocator, path: []const u8, rel: []const u8) bool {
+    if (rel.len == 0 or !isKind(path, "symlink")) return false;
+    var zb: [sys.path_max:0]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    const z = sys.z(&zb, path) catch return false;
+    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &buf, buf.len }) catch return false;
+    const target = buf[0..n];
+    const joined = if (target.len > 0 and target[0] == '/') target else std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse "/", target }) catch return false;
+    const resolved = admin.abspath(a, joined);
+    const tail = std.fmt.allocPrint(a, "/{s}", .{std.mem.trim(u8, rel, "/")}) catch return false;
+    if (!std.mem.endsWith(u8, resolved, tail)) return false;
+    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    return st.isDir();
+}
+
 fn guardLiveInstall(r: *R, rel: []const u8) E!void {
     const a = r.a;
     const path = admin.abspath(a, try std.fs.path.join(a, &.{ r.spec.software, rel }));
     if (std.mem.eql(u8, path, admin.abspath(a, r.spec.software)) or !admin.isWithin(a, path, r.spec.software))
         return r.refuse("module path escapes the software root: {s}", .{rel});
+    if (isForwarder(a, path, rel)) {
+        if (std.mem.eql(u8, r.spec.backend, "bwrap") or std.mem.eql(u8, r.spec.backend, "auto"))
+            return r.refuse("{s} is a forwarder link; the bwrap backend cannot mount over a link, so take it over with --backend installpath or --backend userns", .{path});
+        return;
+    }
     const judged = judgeStaged(a, r.spec.software, path);
     switch (judged.place) {
         .inside => return,
@@ -1143,11 +1166,12 @@ fn guardSoftwareTree(
     for (kids) |kid| {
         const here = try std.fs.path.join(r.a, &.{ dir_path, kid.name });
         if (easybuildLock(in_software_locks, kid.name, kid.st)) continue;
+        const child_rel = if (rel.len == 0) kid.name else try std.fs.path.join(r.a, &.{ rel, kid.name });
+        if (kid.st.isLink() and isForwarder(r.a, here, child_rel)) continue;
         try refuseClassified(r, here, kid.name, kid.st);
         if (!kid.st.isDir()) continue;
         if (depth + 1 > software_walk_depth)
             return r.refuse("staged installation escapes this run: {s}: the path has more than {d} components under software", .{ here, software_walk_depth });
-        const child_rel = if (rel.len == 0) kid.name else try std.fs.path.join(r.a, &.{ rel, kid.name });
         if (dotName(kid.name)) {
             const next_locks = is_software and std.mem.eql(u8, kid.name, ".locks");
             try guardSoftwareTree(r, software_fd, here, child_rel, non_dot, depth + 1, false, next_locks);
@@ -1194,8 +1218,9 @@ fn guardOneRel(r: *R, software_fd: sys.fd_t, software: []const u8, rel: []const 
             error.NotFound => return,
             else => |e| return refuseStat(r, acc, e),
         };
-        try refuseClassified(r, acc, part, st);
         const last = i + 1 == parts.items.len;
+        if (last and st.isLink() and isForwarder(r.a, acc, rel)) return;
+        try refuseClassified(r, acc, part, st);
         if (last or !st.isDir()) return;
         const next = fsx.openDir(fd, part, false) catch |err| return refuseStat(r, acc, err);
         if (owned) sys.close(fd);
@@ -1407,8 +1432,9 @@ fn plan(r: *R) E!void {
         if (staged_place.place == .refuse) return r.refuse("staged installation escapes this run: {s}: {s}", .{ inst.staged, staged_place.why });
         if (!generationComplete(a, inst.staged)) return r.refuse("{s} is not a complete staged installation", .{inst.staged});
         if (isKind(inst.staged, "symlink")) return r.refuse("staged installation {s} is a symlink", .{inst.staged});
-        if (isKind(inst.live, "symlink")) return r.refuse("{s} is a symlink. Name/version must stay a real directory", .{inst.live});
-        if (!isKind(inst.live, "dir")) return r.refuse("staged rebuild target must already be a real directory: {s}", .{inst.live});
+        const forwarder = isForwarder(a, inst.live, modulefile.relpath(a, inst.live, r.spec.software));
+        if (isKind(inst.live, "symlink") and !forwarder) return r.refuse("{s} is a symlink. Name/version must stay a real directory", .{inst.live});
+        if (!forwarder and !isKind(inst.live, "dir")) return r.refuse("staged rebuild target must already be a real directory: {s}", .{inst.live});
         const retired = try std.fs.path.join(a, &.{ std.fs.path.dirname(inst.live) orelse "/", try a.print(".{s}.{s}", .{ std.fs.path.basename(inst.live), run_id }) });
         if (!isKind(retired, "missing")) return r.refuse("retired path already exists: {s}", .{retired});
         const live_module = try std.fs.path.join(a, &.{ r.spec.modules, rel });
@@ -1557,7 +1583,7 @@ fn swapPair(r: *R, live: []const u8, retired: []const u8, faults: atomic.Faults,
     try stopIfLanded(r);
     armRun(r);
     var why: swap.Why = .{};
-    const m = swap.swapDirectories(r.a, live, retired, allowExchange(r), !requireExchange(r), faults, step, &why) catch |err| switch (err) {
+    const m = swap.swapEntries(r.a, live, retired, allowExchange(r), !requireExchange(r), faults, step, &why) catch |err| switch (err) {
         error.Refused => return r.refuse("{s}", .{why.msg}),
         error.NeedsIntervention => {
             if (swap.landedStop() and ownsEither(r, live, retired)) try persistLandedStop(r);
@@ -1572,7 +1598,7 @@ fn recoverPair(r: *R, live: []const u8, retired: []const u8) E!void {
     try stopIfLanded(r);
     armRun(r);
     var why: swap.Why = .{};
-    swap.recoverInterrupted(r.a, live, retired, &why) catch |err| switch (err) {
+    swap.recoverEntries(r.a, live, retired, &why) catch |err| switch (err) {
         error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
         error.NeedsIntervention => {
             if (swap.landedStop() and ownsEither(r, live, retired)) try persistLandedStop(r);
