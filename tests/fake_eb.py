@@ -174,6 +174,140 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
     return ehdr + table + interp_bytes + padding + dyns + dynstr + tail
 
 
+COPY_RELOCATIONS = {3: 5, 62: 5, 183: 1024, 40: 20, 20: 19, 21: 19, 243: 4, 22: 9}
+
+
+def elf_library(symbols=(), versions=(), soname="libfake.so", machine=62, wide=True, little=True, sections=True, relocs=()):
+    """A shared object a loader could map, of either class and byte order.
+
+    One PT_LOAD maps the whole file. The dynamic section holds DT_SONAME,
+    DT_STRTAB, DT_STRSZ, DT_SYMTAB, DT_SYMENT, DT_HASH, DT_VERDEF, DT_VERDEFNUM
+    and, with ``relocs``, DT_RELA, DT_RELASZ and DT_RELAENT, so a reader that
+    follows the dynamic section finds the symbols, versions and relocations.
+    ``sections=False`` leaves out the section header table.
+
+    ``symbols``, ``versions`` and ``relocs`` take the forms of ``elf_bytes``;
+    ``relocs`` entries are ``(symbol name, "copy" or a number)``.
+    """
+    import struct
+
+    order = "<" if little else ">"
+    word = "Q" if wide else "I"
+    kinds = {"notype": 0, "object": 1, "func": 2, "tls": 6, "ifunc": 10}
+    binds = {"local": 0, "global": 1, "weak": 2}
+    visibilities = {"default": 0, "internal": 1, "hidden": 2, "protected": 3}
+    dynstr = b"\x00"
+    soname_off = len(dynstr)
+    dynstr += soname.encode("utf-8") + b"\x00"
+    rows = []
+    names = []
+    for entry in symbols:
+        if not isinstance(entry, dict):
+            entry = dict(zip(("name", "type", "size"), entry))
+        names.append(entry["name"])
+        rows.append(
+            (
+                len(dynstr),
+                (binds[entry.get("bind", "global")] << 4) | kinds[entry["type"]],
+                visibilities[entry.get("visibility", "default")],
+                1 if entry.get("defined", True) else 0,
+                entry.get("size", 0),
+            )
+        )
+        dynstr += entry["name"].encode("utf-8") + b"\x00"
+    ver_names = [soname_off]
+    for name in versions:
+        ver_names.append(len(dynstr))
+        dynstr += name.encode("utf-8") + b"\x00"
+    ehsize, phsize, shsize, symsize, relsize = (64, 56, 64, 24, 24) if wide else (52, 32, 40, 16, 12)
+    wsize = 8 if wide else 4
+    entry_count = 10 + (3 if relocs else 0)
+    nsyms = len(rows) + 1
+
+    def align(n):
+        return (n + 7) // 8 * 8
+
+    dyn_off = align(ehsize + 2 * phsize)
+    sym_off = align(dyn_off + entry_count * 2 * wsize)
+    hash_off = align(sym_off + nsyms * symsize)
+    ver_off = align(hash_off + 4 * (3 + nsyms))
+    rela_off = align(ver_off + len(ver_names) * 28)
+    str_off = align(rela_off + len(relocs) * relsize)
+    sh_off = align(str_off + len(dynstr))
+    shnum = (5 if relocs else 4) if sections else 0
+    total = sh_off + shnum * shsize if sections else str_off + len(dynstr)
+    base = 0x400000
+
+    if wide:
+        syms = b"\x00" * symsize + b"".join(
+            struct.pack(order + "IBBHQQ", name, info, other, shndx, 0, size) for name, info, other, shndx, size in rows
+        )
+    else:
+        syms = b"\x00" * symsize + b"".join(
+            struct.pack(order + "IIIBBH", name, 0, size, info, other, shndx) for name, info, other, shndx, size in rows
+        )
+    hashes = struct.pack(order + "III", 1, nsyms, 0) + b"\x00" * (4 * nsyms)
+    verdefs = b""
+    for index, name_off in enumerate(ver_names):
+        last = index == len(ver_names) - 1
+        verdefs += struct.pack(order + "HHHHIII", 1, 1 if index == 0 else 0, index + 1, 1, 0, 20, 0 if last else 28)
+        verdefs += struct.pack(order + "II", name_off, 0)
+    relas = b""
+    for name, kind in relocs:
+        number = COPY_RELOCATIONS[machine] if kind == "copy" else kind
+        sym = names.index(name) + 1
+        if wide:
+            relas += struct.pack(order + "QQq", 0x1000, (sym << 32) | number, 0)
+        else:
+            relas += struct.pack(order + "IIi", 0x1000, (sym << 8) | number, 0)
+    entries = [
+        (14, soname_off),
+        (5, base + str_off),
+        (10, len(dynstr)),
+        (6, base + sym_off),
+        (11, symsize),
+        (4, base + hash_off),
+        (0x6FFFFFFC, base + ver_off),
+        (0x6FFFFFFD, len(ver_names)),
+    ]
+    if relocs:
+        entries += [(7, base + rela_off), (8, len(relas)), (9, relsize)]
+    entries += [(0, 0), (0, 0)]
+    assert len(entries) == entry_count
+    dyns = b"".join(struct.pack(order + ("qQ" if wide else "iI"), tag, value) for tag, value in entries)
+
+    def phdr(kind, offset, size, alignment):
+        if wide:
+            return struct.pack(order + "IIQQQQQQ", kind, 6, offset, base + offset, base + offset, size, size, alignment)
+        return struct.pack(order + "IIIIIIII", kind, offset, base + offset, base + offset, size, size, 6, alignment)
+
+    head = "HHIQQQIHHHHHH" if wide else "HHIIIIIHHHHHH"
+    ident = b"\x7fELF" + bytes([2 if wide else 1, 1 if little else 2, 1, 0, 0]) + b"\x00" * 7
+    out = ident + struct.pack(
+        order + head, 3, machine, 1, 0, ehsize, sh_off if sections else 0, 0, ehsize, phsize, 2, shsize, shnum, 0
+    )
+    out += phdr(1, 0, total, 0x1000) + phdr(2, dyn_off, entry_count * 2 * wsize, 8)
+    for offset, data in ((dyn_off, dyns), (sym_off, syms), (hash_off, hashes), (ver_off, verdefs), (rela_off, relas), (str_off, dynstr)):
+        out += b"\x00" * (offset - len(out)) + data
+    if sections:
+        rows_sh = [
+            (0, 0, 0, 0, 0, 0),
+            (3, str_off, len(dynstr), 0, 0, 0),
+            (11, sym_off, len(syms), 1, 1, symsize),
+            (0x6FFFFFFD, ver_off, len(verdefs), 1, len(ver_names), 0),
+        ]
+        if relocs:
+            rows_sh.append((4, rela_off, len(relas), 2, 0, relsize))
+        out += b"\x00" * (sh_off - len(out))
+        shfmt = "IIQQQQIIQQ" if wide else "IIIIIIIIII"
+        for kind, offset, size, link, info, entsize in rows_sh:
+            if wide:
+                out += struct.pack(order + shfmt, 0, kind, 0, 0, offset, size, link, info, 8, entsize)
+            else:
+                out += struct.pack(order + shfmt, 0, kind, 0, 0, offset, size, link, info, 4, entsize)
+    return out
+
+
 def _record_prefix(generation, root):
     """What an EasyBuild install records: a pkg-config file, a shebang, an RPATH."""
     if os.environ.get("FAKE_EB_RECORD_PREFIX") != "1":
