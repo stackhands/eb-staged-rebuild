@@ -314,6 +314,7 @@ Print as JSON the installation directory that the =root= assignment of the modul
 | =root=      | The directory the assignment names, or =null=.                                                           |
 | =root_kind= | What =root= is, as for =kind=.                                                                           |
 | =complete=  | Whether =root= is a real directory holding =PAYLOAD=, =.eb-staged-rebuild-complete= or =easybuild/*.eb=. |
+| =error=     | =module file has no root assignment=; present only when =kind= is =file= and the file has no =root= assignment. |
 
 When =kind= is not =file=, only =path=, =kind=, =complete= and =root= are printed.
 
