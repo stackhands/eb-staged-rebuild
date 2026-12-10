@@ -3,7 +3,7 @@
 eb\-staged\-rebuild
 .SH SYNOPSIS
 .B eb\-staged\-rebuild
-[-h] [--version] {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
+[-h] [--version] {probe,run,resume,verify,rollback,gc,retire,forward,abi,status,list,resolve} ...
 .SH DESCRIPTION
 Build EasyBuild software in a staged tree, then exchange the complete tree with the stable live directory.
 
@@ -33,6 +33,9 @@ move a module file out of the module tree after its package is published elsewhe
 .TP
 \fBeb\-staged\-rebuild\fR \fI\,forward\/\fR
 make a stable install path a link to another stack's tree, take it back, or retarget it
+.TP
+\fBeb\-staged\-rebuild\fR \fI\,abi\/\fR
+compare the interface of two provider trees or two shared libraries
 .TP
 \fBeb\-staged\-rebuild\fR \fI\,status\/\fR
 show run journals
@@ -335,8 +338,8 @@ usage: eb\-staged\-rebuild forward [\-h] [\-\-software SOFTWARE] [\-\-modules MO
                                  [\-\-allow\-missing\-soname NAME]
                                  [\-\-allow\-abi\-change] [\-\-expect\-lib\-change]
                                  [\-\-dry\-run] [\-\-check] [\-\-max\-age\-days N]
-                                 [\-\-print\-rpath\-filter] [\-\-json]
-                                 [\-\-run\-id RUN_ID]
+                                 [\-\-print\-rpath\-filter] [\-\-users] [\-\-list]
+                                 [\-\-json] [\-\-run\-id RUN_ID]
                                  [\-\-lock\-timeout LOCK_TIMEOUT]
                                  [\-\-ledger\-config LEDGER_CONFIG]
 
@@ -418,6 +421,14 @@ with \-\-check, report a take over older than N days
 print the EASYBUILD_RPATH_FILTER value for the forwarders of the state root
 
 .TP
+\fB\-\-users\fR
+print, for each forwarder of the state root, the processes on this node that have a file, working directory or executable under a tree it led to before (stale) and under the tree it leads to now; exit 1 when a stale process exists
+
+.TP
+\fB\-\-list\fR
+print one row for each forwarder of the state root: its target, since when, why and whether \-\-check finds anything
+
+.TP
 \fB\-\-json\fR
 print the result as JSON
 
@@ -430,6 +441,26 @@ print the result as JSON
 .TP
 \fB\-\-ledger\-config\fR \fI\,LEDGER_CONFIG\/\fR
 JSON eb\-stack ledger configuration; a started record precedes the change
+
+.SH COMMAND \fI\,'eb\-staged\-rebuild abi'\/\fR
+usage: eb\-staged\-rebuild abi [\-h] [\-\-consumer FILE] [\-\-json] OLD NEW
+
+.TP
+\fBOLD\fR
+provider tree, or shared library file, that is in use
+
+.TP
+\fBNEW\fR
+provider tree, or shared library file, that would replace it
+
+.SH OPTIONS \fI\,'eb\-staged\-rebuild abi'\/\fR
+.TP
+\fB\-\-consumer\fR \fI\,FILE\/\fR
+an executable or library that uses OLD; repeatable. Missing symbols count only when a consumer imports them, and a resized data symbol counts only when a consumer holds a copy relocation for it
+
+.TP
+\fB\-\-json\fR
+print the result as JSON
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild status'\/\fR
 usage: eb\-staged\-rebuild status [\-h] \-\-state\-root STATE_ROOT [\-\-json] [run_id]
