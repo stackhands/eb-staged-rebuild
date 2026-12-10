@@ -40,13 +40,13 @@ The =bwrap= backend binds the real path over a temporary one, and cannot mount o
 
 ** Why the stable path stays a link
 
-Several production parallel file systems refuse =renameat2(RENAME_EXCHANGE)=; GPFS returns =EINVAL=.
+Several production parallel file systems refuse =renameat2(RENAME_EXCHANGE)=; IBM Spectrum Scale (GPFS) returns =EINVAL=.
 The fallback for a directory and a link is three ordinary renames, and =software/NAME/VERSION= is missing between the first two.
 A process that starts then fails to load the library, or falls through to a later entry of its run path and silently runs another copy.
 A rename of a new link over an old one is the one operation measured atomic on such a file system, and seen from a second node within 0.3 s without the name ever missing.
-So =forward= and the take over by =run= only ever replace a link by a link, and =forward= refuses a live path that is a real directory unless =--convert-directory= says the users are drained.
+So =forward= and the take over by =run= only ever replace a link by a link, and =forward= refuses a live path that is a real directory unless =--convert-directory= states that no process uses the path.
 
-After a retarget, =forward= and =run= read a file through the live path, and not the link text: on GPFS the text and the lookup through it were seen to disagree for a few milliseconds.
+After a retarget, =forward= and =run= read a file through the live path, and not the link text: on that file system the text and the lookup through it were seen to disagree for a few milliseconds.
 
 =run= refuses to build into an install directory that is a symbolic link, except for this take over.
 EasyBuild's =make_installdir= cleans an existing install directory by listing through it, so a link to a writable tree would get that tree emptied.
@@ -75,7 +75,7 @@ It does not check that a symbol a consumer needs exists, that the tree runs on t
 
 A switch changes what the path resolves to, and a process keeps what it already loaded.
 A later =dlopen=, a new job step, or MPI ranks started after the switch get the new target, so one job can run two builds of a library.
-Switch MPI-family libraries and libraries that a plugin loader opens only when nothing uses them.
+Switch Message Passing Interface (MPI) libraries and libraries that a plugin loader opens only when nothing uses them.
 
 ** Files that still name the base path
 

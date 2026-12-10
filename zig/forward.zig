@@ -363,7 +363,7 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
         action = "adopt";
     } else if (std.mem.eql(u8, lk, "dir")) {
         if (!o.convert_directory)
-            refuse("{s} is a real directory. forward does not convert a directory to a link: no rename replaces a directory with a link, so the path would be missing while it is converted, and a process that starts then fails to load or falls through to a later run-path entry. Adopt the name while its path is absent, or drain the users and pass --convert-directory", .{live});
+            refuse("{s} is a real directory. forward does not convert a directory to a link: no rename replaces a directory with a link, so the path would be missing while it is converted, and a process that starts then fails to load or falls through to a later run-path entry. Adopt the name while its path is absent, or stop every process that uses the path and pass --convert-directory", .{live});
         old_kind = "directory";
         action = "convert";
         current_exists = true;

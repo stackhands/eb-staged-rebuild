@@ -299,7 +299,7 @@ The stable path of a forwarded name stays a link: a take over by =run= points it
 | =--base-root=             | A trusted root for =TREE=, normally the root of the base repository. May be repeated. The tool has no notion of the base of its own, so without this option only a hidden generation of the same software tree is trusted. |
 | =--allow-foreign-target=  | Accept a =TREE= under no trusted root. Whoever can write the target decides what every consumer of the path runs, so a target outside the base repository and the local generations needs this option.          |
 | =--allow-target-mismatch= | Accept a =TREE= whose CPU target differs from the live path's.                                                                                                                                            |
-| =--convert-directory=     | Convert a live path that is a real directory. The path is missing for a moment between two renames, so drain its users first.                                                                             |
+| =--convert-directory=     | Convert a live path that is a real directory. The path is missing for a moment between two renames, so stop its users first.                                                                             |
 | =--end-condition=         | When the forward should end, kept in the journal and printed when the path is given back.                                                                                                                 |
 | =--allow-missing-soname=  | A shared-library SONAME that =TREE= may lack although the current provider has it. May be repeated.                                                                                                       |
 | =--dry-run=               | Run every check, print what would change, and change nothing, not even the state root.                                                                                                                    |
@@ -327,7 +327,7 @@ A rollback of a take over or a give back is another retarget, journaled in the s
 
 A real directory at the stable path is not converted by default.
 No rename replaces a directory with a link, so the conversion has a window in which the path is missing, and a process that starts then fails to load the library or falls through to a later entry of its run path.
-Adopt the name while its path is absent, or drain the users and pass =--convert-directory=; the conversion exchanges the two with =renameat2(RENAME_EXCHANGE)= where the file system allows it, and with three renames otherwise, which the journal records.
+Adopt the name while its path is absent, or stop every process that uses the path and pass =--convert-directory=; the conversion exchanges the two with =renameat2(RENAME_EXCHANGE)= where the file system allows it, and with three renames otherwise, which the journal records.
 
 The module file goes in last, by a same-directory replace like =run='s, with the previous one saved for =rollback=.
 =--module-file= keeps its extension rule: the written file is =all/NAME/VERSION.lua= when =FILE= ends in =.lua=, and =all/NAME/VERSION= otherwise.

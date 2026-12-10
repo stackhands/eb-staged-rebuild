@@ -595,7 +595,7 @@ const forward_help = forward_usage ++
     \\                        accept a TREE whose CPU target differs from the live
     \\                        path's
     \\  --convert-directory   convert a live path that is a real directory; the
-    \\                        path is missing between two renames, so drain its
+    \\                        path is missing between two renames, so stop its
     \\                        users first
     \\  --end-condition TEXT  when the forward should end; printed when the path
     \\                        is given back
