@@ -339,8 +339,9 @@ class CheckTests(ForwardCase):
         parts = done.stdout.strip().split(",")
         self.assertEqual(parts[:2], ["/lib.*", "/usr.*"])
         self.assertEqual(len(parts), 3)
-        self.assertEqual(parts[2], re.escape(self.base).replace("\\-", "-").replace("\\/", "/") + "/.*")
-        self.assertIsNotNone(re.fullmatch(parts[2], os.path.join(self.base, "lib", "libdemo.so.1.0")))
+        tree = os.path.realpath(self.base[0])
+        self.assertEqual(parts[2], re.escape(tree).replace("\\-", "-").replace("\\/", "/") + "/.*")
+        self.assertIsNotNone(re.fullmatch(parts[2], os.path.join(tree, "lib", "libdemo.so.1.0")))
         self.assertIsNone(re.fullmatch(parts[2], os.path.join(self.root, "base1", "software", "other", "1.0", "lib")))
 
     def test_the_journal_records_digests_and_the_end_condition(self):
