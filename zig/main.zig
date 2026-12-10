@@ -965,6 +965,8 @@ fn cmdRun(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         .require_exchange = sub.seen("require-exchange"),
         .verify = sub.seen("verify"),
         .force = sub.seen("force"),
+        .end_condition = sub.value("end-condition") orelse "",
+        .allow_abi_change = sub.seen("allow-abi-change"),
     });
 }
 
@@ -1160,6 +1162,8 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "require-exchange", .kind = .flag },
         .{ .name = "verify", .kind = .flag },
         .{ .name = "force", .kind = .flag },
+        .{ .name = "end-condition", .kind = .value },
+        .{ .name = "allow-abi-change", .kind = .flag },
     };
     const run_spec = argparse.CommandSpec{
         .prog = prog ++ " run",
