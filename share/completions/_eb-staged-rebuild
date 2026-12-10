@@ -91,9 +91,9 @@ _shtab_eb_staged_rebuild_rollback_options=(
 
 _shtab_eb_staged_rebuild_run_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
-  "--software[live EASYBUILD_INSTALLPATH_SOFTWARE]:software:"
-  "--modules[live EASYBUILD_INSTALLPATH_MODULES]:modules:"
-  "--state-root[journal and stage root (default\: \<parent of software\>\/.eb-staged-rebuild)]:state_root:"
+  "--software[live EASYBUILD_INSTALLPATH_SOFTWARE; if not given, the variable of that name is used]:software:"
+  "--modules[live EASYBUILD_INSTALLPATH_MODULES; if not given, the variable of that name is used]:modules:"
+  "--state-root[journal and stage root (default\: EB_STAGED_REBUILD_STATE_ROOT, else \<parent of software\>\/.eb-staged-rebuild)]:state_root:"
   "--eb[EasyBuild executable]:eb:"
   "--backend[build isolation\: auto tries bwrap, then a read-only user namespace, then the unsandboxed install-path fallback]:backend:(auto bwrap userns installpath)"
   "--grace-hours[]:grace_hours:"

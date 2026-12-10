@@ -1,0 +1,1 @@
+The run help names EB_STAGED_REBUILD_STATE_ROOT and the EASYBUILD_INSTALLPATH_SOFTWARE and EASYBUILD_INSTALLPATH_MODULES fallbacks, the rollback usage shows the run id as optional with --latest or --to, the resolve reference lists its error key, and the README says EB_STAGED_REBUILD_MIN_FREE_BYTES also enables the free-space check.

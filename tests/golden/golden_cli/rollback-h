@@ -1,9 +1,8 @@
 exit 0
 --- stdout
 usage: eb-staged-rebuild rollback [-h] --state-root STATE_ROOT
-                                  [--lock-timeout LOCK_TIMEOUT] [--to GEN]
-                                  [--latest]
-                                  run_id
+                                  [--lock-timeout LOCK_TIMEOUT]
+                                  (run_id | --latest | --to GEN)
 
 positional arguments:
   run_id                the run to roll back, unless --latest or --to is given
