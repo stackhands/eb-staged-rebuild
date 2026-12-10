@@ -385,7 +385,7 @@ The SONAME check applies when the live path is a directory, or a link whose targ
 It reads =DT_SONAME= from each ELF file in the =lib= and =lib64= directories of the current provider, following links, and requires the same names in =TREE=.
 The SONAME check compares nothing but the names.
 
-The interface check applies on the same conditions, to each library that has the same SONAME in both trees, and reads the dynamic symbols and the version definitions of ELF32 and ELF64 files of either byte order directly, through the dynamic section: a library without section headers reads the same as one with them.
+The interface check applies on the same conditions, to each library that has the same SONAME in both trees, and reads the dynamic symbols and the version definitions of ELF32 and ELF64 files of either byte order directly, through the dynamic section, with the matching section header for a table whose dynamic tag is absent: a library without section headers reads the same as one with them.
 It refuses when, for a library of the current provider, =TREE= has
 
 - no definition for an exported symbol: a defined, global or weak dynamic symbol of type function, data object, thread-local or indirect function, with default or protected visibility. The message lists up to 10 names and the count;

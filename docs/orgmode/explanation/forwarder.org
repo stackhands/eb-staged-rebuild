@@ -74,7 +74,7 @@ The path carries the mechanism, so anything that did not go through it keeps its
 ** What the interface check covers and what it does not
 
 The check reads the dynamic symbols, their string table and the version definitions of ELF32 and ELF64 files of either byte order, with no external tool.
-It finds them through the dynamic section, as the loader does, so a library whose section headers are stripped reads the same as one that has them.
+It follows the dynamic section, as the loader does, and falls back to the matching section header only for a table whose dynamic tag is absent, so a library whose section headers are stripped reads the same as one that has them.
 It refuses a switch when the new library
 
 - lacks a symbol the current one exports (defined, global or weak, function, data object, thread-local or indirect function, default or protected visibility);
