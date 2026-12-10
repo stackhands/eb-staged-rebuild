@@ -46,7 +46,7 @@ def _write(path, data):
     os.replace(tmp, path)
 
 
-def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide=True, little=True, soname=None, symbols=(), versions=()):
+def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide=True, little=True, soname=None, symbols=(), versions=(), relocs=()):
     """A tiny ELF shared object with these dynamic entries, readable by ``readelf -d``.
 
     Its one PT_LOAD maps the whole file, so the dynamic string table is found
@@ -63,9 +63,9 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
     """
     import struct
 
-    extended = bool(symbols) or bool(versions)
+    extended = bool(symbols) or bool(versions) or bool(relocs)
     if extended and not (wide and little):
-        raise ValueError("symbols and versions need an ELF64 little-endian file")
+        raise ValueError("symbols, versions and relocations need an ELF64 little-endian file")
 
     order = "<" if little else ">"
     dynstr = b"\x00"
@@ -75,6 +75,7 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
             tags.append((tag, len(dynstr)))
             dynstr += value.encode("utf-8") + b"\x00"
     sym_rows = []
+    sym_rows_named = []
     ver_rows = []
     if extended:
         kinds = {"notype": 0, "object": 1, "func": 2, "tls": 6, "ifunc": 10}
@@ -83,6 +84,7 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
         for entry in symbols:
             if not isinstance(entry, dict):
                 entry = dict(zip(("name", "type", "size"), entry))
+            sym_rows_named.append((entry["name"],))
             sym_rows.append(
                 (
                     len(dynstr),
@@ -121,7 +123,16 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
             last = index == len(ver_rows) - 1
             verdefs += struct.pack("<HHHHIII", 1, 1 if index == 0 else 0, index + 1, 1, 0, 20, 0 if last else 28)
             verdefs += struct.pack("<II", name_off, 0)
-        shoff = (ver_off + len(verdefs) + 7) // 8 * 8
+        rela_off = (ver_off + len(verdefs) + 7) // 8 * 8
+        relas = b""
+        if relocs:
+            numbers = {"x86_64": {"copy": 5, "jump_slot": 7}, "aarch64": {"copy": 1024, "jump_slot": 1026}}
+            arch = {62: "x86_64", 183: "aarch64"}.get(machine, "x86_64")
+            names = [row[0] for row in sym_rows_named]
+            for name, kind in relocs:
+                number = numbers[arch][kind] if isinstance(kind, str) else kind
+                relas += struct.pack("<QQq", 0x1000, ((names.index(name) + 1) << 32) | number, 0)
+        shoff = (rela_off + len(relas) + 7) // 8 * 8
         sections = [
             (0, 0, 0, 0, 0, 0),
             (3, str_off, len(dynstr), 0, 0, 0),
@@ -129,12 +140,20 @@ def elf_bytes(needed=(), rpath=None, runpath=None, interp=None, machine=62, wide
         ]
         if ver_rows:
             sections.append((0x6FFFFFFD, ver_off, len(verdefs), 1, len(ver_rows), 0))
+        if relas:
+            sections.append((4, rela_off, len(relas), 2, 0, 24))
         table_bytes = b"".join(
             struct.pack("<IIQQQQIIQQ", 0, kind, 0, 0, off, size, link, info, 8, entsize)
             for kind, off, size, link, info, entsize in sections
         )
         tail = (
-            b"\x00" * (sym_off - file_size) + syms + verdefs + b"\x00" * (shoff - ver_off - len(verdefs)) + table_bytes
+            b"\x00" * (sym_off - file_size)
+            + syms
+            + verdefs
+            + b"\x00" * (rela_off - ver_off - len(verdefs))
+            + relas
+            + b"\x00" * (shoff - rela_off - len(relas))
+            + table_bytes
         )
         shnum, shentsize = len(sections), 64
     ehdr = ident + struct.pack(order + head, 3, machine, 1, 0, ehsize, shoff, 0, ehsize, phsize, count, shentsize, shnum, 0)
