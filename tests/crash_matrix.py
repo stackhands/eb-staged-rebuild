@@ -586,7 +586,7 @@ def retire_matrix():
 
 # ---- forward ---------------------------------------------------------------
 
-FORWARD_KINDS = ("adopt", "give back", "give back, rename fallback", "retarget")
+FORWARD_KINDS = ("adopt", "convert", "convert, rename fallback", "retarget")
 
 
 def forward_fixture(root, kind):
@@ -602,7 +602,7 @@ def forward_fixture(root, kind):
             handle.write(f'local root = "{tree}"\nsetenv("EBROOTDEMO", root)\n-- from {name}\n')
     live = os.path.join(root, "software", "demo", "1")
     module = os.path.join(root, "modules", "all", "demo", "1.lua")
-    if kind == "give back" or kind == "give back, rename fallback":
+    if kind == "convert" or kind == "convert, rename fallback":
         return
     shutil.rmtree(live)
     os.unlink(module)
@@ -616,7 +616,7 @@ def forward_args(root):
     return [
         "forward", "--software", f"{root}/software", "--modules", f"{root}/modules", "--state-root", f"{root}/state",
         "--module", "demo/1", "--to", f"{root}/base/software/demo/1", "--module-file", f"{root}/base/modules/all/demo/1.lua",
-        "--reason", "crash matrix", "--run-id", "f1",
+        "--reason", "crash matrix", "--run-id", "f1", "--base-root", root, "--convert-directory",
     ]
 
 
@@ -645,7 +645,7 @@ def forward_outcome(root):
 
 def forward_forced(root, kind):
     """For the rename-fallback kind: journal the forward, then record the exchange probe as failed."""
-    if kind != "give back, rename fallback":
+    if kind != "convert, rename fallback":
         return
     assert kill_at(ONE, forward_args(root), "journal.forward.publishing.write", root) == "killed"
     without_exchange(root, "f1")
@@ -655,7 +655,7 @@ def forward_expected(root, kind, rolled_back):
     """The outcome a forward, or its rollback, must end with."""
     forwarded = 'local root = "W/software/demo/1"\nsetenv("EBROOTDEMO", root)\n-- from base\n'
     if not rolled_back:
-        hidden = [".1.f1"] if kind.startswith("give back") else []
+        hidden = [".1.f1"] if kind.startswith("convert") else []
         return {"live": "link W/base/software/demo/1", "payload": "from base\n", "module": forwarded, "hidden": hidden, "state": "complete"}
     if kind == "adopt":
         return {"live": "missing", "payload": None, "module": None, "hidden": [], "state": "rolled_back"}

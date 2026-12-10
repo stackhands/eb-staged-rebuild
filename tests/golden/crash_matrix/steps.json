@@ -486,7 +486,7 @@
   "journal.forward.complete.fsync",
   "journal.forward.complete.rename"
  ],
- "forward: give back": [
+ "forward: convert": [
   "journal.forward.created.write",
   "journal.forward.created.fsync",
   "journal.forward.created.rename",
@@ -512,7 +512,7 @@
   "journal.forward.complete.fsync",
   "journal.forward.complete.rename"
  ],
- "forward: give back, rename fallback": [
+ "forward: convert, rename fallback": [
   "forward.link",
   "forward.swap.fallback.live-to-hold",
   "forward.swap.fallback.staged-to-live",
@@ -562,7 +562,7 @@
   "journal.forward.rolled_back.fsync",
   "journal.forward.rolled_back.rename"
  ],
- "forward: give back, rollback": [
+ "forward: convert, rollback": [
   "journal.forward.restoring.write",
   "journal.forward.restoring.fsync",
   "journal.forward.restoring.rename",
@@ -576,7 +576,7 @@
   "journal.forward.rolled_back.fsync",
   "journal.forward.rolled_back.rename"
  ],
- "forward: give back, rename fallback, rollback": [
+ "forward: convert, rename fallback, rollback": [
   "journal.forward.restoring.write",
   "journal.forward.restoring.fsync",
   "journal.forward.restoring.rename",

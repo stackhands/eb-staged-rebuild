@@ -1044,6 +1044,25 @@ fn printRpathFilter(c: *admin.Ctx, state_root: []const u8) u8 {
     return 0;
 }
 
+/// The end condition of the newest complete forward record of `live` that
+/// has one.
+fn recordedEndCondition(c: *admin.Ctx, state_root: []const u8, live: []const u8) ?[]const u8 {
+    var best: ?[]const u8 = null;
+    var at: f64 = -1;
+    for (main_mod.listJournals(c.a, state_root)) |j| {
+        if (!admin.eqlStr(pyfmt.get(j, "kind"), "forward")) continue;
+        if (!std.mem.eql(u8, text(pyfmt.get(j, "state")), "complete")) continue;
+        if (!std.mem.eql(u8, text(pyfmt.get(entryOf(j), "live_software")), live)) continue;
+        const end = text(pyfmt.get(j, "end_condition"));
+        const done = when(pyfmt.get(j, "completed_at")) orelse 0;
+        if (end.len > 0 and done >= at) {
+            best = end;
+            at = done;
+        }
+    }
+    return best;
+}
+
 /// forward: returns the exit status.
 pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
     var o = o_in;
@@ -1098,6 +1117,12 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
     var j = newJournal(c, o, p, state_root, run_id, policy);
     j = save(c, path, j, "journal.forward.created");
     log("forward {s}: {s} of {s}", .{ run_id, p.action, p.live });
+    if (p.old_generation != null) {
+        if (recordedEndCondition(c, state_root, p.live)) |end|
+            log("end condition recorded for this take over: {s}", .{end})
+        else
+            log("no end condition was recorded for this take over", .{});
+    }
     const code = drive(c, state_root, path, j, o, p.text);
     if (o.json and code == 0) {
         const hidden = if (std.mem.eql(u8, p.old_kind, "directory")) hiddenOf(a, p.live, run_id) else null;

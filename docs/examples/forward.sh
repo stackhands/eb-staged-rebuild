@@ -37,11 +37,13 @@ export EASYBUILD_INSTALLPATH_MODULES=$PWD/local/modules
 state=$PWD/local/.eb-staged-rebuild
 
 step 0 eb-staged-rebuild forward --module demo/1 --to "$PWD/base/software/demo/1" \
-    --module-file "$PWD/base/modules/all/demo/1.lua" --reason 'use the base demo until the fix is built' --dry-run
+    --module-file "$PWD/base/modules/all/demo/1.lua" --base-root "$PWD/base" --reason 'use the base demo until the fix is built' --dry-run
 step 0 eb-staged-rebuild forward --module demo/1 --to "$PWD/base/software/demo/1" \
-    --module-file "$PWD/base/modules/all/demo/1.lua" --reason 'use the base demo until the fix is built' --run-id adopt
+    --module-file "$PWD/base/modules/all/demo/1.lua" --base-root "$PWD/base" --reason 'use the base demo until the fix is built' --end-condition 'base 1.1 ships the fix' --run-id adopt
 step 0 ls -l local/software/demo
 step 0 cat local/modules/all/demo/1.lua
+step 0 eb-staged-rebuild forward --check
+step 0 eb-staged-rebuild forward --print-rpath-filter
 
 printf 'int main(void) { return 0; }\n' > main.c
 step 0 cc -o local/consumer main.c -L local/software/demo/1/lib -ldemo -Wl,--disable-new-dtags,-rpath,"$PWD/local/software/demo/1/lib"
@@ -51,15 +53,16 @@ step 0 eb-staged-rebuild run --backend installpath --run-id fix -- demo-1.eb
 step 0 ls -lA local/software/demo
 step 0 cat local/software/demo/1/PAYLOAD
 step 0 cat local/modules/all/demo/1.lua
+step 0 eb-staged-rebuild forward --check
 step 0 eb-staged-rebuild forward --module demo/1 --to "$PWD/base/software/demo/1" \
-    --module-file "$PWD/base/modules/all/demo/1.lua" --reason 'the fix is upstream' --run-id back
+    --module-file "$PWD/base/modules/all/demo/1.lua" --base-root "$PWD/base" --reason 'the fix is upstream' --run-id back
 step 0 ls -lA local/software/demo
 step 0 eb-staged-rebuild status --state-root "$state"
 step 0 eb-staged-rebuild rollback --state-root "$state" back
 step 0 ls -lA local/software/demo
 step 0 cat local/software/demo/1/PAYLOAD
 step 0 eb-staged-rebuild forward --module demo/1 --to "$PWD/base/software/demo/1" \
-    --module-file "$PWD/base/modules/all/demo/1.lua" --reason 'the fix is upstream' --run-id back2
+    --module-file "$PWD/base/modules/all/demo/1.lua" --base-root "$PWD/base" --reason 'the fix is upstream' --run-id back2
 step 0 eb-staged-rebuild gc --state-root "$state" --grace-hours 0
 step 0 ls -lA local/software/demo
 
