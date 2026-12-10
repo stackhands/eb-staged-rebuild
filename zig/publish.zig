@@ -386,6 +386,10 @@ pub fn forwardRecords(
         .{ .key = "old_kind", .value = pyfmt.get(journal, "old_kind") orelse .null },
         .{ .key = "old_target", .value = pyfmt.get(journal, "old_target") orelse .null },
         .{ .key = "new_target", .value = pyfmt.get(journal, "new_target") orelse .null },
+        .{ .key = "old_libs", .value = pyfmt.get(journal, "old_libs") orelse .null },
+        .{ .key = "new_libs", .value = pyfmt.get(journal, "new_libs") orelse .null },
+        .{ .key = "base_module_sha256", .value = pyfmt.get(journal, "base_module_sha256") orelse .null },
+        .{ .key = "end_condition", .value = pyfmt.get(journal, "end_condition") orelse .null },
     });
 
     var entries: std.ArrayList(Py.Entry) = .empty;

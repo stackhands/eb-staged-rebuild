@@ -26,14 +26,37 @@ That name stays the same while the thing behind it changes:
 
 #+begin_example
 adopt        local/software/demo/1  ->  base/software/demo/1
-take over    local/software/demo/1  =   a local build, a real directory
+take over    local/software/demo/1  ->  local/software/demo/.1.RUN_ID
 give back    local/software/demo/1  ->  base/software/demo/1
 #+end_example
 
-Taking over exchanges the link for a local tree at the same path, as =run= does for any live directory.
-Giving back exchanges the local tree for a link to the base tree.
-The local generation is not deleted at once: it stays at =software/NAME/.VERSION.RUN_ID=, where =rollback= restores it and =gc= collects it by the rules that cover every hidden tree, the grace period, the usage log and =--check-in-use=.
+Taking over builds the new tree as a generation inside the same software tree, at =software/NAME/.VERSION.RUN_ID=, and points the link at it.
+The hidden sibling keeps the generation on the same file system and under the same CPU-target tree as the link, and the leading dot keeps it from being a module name that Lmod or EasyBuild lists.
+Giving back points the link at the base tree again; the generation stays where it is, and =gc= collects it by the rules that cover every hidden tree, the grace period, the usage log and =--check-in-use=.
 The consumer built before either change never needs a rebuild, because the path in its =RPATH= keeps its meaning.
+
+The build records the live path as its own prefix: the staged tree names the generation path while it builds, and =run= rewrites that path to the live path before the link moves, so the files of the generation name =software/NAME/VERSION=.
+The =bwrap= backend binds the real path over a temporary one, and cannot mount on a symbolic link, so =run= refuses it for a forwarder and names =--backend installpath=, where the rewrite does the work.
+
+** Why the stable path stays a link
+
+Several production parallel file systems refuse =renameat2(RENAME_EXCHANGE)=; GPFS returns =EINVAL=.
+The fallback for a directory and a link is three ordinary renames, and =software/NAME/VERSION= is missing between the first two.
+A process that starts then fails to load the library, or falls through to a later entry of its run path and silently runs another copy.
+A rename of a new link over an old one is the one operation measured atomic on such a file system, and seen from a second node within 0.3 s without the name ever missing.
+So =forward= and the take over by =run= only ever replace a link by a link, and =forward= refuses a live path that is a real directory unless =--convert-directory= says the users are drained.
+
+After a retarget, =forward= and =run= read a file through the live path, and not the link text: on GPFS the text and the lookup through it were seen to disagree for a few milliseconds.
+
+=run= refuses to build into an install directory that is a symbolic link, except for this take over.
+EasyBuild's =make_installdir= cleans an existing install directory by listing through it, so a link to a writable tree would get that tree emptied.
+
+** Where a link may lead
+
+Whoever can write the target decides what every consumer of the path runs.
+=forward= therefore accepts a target only under a trusted root: a =--base-root=, normally the root of the base repository, or a hidden generation of the same software tree.
+Anything else needs =--allow-foreign-target=.
+When the live path and the target both have a =software/linux/ARCH/software= component, the =ARCH= parts have to agree, for example =x86_64/amd/zen2= against =x86_64/amd/zen4= is refused, unless =--allow-target-mismatch= is given.
 
 ** What a forwarder does not reach
 
@@ -48,13 +71,24 @@ The path carries the mechanism, so anything that did not go through it keeps its
 =forward= checks that the new tree has every shared-library SONAME that the tree it replaces has.
 It does not check that a symbol a consumer needs exists, that the tree runs on the CPU in use, or that the same SONAME carries a compatible ABI; those are the caller's to check.
 
-** Why the exchange keeps the path in place
+** What a running process keeps
 
-Giving back a local directory means a link replaces a directory.
-=renameat2(RENAME_EXCHANGE)= exchanges two entries whatever they are, so one call puts the link in place and the directory under the hidden name, and a reader of the path sees either one.
-The fallback for a filesystem that refuses that flag is three ordinary renames, because a plain =rename= cannot replace a directory with a link.
-The live path is missing between the first two of them, as in the fallback of =run=; the journal records each step, and running =forward= again, or =rollback=, restores the names from what is on disk.
-Retargeting a link needs none of this: a new link renames over the old one, which is atomic.
+A switch changes what the path resolves to, and a process keeps what it already loaded.
+A later =dlopen=, a new job step, or MPI ranks started after the switch get the new target, so one job can run two builds of a library.
+Switch MPI-family libraries and libraries that a plugin loader opens only when nothing uses them.
+
+** Files that still name the base path
+
+A forwarder exposes the base tree's =pkg-config=, =*-config=, libtool and CMake files unchanged, and these name the base path.
+A consumer whose build takes its link flags from them records the base path first, and never follows a switch.
+The guard is EasyBuild's own =--rpath-filter=, with the base root of each forwarded module added, and the two default patterns =/lib.*,/usr.*= repeated, since the option replaces them.
+=forward --print-rpath-filter= prints that value for the forwarders of a state root, so a wrapper can export =EASYBUILD_RPATH_FILTER=.
+Judge coverage from the file each needed library resolves to, for instance with =ldd= or =LD_DEBUG=libs=, and not from the presence of a run-path entry: an entry that names the local path does not mean the library came through it.
+
+** Standing check
+
+=forward --check= walks the recorded forwarders and exits 1 on any finding: a live path that is not a link, a link that leads somewhere other than the last record says, a missing target, a module file that differs from its recorded hash, a base module file that differs from the digest taken at adopt time, and, with =--max-age-days=, a take over older than that.
+It is a mode of =forward= because it reads the same records and takes the same state-root options.
 
 ** Other nodes see the change late
 

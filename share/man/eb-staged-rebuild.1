@@ -315,10 +315,18 @@ seconds to wait for the lock (default: refuse at once)
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild forward'\/\fR
 usage: eb\-staged\-rebuild forward [\-h] [\-\-software SOFTWARE] [\-\-modules MODULES]
-                                 [\-\-state\-root STATE_ROOT] \-\-module NAME/VERSION
-                                 \-\-to TREE \-\-module\-file MODULE_FILE
-                                 \-\-reason REASON [\-\-allow\-missing\-soname NAME]
-                                 [\-\-dry\-run] [\-\-json] [\-\-run\-id RUN_ID]
+                                 [\-\-state\-root STATE_ROOT]
+                                 [\-\-module NAME/VERSION] [\-\-to TREE]
+                                 [\-\-module\-file MODULE_FILE]
+                                 [\-\-reason REASON] [\-\-base\-root DIR]
+                                 [\-\-allow\-foreign\-target]
+                                 [\-\-allow\-target\-mismatch]
+                                 [\-\-convert\-directory]
+                                 [\-\-end\-condition TEXT]
+                                 [\-\-allow\-missing\-soname NAME] [\-\-dry\-run]
+                                 [\-\-check] [\-\-max\-age\-days N]
+                                 [\-\-print\-rpath\-filter] [\-\-json]
+                                 [\-\-run\-id RUN_ID]
                                  [\-\-lock\-timeout LOCK_TIMEOUT]
                                  [\-\-ledger\-config LEDGER_CONFIG]
 
@@ -352,12 +360,44 @@ that stack's module file; it is copied with TREE replaced by the live install pa
 why the path is forwarded; kept in the journal and the ledger record
 
 .TP
+\fB\-\-base\-root\fR \fI\,DIR\/\fR
+a trusted root for TREE, normally the root of the base repository; repeatable. A hidden generation in the same software tree is always trusted
+
+.TP
+\fB\-\-allow\-foreign\-target\fR
+accept a TREE under no trusted root
+
+.TP
+\fB\-\-allow\-target\-mismatch\fR
+accept a TREE whose CPU target differs from the live path's
+
+.TP
+\fB\-\-convert\-directory\fR
+convert a live path that is a real directory; the path is missing between two renames, so drain its users first
+
+.TP
+\fB\-\-end\-condition\fR \fI\,TEXT\/\fR
+when the forward should end; printed when the path is given back
+
+.TP
 \fB\-\-allow\-missing\-soname\fR \fI\,NAME\/\fR
 accept TREE without the shared\-library SONAME NAME that the current provider has; repeatable
 
 .TP
 \fB\-\-dry\-run\fR
 check and print what would change, change nothing
+
+.TP
+\fB\-\-check\fR
+verify the recorded forwarders of the state root; exit 1 on any finding
+
+.TP
+\fB\-\-max\-age\-days\fR \fI\,N\/\fR
+with \-\-check, report a take over older than N days
+
+.TP
+\fB\-\-print\-rpath\-filter\fR
+print the EASYBUILD_RPATH_FILTER value for the forwarders of the state root
 
 .TP
 \fB\-\-json\fR
