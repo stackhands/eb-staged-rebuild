@@ -40,6 +40,8 @@ _shtab_eb_staged_rebuild_forward_options=(
   "--convert-directory[convert a live path that is a real directory]"
   "--end-condition[when the forward should end]:end_condition:"
   "--allow-missing-soname[accept TREE without the shared-library SONAME NAME that the current provider has]:allow_missing_soname:"
+  "--allow-abi-change[accept a TREE whose exported interface differs from the current provider\'s]"
+  "--expect-lib-change[refuse a give back to the base when its libraries are the bytes recorded at the take over]"
   "--dry-run[check and print what would change, change nothing]"
   "--check[verify the recorded forwarders of the state root]"
   "--max-age-days[with --check, report a take over older than N days]:max_age_days:"
@@ -135,6 +137,8 @@ _shtab_eb_staged_rebuild_run_options=(
   "--require-exchange[refuse unless publication can use RENAME_EXCHANGE]"
   "--verify[check the stage before the swap, and do not publish one that fails]"
   "--force[with --verify, publish a stage that fails\; the journal records it]"
+  "--end-condition[when the take over of a forwarder should end\; printed when the path is given back]:end_condition:"
+  "--allow-abi-change[take over a forwarder with a generation whose exported interface differs from the provider\'s]"
   "(-)*:easyconfig and eb options, after --:"
 )
 
