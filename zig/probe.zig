@@ -332,7 +332,7 @@ fn makedirs(a: Allocator, p: []const u8) !void {
     };
 }
 
-fn probeRenameExchange(a: Allocator, directory: []const u8) !Py {
+pub fn probeRenameExchange(a: Allocator, directory: []const u8) !Py {
     try makedirs(a, directory);
     const fs = filesystem(a, directory);
     var d: D = .empty;

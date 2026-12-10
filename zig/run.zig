@@ -1694,6 +1694,16 @@ fn rememberPin(path: []const u8) void {
     };
 }
 
+/// Record the software prefix and state root a command works in, so the
+/// parents of paths inside them open without following symlinks.
+pub fn armPaths(software: []const u8, state_root: []const u8) void {
+    const sw = std.mem.trimEnd(u8, software, "/");
+    const st = std.mem.trimEnd(u8, state_root, "/");
+    if (!pinHolds(sw) and !pinHolds(st) and pinCount() != 0) clearPinRoots();
+    rememberPin(sw);
+    rememberPin(st);
+}
+
 fn armRun(r: *R) void {
     const software = if (r.spec.software.len != 0) r.spec.software else r.str("software");
     const state_root = if (r.spec.state_root.len != 0) r.spec.state_root else r.str("state_root");
@@ -2929,6 +2939,7 @@ pub fn resumeRun(a: Allocator, env: probe.Env, ctx: *admin.Ctx, state_root: []co
     const path = loaded.path;
     const j = loaded.journal;
     if (std.mem.eql(u8, s(pyfmt.get(j, "kind")), "retire")) main_mod.refuse("run {s} is a retire record; rollback restores the module file", .{run_id});
+    if (std.mem.eql(u8, s(pyfmt.get(j, "kind")), "forward")) main_mod.refuse("run {s} is a forward record; run forward again with the same arguments to finish it, or roll it back", .{run_id});
     var r: R = .{ .a = a, .env = env, .ctx = ctx, .spec = specFromJournal(a, state_root, run_id, j, lock_timeout), .path = path };
     r.spec.force = force;
     defer main_mod.last_why = r.why;
@@ -3221,7 +3232,7 @@ fn completedLess(x: Py, y: Py) bool {
 }
 
 fn isRetire(j: Py) bool {
-    return admin.eqlStr(pyfmt.get(j, "kind"), "retire");
+    return admin.eqlStr(pyfmt.get(j, "kind"), "retire") or admin.eqlStr(pyfmt.get(j, "kind"), "forward");
 }
 
 /// _newest_complete: the run rollback --latest undoes.

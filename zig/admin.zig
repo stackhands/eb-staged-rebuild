@@ -251,7 +251,7 @@ pub const Ctx = struct {
 
 /// save_journal: the schema and publication fields, the directory-swap
 /// check, then json.dumps(indent=2, sort_keys=True) written atomically.
-fn saveJournal(c: *Ctx, path: []const u8, data_in: Py, step: []const u8) Py {
+pub fn saveJournal(c: *Ctx, path: []const u8, data_in: Py, step: []const u8) Py {
     var data = data_in;
     if (eqlStr(pyfmt.get(data, "kind"), "retire")) {
         data = dictSet(c.a, data, "schema", .{ .int = 2 });
@@ -276,7 +276,7 @@ fn journalPath(a: Allocator, state_root: []const u8, run_id: []const u8) []const
     return std.fs.path.join(a, &.{ state_root, "runs", run_id, "journal.json" }) catch state_root;
 }
 
-fn lock(c: *Ctx, state_root: []const u8, timeout_s: ?f64) state.RootLock {
+pub fn lock(c: *Ctx, state_root: []const u8, timeout_s: ?f64) state.RootLock {
     const ms: ?u32 = if (timeout_s) |t| @intFromFloat(@min(@max(t, 0) * 1000, 4.0e9)) else null;
     var detail: []const u8 = state_root;
     return rootlock.acquire(c.a, state_root, ms, &detail) catch |err| switch (err) {
@@ -292,7 +292,7 @@ fn lock(c: *Ctx, state_root: []const u8, timeout_s: ?f64) state.RootLock {
 /// A refusal exits without coming here, so a failed release is the
 /// command's error: exit status 2, as the Python tool reports the OSError
 /// its `finally: lock.release()` lets out.
-fn release(l: state.RootLock) void {
+pub fn release(l: state.RootLock) void {
     if (rootlock.release(l)) |why| refuse("{s}", .{why});
 }
 
@@ -480,7 +480,7 @@ fn retireRunDir(a: Allocator, state_root: []const u8, run_id: []const u8) []cons
     return std.fs.path.join(a, &.{ state_root, "runs", run_id }) catch state_root;
 }
 
-fn retireDeliver(
+pub fn retireDeliver(
     c: *Ctx,
     state_root: []const u8,
     run_id: []const u8,
@@ -696,6 +696,7 @@ pub fn verify(c: *Ctx, state_root: []const u8, run_id: []const u8, lock_timeout:
     const path = loaded.path;
     const journal = loaded.journal;
     if (eqlStr(pyfmt.get(journal, "kind"), "retire")) refuse("run {s} is a retire record; it has no stage to verify", .{run_id});
+    if (eqlStr(pyfmt.get(journal, "kind"), "forward")) refuse("run {s} is a forward record; it has no stage to verify", .{run_id});
     const state_name = str(pyfmt.get(journal, "state")) orelse "";
     if (!std.mem.eql(u8, state_name, "built")) refuse("run {s} is {s}; only a built run has a stage to verify", .{ run_id, state_name });
     requireStageModules(c.env, journal);
@@ -737,7 +738,7 @@ fn outcome(r: anytype, result: anytype) u8 {
     return res.code;
 }
 
-fn retirePublisher(c: *Ctx, journal: Py) ?Py {
+pub fn retirePublisher(c: *Ctx, journal: Py) ?Py {
     const path = str(pyfmt.get(journal, "ledger_config")) orelse "";
     if (path.len == 0) return null;
     const policy = pyfmt.get(journal, "ledger_policy");
@@ -760,6 +761,9 @@ fn rollbackOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) 
     const loaded = loadRunJournal(a, state_root, run_id);
     const path = loaded.path;
     var journal = loaded.journal;
+    if (eqlStr(pyfmt.get(journal, "kind"), "forward")) {
+        return @import("forward.zig").rollback(c, state_root, run_id, path, journal);
+    }
     if (!eqlStr(pyfmt.get(journal, "kind"), "retire")) {
         r.journal = journal;
         r.path = path;
