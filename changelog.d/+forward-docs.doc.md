@@ -1,1 +1,0 @@
-A how-to guide shows how to take a base module over for a fix and give it back, with the commands run against fixture trees; the explanation says why a forwarder makes the local path the one binaries record and what it does not reach; the CLI reference documents `forward`, its refusals and its records.

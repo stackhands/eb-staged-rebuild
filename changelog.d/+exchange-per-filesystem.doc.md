@@ -1,1 +1,0 @@
-The publication explanation lists what `probe` printed per file system: `RENAME_EXCHANGE` is available on ext4 and refused with `EINVAL` on a production GPFS, and `probe` belongs on the file system of the software tree.
