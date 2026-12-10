@@ -51,6 +51,8 @@ pub const Options = struct {
     check: bool = false,
     max_age_days: ?f64 = null,
     print_rpath_filter: bool = false,
+    users: bool = false,
+    list: bool = false,
     run_id: ?[]const u8 = null,
     dry_run: bool = false,
     json: bool = false,
@@ -1086,47 +1088,51 @@ fn libsChanged(a: Allocator, findings: *std.ArrayList(Py), s_: Standing, at: []c
     findings.append(a, finding(a, s_, what, a.print("{d} library file(s) of {s} differ from the recorded digests or are gone: {s}", .{ bad.items.len, at, listed }) catch oom())) catch oom();
 }
 
+/// The findings for one forwarder: what of its recorded state no longer holds.
+fn rowFindings(c: *admin.Ctx, o: Options, s_: Standing, findings: *std.ArrayList(Py)) void {
+    const a = c.a;
+    const lk = kindOf(s_.live);
+    if (!std.mem.eql(u8, lk, "symlink")) {
+        findings.append(a, finding(a, s_, "not-a-link", a.print("{s} is {s}, not a link", .{ s_.live, lk }) catch oom())) catch oom();
+        return;
+    }
+    const got = linkTarget(a, s_.live, readLink(a, s_.live) orelse "");
+    if (!std.mem.eql(u8, got, admin.abspath(a, s_.expect_target)))
+        findings.append(a, finding(a, s_, "target-changed", a.print("the link leads to {s}; the last record names {s}", .{ got, s_.expect_target }) catch oom())) catch oom();
+    if (fsx.statAt(fsx.cwd, s_.live, true)) |st| {
+        if (!st.isDir()) {
+            findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
+        } else if (s_.libs == .dict and std.mem.eql(u8, got, admin.abspath(a, s_.expect_target))) {
+            libsChanged(a, findings, s_, got);
+        }
+    } else |_| findings.append(a, finding(a, s_, "target-missing", a.print("a lookup through {s} fails", .{s_.live}) catch oom())) catch oom();
+    if (s_.live_module.len > 0) {
+        if (!std.mem.eql(u8, kindOf(s_.live_module), "file")) {
+            findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} is not a file", .{s_.live_module}) catch oom())) catch oom();
+        } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.live_module)), s_.module_hash)) {
+            findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} differs from the recorded text", .{s_.live_module}) catch oom())) catch oom();
+        }
+    }
+    if (s_.base_hash.len > 0 and s_.base_source.len > 0) {
+        if (!std.mem.eql(u8, kindOf(s_.base_source), "file")) {
+            findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} is gone", .{s_.base_source}) catch oom())) catch oom();
+        } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.base_source)), s_.base_hash)) {
+            findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} differs from its digest at adopt time", .{s_.base_source}) catch oom())) catch oom();
+        }
+    }
+    if (o.max_age_days) |days| if (s_.take_over_at) |at| {
+        const age = (admin.nowSeconds() - at) / 86400.0;
+        if (age > days) findings.append(a, finding(a, s_, "take-over-old", a.print("taken over {d:.1} days ago; the limit is {d}", .{ age, days }) catch oom())) catch oom();
+    };
+}
+
 /// forward --check: walk the recorded forwarders and report what drifted.
 /// Returns 0 with no finding, 1 with any.
 fn check(c: *admin.Ctx, o: Options, state_root: []const u8) u8 {
     const a = c.a;
     var findings: std.ArrayList(Py) = .empty;
     const rows = standing(c, state_root);
-    for (rows) |s_| {
-        const lk = kindOf(s_.live);
-        if (!std.mem.eql(u8, lk, "symlink")) {
-            findings.append(a, finding(a, s_, "not-a-link", a.print("{s} is {s}, not a link", .{ s_.live, lk }) catch oom())) catch oom();
-            continue;
-        }
-        const got = linkTarget(a, s_.live, readLink(a, s_.live) orelse "");
-        if (!std.mem.eql(u8, got, admin.abspath(a, s_.expect_target)))
-            findings.append(a, finding(a, s_, "target-changed", a.print("the link leads to {s}; the last record names {s}", .{ got, s_.expect_target }) catch oom())) catch oom();
-        if (fsx.statAt(fsx.cwd, s_.live, true)) |st| {
-            if (!st.isDir()) {
-                findings.append(a, finding(a, s_, "target-missing", a.print("{s} does not lead to a directory", .{s_.live}) catch oom())) catch oom();
-            } else if (s_.libs == .dict and std.mem.eql(u8, got, admin.abspath(a, s_.expect_target))) {
-                libsChanged(a, &findings, s_, got);
-            }
-        } else |_| findings.append(a, finding(a, s_, "target-missing", a.print("a lookup through {s} fails", .{s_.live}) catch oom())) catch oom();
-        if (s_.live_module.len > 0) {
-            if (!std.mem.eql(u8, kindOf(s_.live_module), "file")) {
-                findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} is not a file", .{s_.live_module}) catch oom())) catch oom();
-            } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.live_module)), s_.module_hash)) {
-                findings.append(a, finding(a, s_, "module-file-changed", a.print("{s} differs from the recorded text", .{s_.live_module}) catch oom())) catch oom();
-            }
-        }
-        if (s_.base_hash.len > 0 and s_.base_source.len > 0) {
-            if (!std.mem.eql(u8, kindOf(s_.base_source), "file")) {
-                findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} is gone", .{s_.base_source}) catch oom())) catch oom();
-            } else if (!std.mem.eql(u8, sha256Hex(a, readAll(c, s_.base_source)), s_.base_hash)) {
-                findings.append(a, finding(a, s_, "base-module-changed", a.print("the base module file {s} differs from its digest at adopt time", .{s_.base_source}) catch oom())) catch oom();
-            }
-        }
-        if (o.max_age_days) |days| if (s_.take_over_at) |at| {
-            const age = (admin.nowSeconds() - at) / 86400.0;
-            if (age > days) findings.append(a, finding(a, s_, "take-over-old", a.print("taken over {d:.1} days ago; the limit is {d}", .{ age, days }) catch oom())) catch oom();
-        };
-    }
+    for (rows) |s_| rowFindings(c, o, s_, &findings);
     if (o.json) {
         const doc: Py = .{ .dict = a.dupe(Py.Entry, &.{
             .{ .key = "state_root", .value = Py.s(state_root) },
