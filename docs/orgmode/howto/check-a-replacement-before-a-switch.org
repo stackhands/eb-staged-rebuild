@@ -1,0 +1,118 @@
+#+TITLE: Check a replacement before a switch
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Check a replacement before a switch
+
+A tree that would replace a provider has to export what the programs built against the old one use.
+=eb-staged-rebuild abi OLD NEW= compares the two before anything changes: it reads the shared libraries, writes no journal and needs no state root.
+This guide compares two trees, narrows the result to the executables that matter with =--consumer=, and compares two single library files.
+[[file:../explanation/forwarder.org][Why a forwarder]] says why a switch can break a consumer that nobody rebuilt.
+
+The commands below ran against fixture trees: =stacks/old=, =stacks/new-ok=, =stacks/new-bad= and =stacks/new-limits=, each holding =software/demo/1/lib= with =libdemo.so.1= and, in all but one, =libdemo-util.so.2=, and two executables under =app/bin=.
+Paths in the output start at =/stacks=.
+
+** Before you start
+
+- Two trees laid out as install paths: shared libraries under =lib= or =lib64=. =abi= pairs the libraries of the two trees by SONAME.
+- For =--consumer=, the executables or libraries that use the old tree, built against it.
+
+** Compare two trees
+
+#+begin_src bash
+eb-staged-rebuild abi stacks/old/software/demo/1 stacks/new-ok/software/demo/1
+#+end_src
+
+#+begin_example
+result: /stacks/new-ok/software/demo/1 can stand in for /stacks/old/software/demo/1: 2 libraries compared, 0 findings
+#+end_example
+
+The exit status is 0. A tree that lacks something prints one line for each finding:
+#+begin_src bash
+eb-staged-rebuild abi stacks/old/software/demo/1 stacks/new-bad/software/demo/1
+#+end_src
+
+#+begin_example
+/stacks/new-bad/software/demo/1 lacks the shared library libdemo-util.so.2 that /stacks/old/software/demo/1 provides
+libdemo.so.1 in /stacks/new-bad/software/demo/1 lacks 1 exported symbol(s) that /stacks/old/software/demo/1 defines: demo_legacy_open
+libdemo.so.1 in /stacks/new-bad/software/demo/1 lacks 1 symbol version definition(s) that /stacks/old/software/demo/1 has: DEMO_1.1
+result: /stacks/new-bad/software/demo/1 cannot stand in for /stacks/old/software/demo/1: 1 library compared, 3 findings
+#+end_example
+
+The exit status is 1. Exit 2 means a usage error or a path that cannot be read.
+=--json= prints the same findings for a script:
+#+begin_src bash
+eb-staged-rebuild abi --json stacks/old/software/demo/1 stacks/new-bad/software/demo/1
+#+end_src
+
+#+begin_example
+{
+  "abi": {
+    "libdemo.so.1": {
+      "missing_symbols": [
+        "demo_legacy_open"
+      ],
+      "missing_versions": [
+        "DEMO_1.1"
+      ],
+      "resized_objects": []
+    }
+  },
+  "compatible": false,
+  "missing_libraries": [
+    "libdemo-util.so.2"
+  ],
+  "new": "/stacks/new-bad/software/demo/1",
+  "notes": [],
+  "old": "/stacks/old/software/demo/1"
+}
+#+end_example
+
+** Narrow the result to a consumer
+
+A data symbol that changes size breaks every program that holds a copy relocation for it, and no other.
+=new-limits= grows =demo_limits= from 64 to 128 bytes:
+#+begin_src bash
+eb-staged-rebuild abi stacks/old/software/demo/1 stacks/new-limits/software/demo/1 --consumer app/bin/demo-solver
+#+end_src
+
+#+begin_example
+libdemo.so.1 in /stacks/new-limits/software/demo/1 changes the size of 1 data symbol(s) of /stacks/old/software/demo/1: demo_limits (64 to 128 bytes); a consumer's copy relocation fixes the size of a data symbol when it is linked, so a consumer built against the old size breaks
+result: /stacks/new-limits/software/demo/1 cannot stand in for /stacks/old/software/demo/1 for 1 consumer: 2 libraries compared, 1 finding
+#+end_example
+
+=demo-solver= copies =demo_limits=, so the exit status is 1. =demo-post= imports only =demo_init=:
+#+begin_src bash
+eb-staged-rebuild abi stacks/old/software/demo/1 stacks/new-limits/software/demo/1 --consumer app/bin/demo-post
+#+end_src
+
+#+begin_example
+libdemo.so.1 in /stacks/new-limits/software/demo/1 changes the size of 1 data symbol(s) of /stacks/old/software/demo/1 that no consumer copies: demo_limits (64 to 128 bytes); not counted
+result: /stacks/new-limits/software/demo/1 can stand in for /stacks/old/software/demo/1 for 1 consumer: 2 libraries compared, 0 findings
+#+end_example
+
+The resize shows up in the output and does not count: the exit status is 0.
+With =--json=, a resize that a consumer copies lands in =resized_objects=, and one that none copies lands in =resized_unreferenced=.
+With =--consumer=, a missing symbol counts only when a consumer imports it.
+A missing library and a missing symbol version count as before.
+Give =--consumer= more than once to cover several programs; a finding counts when any of them has it.
+
+** Compare two library files
+
+Give two regular files instead of two trees to compare one library against another:
+#+begin_src bash
+eb-staged-rebuild abi stacks/old/software/demo/1/lib/libdemo.so.1.0 stacks/new-limits/software/demo/1/lib/libdemo.so.1.0
+#+end_src
+
+#+begin_example
+libdemo.so.1 in /stacks/new-limits/software/demo/1/lib/libdemo.so.1.0 lacks 1 exported symbol(s) that /stacks/old/software/demo/1/lib/libdemo.so.1.0 defines: demo_legacy_open
+libdemo.so.1 in /stacks/new-limits/software/demo/1/lib/libdemo.so.1.0 changes the size of 1 data symbol(s) of /stacks/old/software/demo/1/lib/libdemo.so.1.0: demo_limits (64 to 128 bytes); a consumer's copy relocation fixes the size of a data symbol when it is linked, so a consumer built against the old size breaks
+result: /stacks/new-limits/software/demo/1/lib/libdemo.so.1.0 cannot stand in for /stacks/old/software/demo/1/lib/libdemo.so.1.0: 1 library compared, 2 findings
+#+end_example
+
+Both arguments have to be directories or both regular files; a mix exits 2.
+
+** Next
+
+[[file:take-over-a-base-module.org][Take a base module over for a fix and give it back]] runs the same comparison inside =forward= and =run=, where =--allow-abi-change= accepts a difference.
+[[file:../reference/cli.org][The CLI reference]] lists every option of =abi=.
