@@ -33,6 +33,10 @@ eb-staged-rebuild retire --state-root DIR --module-file FILE [--reason TEXT]
                          [--eb-keep-logs EB_KEEP_LOGS]
                          [--ledger-config FILE] [--moved-to RECORD_ID]
                          [--lock-timeout SECONDS]
+eb-staged-rebuild forward [--software DIR] [--modules DIR] [--state-root DIR]
+                          --module NAME/VERSION --to TREE --module-file FILE --reason TEXT
+                          [--allow-missing-soname NAME]... [--dry-run] [--json]
+                          [--run-id RUN_ID] [--lock-timeout SECONDS] [--ledger-config FILE]
 eb-staged-rebuild status --state-root DIR [--json] [RUN_ID]
 eb-staged-rebuild list --state-root DIR
 eb-staged-rebuild resolve MODULE_FILE
@@ -42,13 +46,13 @@ The binary's help, from =eb-staged-rebuild --help=; the Python package's can wra
 
 #+begin_example
 usage: eb-staged-rebuild [-h] [--version]
-                         {probe,run,resume,verify,rollback,gc,retire,status,list,resolve} ...
+                         {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
 
 Build EasyBuild software in a staged tree, then exchange the complete tree
 with the stable live directory.
 
 positional arguments:
-  {probe,run,resume,verify,rollback,gc,retire,status,list,resolve}
+  {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve}
     probe               report bwrap, user namespaces, RENAME_EXCHANGE, and
                         EasyBuild
     run                 build and atomically swap a staged tree
@@ -59,6 +63,8 @@ positional arguments:
     gc                  remove hidden retired siblings after the grace period
     retire              move a module file out of the module tree after its
                         package is published elsewhere
+    forward             make a stable install path a link to another stack's
+                        tree, take it back, or retarget it
     status              show run journals
     list                show each install path's live tree and the generations
                         kept beside it
@@ -73,7 +79,7 @@ options:
 
 The first argument is the command, and =COMMAND --help= prints that command's options.
 For =run=, every argument after =--= goes to EasyBuild: the easyconfig, and any of =eb='s own options.
-For =resume=, =rollback= and =status=, =RUN_ID= names a run, or a retire record, in the state root.
+For =resume=, =rollback= and =status=, =RUN_ID= names a run, a retire record, or a forward record, in the state root; =resume= refuses a forward record and says to run =forward= again.
 For =rollback --to=, =GEN= names a =complete= run.
 For =verify=, =STAGE= names a =built= run.
 
@@ -268,6 +274,71 @@ The file moves to =<state-root>/retired/STAMP/= followed by its absolute path, a
 Links that resolve to it beside the module file, and module-class links at the same path below siblings of its =all= directory, move to the same place under =retired/STAMP/= first.
 Rollback restores the module file, then the links, and refuses to overwrite any path that exists again.
 
+*** forward
+
+Make =software/NAME/VERSION= a link to the same =NAME/VERSION= tree of another stack, and write that stack's module file with its root replaced by the stable path.
+[[file:../howto/take-over-a-base-module.org][Take a base module over for a fix and give it back]] walks through it, and [[file:../explanation/forwarder.org][Why a forwarder]] says what it does and does not reach.
+
+| Option                  | Meaning                                                                                                                                                                                                   |
+|-------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =--software=            | The live software tree; if not given, =EASYBUILD_INSTALLPATH_SOFTWARE= is used. One of the two is required.                                                                                              |
+| =--modules=             | The live module tree; if not given, =EASYBUILD_INSTALLPATH_MODULES= is used. One of the two is required.                                                                                                 |
+| =--state-root=          | The state root that holds the journal; the default is =EB_STAGED_REBUILD_STATE_ROOT=, else =.eb-staged-rebuild= beside the software tree, as for =run=. It has to be on the filesystem of the software tree. |
+| =--module=              | =NAME/VERSION=, the one install path to forward; required.                                                                                                                                                |
+| =--to=                  | =TREE=, the =NAME/VERSION= directory of the other stack that the link leads to; required.                                                                                                                 |
+| =--module-file=         | The other stack's module file for it; required. =forward= writes a copy with every occurrence of =TREE= replaced by the live path.                                                                         |
+| =--reason=              | Why the path is forwarded, kept in the journal and the ledger record; required.                                                                                                                           |
+| =--allow-missing-soname= | A shared-library SONAME that =TREE= may lack although the current provider has it. May be repeated.                                                                                                       |
+| =--dry-run=             | Run every check, print what would change, and change nothing, not even the state root.                                                                                                                    |
+| =--json=                | Print one JSON document instead of the text.                                                                                                                                                              |
+| =--run-id=              | The name of the record; the default is =forward-STAMP=, where =STAMP= is the UTC time as =YYYYMMDDTHHMMSSZ=.                                                                                               |
+| =--lock-timeout=        | Seconds to wait for the state root's lock; the default is 0, which refuses at once.                                                                                                                       |
+| =--ledger-config=       | A JSON =eb-stack= ledger configuration file. When set, =forward= publishes =started= and =finished= =forward= records, and =rollback= publishes =unforward= records.                                         |
+
+What =forward= does depends on what =software/NAME/VERSION= is:
+
+| The live path is  | Action                                                                                                          | Old state kept                                                                  |
+|-------------------+-----------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------|
+| missing           | adopt: create the link, then write the module file                                                              | nothing; =rollback= removes the link and the module file                        |
+| a directory       | give back: stage a link beside it, exchange the two, write the module file                                      | the directory, at =software/NAME/.VERSION.RUN_ID=, where =run= keeps its old tree |
+| a link            | retarget: rename a new link over it, write the module file                                                      | the old target, in the journal                                                  |
+| a link to =TREE=  | nothing: print that the path already links to =TREE=, exit status 0, add no record                              | none                                                                            |
+
+The exchange is one =renameat2(RENAME_EXCHANGE)=, so the live path always names the directory or the link.
+Where the filesystem refuses that flag, three ordinary renames do it: the directory moves to a hold name, the link moves to the live path, and the hold name moves to the hidden path.
+A rename cannot replace a directory with a link, so the live path is missing between the first two; the journal records both steps, and a repeated =forward= or a =rollback= puts the names back from what is on disk.
+Retargeting is one rename over the old link and is atomic in every case.
+
+The module file goes in last, by a same-directory replace like =run='s, with the previous one saved for =rollback=.
+=--module-file= keeps its extension rule: the written file is =all/NAME/VERSION.lua= when =FILE= ends in =.lua=, and =all/NAME/VERSION= otherwise.
+
+Every refusal comes before any change and exits with status 2:
+
+| Refusal                                           | Text names                                                                                          |
+|---------------------------------------------------+-----------------------------------------------------------------------------------------------------|
+| =--module= is not =NAME/VERSION=                  | the argument                                                                                        |
+| =TREE= does not exist                             | the path                                                                                            |
+| =TREE= is not a directory                         | the path                                                                                            |
+| =TREE= does not end in =/NAME/VERSION=            | the path and the tail it needs                                                                      |
+| =TREE= is the live path or inside it              | both paths                                                                                          |
+| =FILE= is not a regular file, or not UTF-8 text   | the path                                                                                            |
+| =FILE= does not contain =TREE=                    | both paths                                                                                          |
+| the live module file names another path          | the module file and the path it names                                                               |
+| the software tree and the state root differ in filesystem | both paths                                                                                  |
+| =TREE= lacks a SONAME of the current provider     | the missing names, and =--allow-missing-soname=                                                     |
+
+The SONAME check applies when the live path is a directory, or a link whose target exists.
+It reads =DT_SONAME= from each ELF file in the =lib= and =lib64= directories of the current provider, following links, and requires the same names in =TREE=.
+Nothing else is compared.
+=forward= does not check that a symbol a consumer needs exists in =TREE=, that =TREE= was built for the same CPU instruction set, or that its libraries carry the same ABI under the same name; that is the caller's job.
+
+An interrupted =forward= is finished by running it again with the same =--module= and =--to=, which continues the record it left; =rollback RUN_ID= undoes one at any point.
+=rollback= restores a directory to the live path, or the previous link target, or removes the link and the module file that an adopt created, and the module file it replaced.
+It refuses when the live path or the module file is no longer what the =forward= made, so a later change has to be rolled back first.
+
+With =--json=, the document has the keys =action= (=adopt=, =give back=, =retarget= or =unchanged=), =dry_run=, =live_path=, =module=, =module_file=, =new_target=, =old_kind= (=missing=, =directory= or =link=), =old_target=, =retired_path=, =run_id= and =state=.
+=run_id= and =retired_path= are =null= where none exists.
+
 *** status
 
 Print the journals of the state root, or the one of the run =RUN_ID=, in the order of their names.
@@ -279,6 +350,7 @@ Print the journals of the state root, or the one of the run =RUN_ID=, in the ord
 
 A run prints =RUN_ID  STATE  backend=BACKEND  modules=PUBLISHED/PLANNED=, its message, and a line for each module of its plan: the module's status, its module file under the module tree, and its =live= and =retired= paths.
 A retire record prints =RUN_ID  STATE  retire  MODULE_FILE= and the software directory it left in place.
+A forward record prints =RUN_ID  STATE  forward  NAME/VERSION=, a line with the live path, its target and what the path was before, and the reason.
 With no journal, =status= prints =no runs=.
 It takes no lock.
 
@@ -286,6 +358,7 @@ It takes no lock.
 Each run object has =run_id=, =state=, =backend=, =kind= (=rebuild= when the journal records none), =message=, =modules_published=, =modules_total= and =modules=.
 Each module object has =status=, =rel=, =live_software= and =retired=.
 A retire record has =kind= =retire=, =run_id=, =state=, =module_path= and =software_dir=, and no module list.
+A forward record has =kind= =forward=, =run_id=, =state=, =message=, =module=, =live_software=, =new_target=, =old_kind=, =old_target=, =retired= and =reason=.
 A missing value is =null=.
 With no journal the document is ={"runs": []}=, and the exit status is still 0.
 A =RUN_ID= with no journal is still a refusal.

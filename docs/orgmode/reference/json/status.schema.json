@@ -11,7 +11,8 @@
       "items": {
         "oneOf": [
           { "$ref": "#/$defs/rebuild_run" },
-          { "$ref": "#/$defs/retire_run" }
+          { "$ref": "#/$defs/retire_run" },
+          { "$ref": "#/$defs/forward_run" }
         ]
       }
     }
@@ -51,6 +52,36 @@
         },
         "modules_published": { "type": "integer", "minimum": 0 },
         "modules_total": { "type": "integer", "minimum": 0 },
+        "run_id": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
+      }
+    },
+    "forward_run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "live_software",
+        "message",
+        "module",
+        "new_target",
+        "old_kind",
+        "old_target",
+        "reason",
+        "retired",
+        "run_id",
+        "state"
+      ],
+      "properties": {
+        "kind": { "const": "forward" },
+        "live_software": { "type": ["string", "null"] },
+        "message": { "type": ["string", "null"] },
+        "module": { "type": ["string", "null"] },
+        "new_target": { "type": ["string", "null"] },
+        "old_kind": { "enum": ["missing", "directory", "link", null] },
+        "old_target": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] },
+        "retired": { "type": ["string", "null"] },
         "run_id": { "type": ["string", "null"] },
         "state": { "type": ["string", "null"] }
       }
