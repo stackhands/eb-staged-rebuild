@@ -18,7 +18,7 @@ eb-staged-rebuild run [--software DIR] [--modules DIR] [--state-root DIR] [--eb 
                       [--backend {auto,bwrap,userns,installpath}] [--grace-hours HOURS]
                       [--dry-run] [--module NAME/VERSION]... [--run-id ID]
                       [--lock-timeout SECONDS] [--skip-live-check] [--prepare PROGRAM]
-                      [--verify] [--force]
+                      [--verify] [--force] [--end-condition TEXT] [--allow-abi-change]
                       [--ledger-config FILE] [--build-dir DIR] [--min-free-bytes BYTES]
                       [--require-exchange] -- EASYCONFIG [EB-ARGUMENT...]
 eb-staged-rebuild resume --state-root DIR [--lock-timeout SECONDS] [--verify] [--force] RUN_ID
@@ -38,6 +38,7 @@ eb-staged-rebuild forward [--software DIR] [--modules DIR] [--state-root DIR]
                           [--base-root DIR]... [--allow-foreign-target]
                           [--allow-target-mismatch] [--convert-directory]
                           [--end-condition TEXT] [--allow-missing-soname NAME]...
+                          [--allow-abi-change] [--expect-lib-change]
                           [--dry-run] [--json] [--run-id RUN_ID]
                           [--lock-timeout SECONDS] [--ledger-config FILE]
 eb-staged-rebuild forward --check [--max-age-days N] [--json] [--software DIR]
@@ -158,6 +159,8 @@ Build the easyconfig in a new generation under the state root, and publish it in
 | =--require-exchange= | Refuse before the journal and build unless the software filesystem supports =renameat2(RENAME_EXCHANGE)=. A run that records this policy never uses the ordinary-rename fallback, including during rollback.                |
 | =--verify=           | Check the generation as =verify= does before the exchange, and publish it only when it passes; the journal records that the run checks, so =resume= checks it too.                                                        |
 | =--force=            | With =--verify=: publish the generation even when it fails the checks; the journal records that it was forced. Refused without =--verify=.                                                                                |
+| =--end-condition=    | When the take over of a forwarder should end, kept in the journal and the ledger record and printed when the path is given back. It applies to the forwarders among the modules of the run, and =run= refuses it, before any build, when none of them is a link made by =forward=. |
+| =--allow-abi-change= | When a generation replaces a forwarder's provider, accept a generation whose exported interface differs from the provider's; see the take over of a forwarder below. |
 
 Once it has checked them, =run= makes a relative =--software=, =--modules=, =--state-root= or =--build-dir= absolute from the current directory, so EasyBuild, the sandbox, the journal and =prepare-context.json= get the same paths, and the run can be resumed or rolled back from any directory.
 After taking the state-root lock, =run= checks that the state root and live software tree have the same filesystem device before it creates the journal or starts the build command.
@@ -177,6 +180,20 @@ When =--build-dir= is given, =--buildpath= after =--= is also dropped and replac
 With =--verify=, after the build and the =--prepare= program, =run= checks the generation as =verify= does, and publishes it only when it passes, or with =--force=; one that fails leaves the run =built=, and the command exits 2.
 Without =--verify=, nothing checks the generation before the exchange.
 EasyBuild's output and the program's own lines, each starting =eb-staged-rebuild:=, go to stdout; a refusal goes to stderr.
+
+**** Take over of a forwarder
+
+When a module's install path is a link made by =forward=, =run= publishes the generation by retargeting that link, and records what it switched.
+The plan entry of the module in the journal keeps =old_target= (the provider the link led to) and =new_target= (the hidden generation), and =old_libs= and =new_libs=, the SHA-256 of every shared library file in =lib= and =lib64= of each, as a forward keeps them.
+A ledger record of the run carries the same keys in =build=, with =end_condition= and, when the interface check was overridden, =abi_override=.
+=forward --check= compares =new_libs= with the files of the generation and reports =generation-libs-changed= when one differs or is gone.
+
+Before any directory moves, =run= sets the exported interface of the provider the link leads to against the one of the generation, as =forward= does for a retarget.
+For each shared library present in both trees under the same SONAME, the generation has to define every exported symbol of the provider, has to give each data symbol the size it has there, and has to carry every symbol version definition.
+A difference refuses the run with exit status 2 and leaves the link and the module file as they were; the generation stays in the state root.
+=--allow-abi-change= turns each refusal into a warning line and records =abi_override= and =abi_findings= in the plan entry.
+Libraries of the provider that the generation lacks are not compared; =run= does not check SONAMEs.
+=--dry-run= builds nothing, so it reports no interface differences.
 
 *** resume
 
@@ -302,7 +319,9 @@ The stable path of a forwarded name stays a link: a take over by =run= points it
 | =--convert-directory=     | Convert a live path that is a real directory. The path is missing for a moment between two renames, so stop its users first.                                                                             |
 | =--end-condition=         | When the forward should end, kept in the journal and printed when the path is given back.                                                                                                                 |
 | =--allow-missing-soname=  | A shared-library SONAME that =TREE= may lack although the current provider has it. May be repeated.                                                                                                       |
-| =--dry-run=               | Run every check, print what would change, and change nothing, not even the state root.                                                                                                                    |
+| =--allow-abi-change=      | Accept a =TREE= whose libraries lack exported symbols, change the size of data symbols or lack version definitions of the current provider's. Each difference becomes a warning line, and the journal keeps =abi_override= and the findings. |
+| =--expect-lib-change=     | Refuse a give back to the base when the libraries of =TREE= are the bytes recorded when the take over replaced them. Without it such a give back prints a warning and proceeds.                           |
+| =--dry-run=               | Run every check, print what would change, and change nothing, not even the state root. Differences of the interface and a give back over unchanged libraries are printed as =would refuse= lines.              |
 | =--check=                 | Verify the forwarders the state root records; see below.                                                                                                                                                  |
 | =--max-age-days=          | With =--check=, report a take over older than this many days.                                                                                                                                              |
 | =--print-rpath-filter=    | Print the value for =EASYBUILD_RPATH_FILTER= that covers the forwarders of the state root.                                                                                                               |
@@ -349,21 +368,39 @@ Every refusal comes before any change and exits with status 2:
 | the CPU targets of the live path and =TREE= differ        | both targets and =--allow-target-mismatch=                                      |
 | the live path is a real directory                         | =--convert-directory= and the reason                                            |
 | =TREE= lacks a SONAME of the current provider             | the missing names, and =--allow-missing-soname=                                 |
+| a library of =TREE= lacks an exported symbol, resizes a data symbol or lacks a version definition | the SONAME, up to 10 names and the count, and =--allow-abi-change=    |
+| a give back over unchanged base libraries, with =--expect-lib-change= | =TREE= and the take over record                                      |
 
 A CPU target is the part between =software/linux/= and the next =software= component, for example =x86_64/amd/zen2=, =x86_64/generic=, =aarch64/neoverse_v1= or =x86_64/amd/zen3/accel/nvidia/cc80=.
 The check applies when both paths have one.
 
 The SONAME check applies when the live path is a directory, or a link whose target exists.
 It reads =DT_SONAME= from each ELF file in the =lib= and =lib64= directories of the current provider, following links, and requires the same names in =TREE=.
-Nothing else is compared.
-=forward= does not check that a symbol a consumer needs exists in =TREE=, that =TREE= was built for the same CPU instruction set, or that its libraries carry the same ABI under the same name; that is the caller's job.
+The SONAME check compares nothing but the names.
+
+The interface check applies on the same conditions, to each library that has the same SONAME in both trees, and reads =.dynsym=, =.dynstr= and =.gnu.version_d= of ELF64 little-endian files directly.
+It refuses when, for a library of the current provider, =TREE= has
+
+- no definition for an exported symbol: a defined, global or weak dynamic symbol of type function, data object, thread-local or indirect function, with default or protected visibility. The message lists up to 10 names and the count;
+- a different =st_size= for a data object or a thread-local symbol. A consumer's copy relocation fixes the size of a data symbol when the consumer is linked, so a consumer built against the old size breaks when the symbol grows or shrinks. The size of a function is not compared;
+- no definition for a symbol version of the library (the =DT_VERDEF= names, without the base entry that names the file).
+
+A file that is not ELF64 little-endian, or whose section headers or tables point outside the file, is skipped with a =note:= line and the =abi_notes= entry of =--json=; the check never fails on it.
+=--allow-abi-change= turns each refusal into a =warning:= line and records =abi_override: true= and the findings in the journal.
+[[file:../explanation/forwarder.org][Why a forwarder]] says what this check does not reach: types, struct layouts, function signatures and inline code.
+=forward= does not check that =TREE= was built for the same CPU instruction set.
 
 An interrupted =forward= is finished by running it again with the same =--module= and =--to=, which continues the record it left; =rollback RUN_ID= undoes one at any point.
 =rollback= restores a directory to the live path, or the previous link target, or removes the link and the module file that an adopt created, and the module file it replaced.
 It refuses when the live path or the module file is no longer what the =forward= made, so a later change has to be rolled back first.
 
 Each record keeps the old and the new target, the reason, the end condition, the SHA-256 of the base module file, and the SHA-256 of every shared library in =lib= and =lib64= of the target (=new_libs=) and of the tree it replaced (=old_libs=), as file digests and not a digest of the whole tree.
-A give back prints the end condition recorded with the forward.
+A give back prints the end condition recorded with the forward, or with the =run= that took the path over.
+
+A give back to the base compares the digests of =lib= and =lib64= of =TREE= with those the take over recorded as =old_libs= (when that record names =TREE=), else with those of the newest =forward= record of =TREE=.
+When they are equal, the base stack still has the bytes the take over replaced, so the fix is not there.
+That prints a warning and proceeds; with =--expect-lib-change= it is refused instead.
+No record of =TREE=, or a give back to a tree the take over did not replace, has nothing to compare, and neither prints nor refuses.
 
 **** forward --check
 
@@ -377,6 +414,10 @@ A give back prints the end condition recorded with the forward.
 | =module-file-changed= | the module file differs from the recorded hash                                                             |
 | =base-module-changed= | the base module file differs from its digest at adopt time, or is gone, so a republished file is noticed   |
 | =take-over-old=       | a take over by =run= is older than =--max-age-days=                                                        |
+| =generation-libs-changed= | the target is a hidden generation and a library file recorded in =new_libs= differs from its digest or is gone |
+| =base-libs-changed=   | the target is any other tree, normally the base, and a recorded library file differs or is gone, so a republished base library is noticed |
+
+=generation-libs-changed= and =base-libs-changed= compare the digests of =lib= and =lib64= recorded with the newest record of the path (=new_libs= of the forward or of the take over) with the files the link leads to now; a file that is new is not a finding.
 
 With =--json= the document has =state_root=, =forwarders= (the count) and =findings=, each with =live=, =module=, =finding=, =detail= and =run_id=.
 The check is a mode of =forward=, not a separate command, because it reads the same records and takes the same options for the state root.
@@ -391,6 +432,8 @@ The option replaces the defaults, which is why they are repeated.
 
 With =--json=, the document of a forward has the keys =action= (=adopt=, =give back=, =retarget=, =convert= or =unchanged=), =dry_run=, =live_path=, =module=, =module_file=, =new_target=, =old_kind= (=missing=, =directory= or =link=), =old_target=, =retired_path=, =run_id= and =state=.
 =run_id= and =retired_path= are =null= where none exists.
+It also has =abi=, an object with one key per compared SONAME and, for each, =missing_symbols= (a list of names), =resized_objects= (a list of objects with =name=, =old= and =new=) and =missing_versions= (a list of names); =abi_notes=, a list of one line for each library that was skipped; and =base_libs_changed=, =true= or =false= for a give back that has a record to compare with, and =null= otherwise.
+With =--allow-abi-change=, or with =--dry-run=, =abi= holds the differences that were not refused.
 
 *** status
 
