@@ -19,24 +19,6 @@ const dt_soname = 14;
 /// The two directories of an installation that hold its libraries.
 pub const library_dirs = [_][]const u8{ "lib", "lib64" };
 
-pub fn readAt(fd: sys.fd_t, buf: []u8, off: u64) bool {
-    if (off > std.math.maxInt(i64)) return false;
-    var done: usize = 0;
-    while (done < buf.len) {
-        const at = std.math.add(u64, off, done) catch return false;
-        if (at > std.math.maxInt(i64)) return false;
-        const rc = linux.pread(fd, buf[done..].ptr, buf.len - done, @intCast(at));
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return false,
-        }
-        if (rc == 0) return false;
-        done += rc;
-    }
-    return true;
-}
-
 /// The DT_SONAME of the ELF object `fd` holds, or null when the file is not
 /// an ELF object, has no dynamic section or names no SONAME. A damaged
 /// header yields null as well.
