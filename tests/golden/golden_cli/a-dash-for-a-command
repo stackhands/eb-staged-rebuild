@@ -3,4 +3,4 @@ exit 2
 --- stderr
 usage: eb-staged-rebuild [-h] [--version]
                          {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
-eb-staged-rebuild: error: argument command: invalid choice: '-' (choose from 'probe', 'run', 'resume', 'verify', 'rollback', 'gc', 'retire', 'status', 'list', 'resolve')
+eb-staged-rebuild: error: argument command: invalid choice: '-' (choose from 'probe', 'run', 'resume', 'verify', 'rollback', 'gc', 'retire', 'forward', 'status', 'list', 'resolve')
