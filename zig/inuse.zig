@@ -818,11 +818,14 @@ fn readProcsLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, l
 /// path, as `users` does; one that no longer exists is looked up as given.
 pub fn holders(a: Allocator, scratch: Allocator, trees: []const []const u8) Classified {
     const real = a.alloc([]const u8, trees.len) catch oom();
-    for (trees, real) |t, *r| {
-        var rb: [sys.path_max]u8 = undefined;
-        r.* = if (fsx.realpath(fsx.cwd, t, &rb)) |p| a.dupe(u8, p) catch oom() else |_| t;
-    }
+    for (trees, real) |t, *r| r.* = realTree(a, t);
     return classify(a, real, readProcs(a, scratch, real));
+}
+
+/// The real path of `tree`, or `tree` as given when it no longer resolves.
+pub fn realTree(a: Allocator, tree: []const u8) []const u8 {
+    var rb: [sys.path_max]u8 = undefined;
+    return if (fsx.realpath(fsx.cwd, tree, &rb)) |p| a.dupe(u8, p) catch oom() else |_| tree;
 }
 
 const dirent_name_at = @offsetOf(linux.dirent64, "name");
