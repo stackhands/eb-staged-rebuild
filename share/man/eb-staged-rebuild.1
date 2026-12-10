@@ -3,7 +3,7 @@
 eb\-staged\-rebuild
 .SH SYNOPSIS
 .B eb\-staged\-rebuild
-[-h] [--version] {probe,run,resume,verify,rollback,gc,retire,status,list,resolve} ...
+[-h] [--version] {probe,run,resume,verify,rollback,gc,retire,forward,status,list,resolve} ...
 .SH DESCRIPTION
 Build EasyBuild software in a staged tree, then exchange the complete tree with the stable live directory.
 
@@ -30,6 +30,9 @@ remove hidden retired siblings after the grace period
 .TP
 \fBeb\-staged\-rebuild\fR \fI\,retire\/\fR
 move a module file out of the module tree after its package is published elsewhere
+.TP
+\fBeb\-staged\-rebuild\fR \fI\,forward\/\fR
+make a stable install path a link to another stack's tree, take it back, or retarget it
 .TP
 \fBeb\-staged\-rebuild\fR \fI\,status\/\fR
 show run journals
@@ -309,6 +312,66 @@ move
 .TP
 \fB\-\-lock\-timeout\fR \fI\,LOCK_TIMEOUT\/\fR
 seconds to wait for the lock (default: refuse at once)
+
+.SH COMMAND \fI\,'eb\-staged\-rebuild forward'\/\fR
+usage: eb\-staged\-rebuild forward [\-h] [\-\-software SOFTWARE] [\-\-modules MODULES]
+                                 [\-\-state\-root STATE_ROOT] \-\-module NAME/VERSION
+                                 \-\-to TREE \-\-module\-file MODULE_FILE
+                                 \-\-reason REASON [\-\-allow\-missing\-soname NAME]
+                                 [\-\-dry\-run] [\-\-json] [\-\-run\-id RUN_ID]
+                                 [\-\-lock\-timeout LOCK_TIMEOUT]
+                                 [\-\-ledger\-config LEDGER_CONFIG]
+
+.SH OPTIONS \fI\,'eb\-staged\-rebuild forward'\/\fR
+.TP
+\fB\-\-software\fR \fI\,SOFTWARE\/\fR
+live EASYBUILD_INSTALLPATH_SOFTWARE; if not given, the variable of that name is used
+
+.TP
+\fB\-\-modules\fR \fI\,MODULES\/\fR
+live EASYBUILD_INSTALLPATH_MODULES; if not given, the variable of that name is used
+
+.TP
+\fB\-\-state\-root\fR \fI\,STATE_ROOT\/\fR
+journal and stage root (default: EB_STAGED_REBUILD_STATE_ROOT, else <parent of software>/.eb\-staged\-rebuild)
+
+.TP
+\fB\-\-module\fR \fI\,NAME/VERSION\/\fR
+the module whose install path becomes a link
+
+.TP
+\fB\-\-to\fR \fI\,TREE\/\fR
+the NAME/VERSION directory of the other stack that the link leads to
+
+.TP
+\fB\-\-module\-file\fR \fI\,MODULE_FILE\/\fR
+that stack's module file; it is copied with TREE replaced by the live install path
+
+.TP
+\fB\-\-reason\fR \fI\,REASON\/\fR
+why the path is forwarded; kept in the journal and the ledger record
+
+.TP
+\fB\-\-allow\-missing\-soname\fR \fI\,NAME\/\fR
+accept TREE without the shared\-library SONAME NAME that the current provider has; repeatable
+
+.TP
+\fB\-\-dry\-run\fR
+check and print what would change, change nothing
+
+.TP
+\fB\-\-json\fR
+print the result as JSON
+
+.TP
+\fB\-\-run\-id\fR \fI\,RUN_ID\/\fR
+
+.TP
+\fB\-\-lock\-timeout\fR \fI\,LOCK_TIMEOUT\/\fR
+
+.TP
+\fB\-\-ledger\-config\fR \fI\,LEDGER_CONFIG\/\fR
+JSON eb\-stack ledger configuration; a started record precedes the change
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild status'\/\fR
 usage: eb\-staged\-rebuild status [\-h] \-\-state\-root STATE_ROOT [\-\-json] [run_id]

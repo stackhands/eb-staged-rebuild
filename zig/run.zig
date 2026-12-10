@@ -1421,7 +1421,7 @@ fn plan(r: *R) E!void {
     const tree = discover.walkModuleTree(a, roots.modules, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
     if (tree.files.len == 0) return r.refuse("no module files under {s}", .{roots.modules});
     const ordered = discover.orderModuleFiles(a, tree.files, roots.modules, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
-    const Draft = struct { rel: []const u8, staged: []const u8, live: []const u8, retired: []const u8, text: []const u8, live_module: []const u8, path: []const u8 };
+    const Draft = struct { rel: []const u8, staged: []const u8, live: []const u8, retired: []const u8, text: []const u8, live_module: []const u8, path: []const u8, link: bool };
     var drafted: std.ArrayList(Draft) = .empty;
     const run_id = r.str("run_id");
     for (ordered.order) |path| {
@@ -1449,7 +1449,7 @@ fn plan(r: *R) E!void {
         }
         const lk = kind(live_module);
         if (!std.mem.eql(u8, lk, "missing") and !std.mem.eql(u8, lk, "file")) return r.refuse("{s} is not a regular file", .{live_module});
-        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = inst.text, .live_module = live_module, .path = path });
+        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = inst.text, .live_module = live_module, .path = path, .link = forwarder });
     }
     const rdir = runDir(a, r.spec.state_root, run_id);
     var plan_items: std.ArrayList(Py) = .empty;
@@ -1507,6 +1507,7 @@ fn plan(r: *R) E!void {
             .{ .key = "swap_method", .value = .null },
             .{ .key = "published_at", .value = .null },
         }) });
+        if (d.link) plan_items.items[plan_items.items.len - 1] = .{ .dict = try std.mem.concat(a, Py.Entry, &.{ plan_items.items[plan_items.items.len - 1].dict, &.{.{ .key = "retired_kind", .value = Py.s("link") }} }) };
     }
     var link_items: std.ArrayList(Py) = .empty;
     for (tree.links) |l| {
