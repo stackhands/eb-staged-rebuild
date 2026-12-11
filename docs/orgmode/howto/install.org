@@ -20,24 +20,24 @@ The Python package also carries the site hook file (=eb_staged_rebuild.site_hook
 1. Download the binary for the machine's architecture, =x86_64= or =aarch64=, and the checksums of the release, and check the binary against them:
 
    #+begin_src bash
-   v=3.1.0 arch=x86_64
+   v=3.3.0 arch=x86_64
    curl -fsSLO "https://github.com/stackhands/eb-staged-rebuild/releases/download/v${v}/eb-staged-rebuild-${v}-${arch}-linux-musl"
    curl -fsSLO "https://github.com/stackhands/eb-staged-rebuild/releases/download/v${v}/SHA256SUMS"
    sha256sum --check --ignore-missing SHA256SUMS
    #+end_src
 
    #+begin_example
-   eb-staged-rebuild-3.1.0-x86_64-linux-musl: OK
+   eb-staged-rebuild-3.3.0-x86_64-linux-musl: OK
    #+end_example
 
 2. Check that the binary was built by the release workflow of the repository, from the tag:
 
    #+begin_src bash
-   gh attestation verify eb-staged-rebuild-3.1.0-x86_64-linux-musl --repo stackhands/eb-staged-rebuild
+   gh attestation verify eb-staged-rebuild-3.3.0-x86_64-linux-musl --repo stackhands/eb-staged-rebuild
    #+end_src
 
    #+begin_example
-   Loaded digest sha256:0f6407c8272b62834591855028d505183b80b1c4a4c3adeb9a36de03c3c0be2d for file://eb-staged-rebuild-3.1.0-x86_64-linux-musl
+   Loaded digest sha256:649869de76019c15632d4f045d673d1b36d489705c084e72f49ab83dd094f01b for file://eb-staged-rebuild-3.3.0-x86_64-linux-musl
    Loaded 1 attestation from GitHub API
 
    The following policy criteria will be enforced:
@@ -53,9 +53,9 @@ The Python package also carries the site hook file (=eb_staged_rebuild.site_hook
 
    - Attestation #1
      - Build repo:..... stackhands/eb-staged-rebuild
-     - Build workflow:. .github/workflows/release.yml@refs/tags/v3.1.0
+     - Build workflow:. .github/workflows/release.yml@refs/tags/v3.3.0
      - Signer repo:.... stackhands/eb-staged-rebuild
-     - Signer workflow: .github/workflows/release.yml@refs/tags/v3.1.0
+     - Signer workflow: .github/workflows/release.yml@refs/tags/v3.3.0
    #+end_example
 
    =gh= prints this on a terminal; elsewhere only its exit status, 0, says that the check passed.
@@ -67,7 +67,7 @@ The Python package also carries the site hook file (=eb_staged_rebuild.site_hook
    #+end_src
 
    #+begin_example
-   eb-staged-rebuild 3.1.0 (x86_64-linux-musl, safe, zig 0.17.1, c616c85)
+   eb-staged-rebuild 3.3.0 (x86_64-linux-musl, safe, zig 0.17.1, fd6989e)
    #+end_example
 
    The version is followed by the target, build mode, Zig version and commit the binary was built from; the 1.0.0 binaries print the version alone.
@@ -109,7 +109,7 @@ The Python package also carries the site hook file (=eb_staged_rebuild.site_hook
    #+end_src
 
    #+begin_example
-   eb-staged-rebuild 3.1.0
+   eb-staged-rebuild 3.3.0
    #+end_example
 
    Put =~/eb-staged-rebuild-venv/bin= on =PATH=, or link =eb-staged-rebuild= from there into =~/.local/bin=.
