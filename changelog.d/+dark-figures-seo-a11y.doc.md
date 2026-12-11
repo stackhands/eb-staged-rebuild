@@ -1,1 +1,0 @@
-Every page carries a meta description taken from its first paragraph, the explanation figures have a dark rendering that the dark theme shows, and the landing-page strip and keyboard focus rings are readable in it.
