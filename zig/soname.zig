@@ -6,151 +6,29 @@ const common = @import("zig_common");
 const pathwalk = @import("pathwalk.zig");
 
 const sys = common.sys;
+const elfinfo = common.elfinfo;
 const fsx = common.fsx;
 const Py = common.json.Py;
 const Allocator = std.mem.Allocator;
 
-const pt_load = 1;
-const pt_dynamic = 2;
 const dt_null = 0;
 const dt_strtab = 5;
 const dt_strsz = 10;
 const dt_soname = 14;
 
-const max_phnum = 4096;
-const max_dynamic = 64 * 1024;
-const max_name = 4096;
-
 /// The two directories of an installation that hold its libraries.
 pub const library_dirs = [_][]const u8{ "lib", "lib64" };
-
-const Class = struct {
-    wide: bool,
-    endian: std.builtin.Endian,
-
-    fn word(self: Class) usize {
-        return if (self.wide) 8 else 4;
-    }
-
-    fn read(self: Class, buf: []const u8, off: usize) ?u64 {
-        if (off + self.word() > buf.len) return null;
-        if (self.wide) return std.mem.readInt(u64, buf[off..][0..8], self.endian);
-        return std.mem.readInt(u32, buf[off..][0..4], self.endian);
-    }
-
-    fn read32(self: Class, buf: []const u8, off: usize) ?u32 {
-        if (off + 4 > buf.len) return null;
-        return std.mem.readInt(u32, buf[off..][0..4], self.endian);
-    }
-
-    fn read16(self: Class, buf: []const u8, off: usize) ?u16 {
-        if (off + 2 > buf.len) return null;
-        return std.mem.readInt(u16, buf[off..][0..2], self.endian);
-    }
-};
-
-pub fn readAt(fd: sys.fd_t, buf: []u8, off: u64) bool {
-    if (off > std.math.maxInt(i64)) return false;
-    var done: usize = 0;
-    while (done < buf.len) {
-        const at = std.math.add(u64, off, done) catch return false;
-        if (at > std.math.maxInt(i64)) return false;
-        const rc = linux.pread(fd, buf[done..].ptr, buf.len - done, @intCast(at));
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return false,
-        }
-        if (rc == 0) return false;
-        done += rc;
-    }
-    return true;
-}
-
-const Load = struct { offset: u64, vaddr: u64, filesz: u64 };
 
 /// The DT_SONAME of the ELF object `fd` holds, or null when the file is not
 /// an ELF object, has no dynamic section or names no SONAME. A damaged
 /// header yields null as well.
 pub fn sonameOf(a: Allocator, fd: sys.fd_t) ?[]const u8 {
-    var eh: [64]u8 = undefined;
-    if (!readAt(fd, eh[0..16], 0)) return null;
-    if (!std.mem.eql(u8, eh[0..4], "\x7fELF")) return null;
-    const wide = switch (eh[4]) {
-        1 => false,
-        2 => true,
-        else => return null,
-    };
-    const endian: std.builtin.Endian = switch (eh[5]) {
-        1 => .little,
-        2 => .big,
-        else => return null,
-    };
-    const class: Class = .{ .wide = wide, .endian = endian };
-    const ehsize: usize = if (wide) 64 else 52;
-    if (!readAt(fd, eh[16..ehsize], 16)) return null;
-    const phoff = class.read(eh[0..ehsize], if (wide) 32 else 28) orelse return null;
-    const phentsize: usize = class.read16(eh[0..ehsize], if (wide) 54 else 42) orelse return null;
-    const phnum: usize = class.read16(eh[0..ehsize], if (wide) 56 else 44) orelse return null;
-    const ph_min: usize = if (wide) 56 else 32;
-    if (phnum == 0 or phnum > max_phnum or phentsize < ph_min) return null;
-
-    var loads: std.ArrayList(Load) = .empty;
-    defer loads.deinit(a);
-    var dyn: ?Load = null;
-    var ph: [56]u8 = undefined;
-    for (0..phnum) |i| {
-        const at = std.math.add(u64, phoff, @as(u64, i) * phentsize) catch return null;
-        if (!readAt(fd, ph[0..ph_min], at)) return null;
-        const kind = class.read32(ph[0..ph_min], 0) orelse return null;
-        const entry: Load = .{
-            .offset = class.read(ph[0..ph_min], if (wide) 8 else 4) orelse return null,
-            .vaddr = class.read(ph[0..ph_min], if (wide) 16 else 8) orelse return null,
-            .filesz = class.read(ph[0..ph_min], if (wide) 32 else 16) orelse return null,
-        };
-        if (kind == pt_load) loads.append(a, entry) catch return null;
-        if (kind == pt_dynamic) dyn = entry;
-    }
-    const d = dyn orelse return null;
-    if (d.filesz == 0 or d.filesz > max_dynamic) return null;
-    const raw = a.alloc(u8, @intCast(d.filesz)) catch return null;
-    defer a.free(raw);
-    if (!readAt(fd, raw, d.offset)) return null;
-
-    var strtab: ?u64 = null;
-    var strsz: u64 = 0;
-    var soname: ?u64 = null;
-    var pos: usize = 0;
-    const step = class.word() * 2;
-    while (pos + step <= raw.len) : (pos += step) {
-        const tag = class.read(raw, pos) orelse return null;
-        const val = class.read(raw, pos + class.word()) orelse return null;
-        switch (tag) {
-            dt_null => break,
-            dt_strtab => strtab = val,
-            dt_strsz => strsz = val,
-            dt_soname => soname = val,
-            else => {},
-        }
-    }
-    const vaddr = strtab orelse return null;
-    const name_off = soname orelse return null;
-    if (strsz == 0 or name_off >= strsz) return null;
-    const file_off = for (loads.items) |l| {
-        const end = std.math.add(u64, l.vaddr, l.filesz) catch continue;
-        if (vaddr >= l.vaddr and vaddr < end) break std.math.add(u64, l.offset, vaddr - l.vaddr) catch return null;
-    } else return null;
-    const want: usize = @intCast(@min(strsz - name_off, max_name));
-    const buf = a.alloc(u8, want) catch return null;
-    defer a.free(buf);
-    const from = std.math.add(u64, file_off, name_off) catch return null;
-    // A short read near the end of the file still holds the name when its
-    // terminator is inside what was read.
-    var got: usize = want;
-    while (got > 0 and !readAt(fd, buf[0..got], from)) got -= 1;
-    if (got == 0) return null;
-    const name = std.mem.sliceTo(buf[0..got], 0);
-    if (name.len == got or name.len == 0) return null;
+    const mapped = elfinfo.mapFile(std.heap.page_allocator, fd, std.math.maxInt(usize)) catch return null;
+    defer mapped.deinit();
+    const img = elfinfo.Image.parse(mapped.bytes) catch return null;
+    const dyn = (img.dynamic() catch return null) orelse return null;
+    const name = (dyn.soname() catch return null) orelse return null;
+    if (name.len == 0) return null;
     return a.dupe(u8, name) catch null;
 }
 

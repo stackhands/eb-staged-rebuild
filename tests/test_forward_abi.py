@@ -6,7 +6,7 @@ import os
 import sys
 import unittest
 
-from tests.fake_eb import elf_bytes
+from tests.fake_eb import elf_bytes, elf_library
 from tests.support import lua, write
 from tests.test_forward import FAKE_EB_STACK, ForwardCase
 
@@ -191,16 +191,41 @@ class RetargetInterfaceTests(AbiCase):
         self.ok(self.forward(new))
         self.assertEqual(os.readlink(self.live), new[0])
 
-    def test_a_library_without_section_headers_is_skipped_with_a_note(self):
-        new = self.abi_provider("abi-new", (), data=elf_bytes(soname=SONAME))
+    def read_and_compared(self, **kind):
+        """A replacement with the interface of the old library, in a form the old reader skipped."""
+        new = self.abi_provider("abi-new", (), data=elf_library(OLD, OLD_VERSIONS, soname=SONAME, **kind))
         document = self.dry(new)
-        self.assertEqual(document["abi"], {})
-        self.assertIn("no section headers", document["abi_notes"][0])
+        self.assertEqual(
+            document["abi"], {SONAME: {"missing_symbols": [], "resized_objects": [], "missing_versions": []}}
+        )
+        self.assertEqual(document["abi_notes"], [])
+        self.ok(self.forward(new))
+        self.assertEqual(os.readlink(self.live), new[0])
 
-    def test_a_library_of_another_class_is_skipped_with_a_note(self):
-        new = self.abi_provider("abi-new", (), data=elf_bytes(soname=SONAME, wide=False))
-        document = self.dry(new)
-        self.assertEqual(document["abi"], {})
+    def refused_without_a_symbol(self, **kind):
+        data = elf_library(self.without("gone"), OLD_VERSIONS, soname=SONAME, **kind)
+        new = self.abi_provider("abi-new", (), data=data)
+        self.assertEqual(self.dry(new)["abi"][SONAME]["missing_symbols"], ["gone"])
+        self.refused(self.forward(new), "lacks 1 exported symbol(s)")
+        self.assertEqual(os.readlink(self.live), self.old[0])
+
+    def test_a_library_without_section_headers_is_read_through_its_dynamic_section_and_compared(self):
+        self.read_and_compared(sections=False)
+
+    def test_a_library_without_section_headers_that_lacks_a_symbol_is_refused(self):
+        self.refused_without_a_symbol(sections=False)
+
+    def test_an_elf32_library_is_read_and_compared(self):
+        self.read_and_compared(wide=False, machine=3)
+
+    def test_an_elf32_library_that_lacks_a_symbol_is_refused(self):
+        self.refused_without_a_symbol(wide=False, machine=3)
+
+    def test_a_big_endian_library_is_read_and_compared(self):
+        self.read_and_compared(little=False, machine=21)
+
+    def test_a_big_endian_library_that_lacks_a_symbol_is_refused(self):
+        self.refused_without_a_symbol(little=False, machine=21)
 
     def test_a_soname_in_one_tree_only_is_left_to_the_soname_check(self):
         new = self.abi_provider("abi-new", OLD, OLD_VERSIONS)

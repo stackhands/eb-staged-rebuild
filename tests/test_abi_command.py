@@ -375,10 +375,23 @@ class ConsumerTests(AbiCommandCase):
             self.assertEqual(done.returncode, 2, done.stderr)
 
     def test_a_consumer_of_an_unknown_machine_is_refused(self):
-        app = self.consumer("app", self.undefined("keep"), machine=40)
+        app = self.consumer("app", self.undefined("keep"), machine=8)
         done = self.abi(self.old, self.old, "--consumer", app)
         self.assertEqual(done.returncode, 2)
         self.assertIn("copy relocation type", done.stderr)
+
+    def test_an_arm_consumer_is_read_and_its_copy_relocation_breaks_it(self):
+        new = self.tree("new", self.without(replace={"table": 16}), OLD_VERSIONS)
+        app = self.consumer(
+            "app",
+            [{"name": "table", "type": "object", "size": 8}] + self.undefined("keep"),
+            relocs=[("table", 20)],
+            machine=40,
+        )
+        document = self.document(self.old, new, "--consumer", app, code=1)
+        found = document["abi"][SONAME]
+        self.assertEqual(found["resized_objects"], [{"name": "table", "old": 8, "new": 16}])
+        self.assertEqual(found["resized_unreferenced"], [])
 
     def test_the_findings_of_two_files_narrow_the_same_way(self):
         old = self.file("a/libdemo.so.1.0", self.library(OLD, OLD_VERSIONS))

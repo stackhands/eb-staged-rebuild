@@ -1,7 +1,8 @@
 //! The exported interface of the shared libraries of an installation, read
-//! from ELF64 little-endian files without external tools: the defined
-//! dynamic symbols of `.dynsym` with their type and size, and the version
-//! definitions of `.gnu.version_d`.
+//! with `zig_common.elfinfo` from ELF32 and ELF64 files of either byte
+//! order, without external tools: the defined dynamic symbols with their
+//! type and size, and the version definitions. A file whose section headers
+//! are stripped reads the same as one that has them.
 //!
 //! `compare` sets the libraries of the tree a link leaves against those of the
 //! tree it will lead to, per SONAME. It reports a symbol the new library no
@@ -13,8 +14,8 @@
 //! from it: the dynamic symbols it leaves undefined and the symbols its copy
 //! relocations fill. `restrict` narrows a report to one set of consumers.
 //!
-//! A file that is not ELF64 little-endian, or whose section headers, symbol
-//! table or version section point outside the file, is skipped with a note.
+//! A file that is not ELF, or whose headers, symbol table or version
+//! definitions point outside the file, is skipped with a note.
 const std = @import("std");
 const common = @import("zig_common");
 const pathwalk = @import("pathwalk.zig");
@@ -23,243 +24,60 @@ const soname = @import("soname.zig");
 const sys = common.sys;
 const fsx = common.fsx;
 const json = common.json;
+const elfinfo = common.elfinfo;
 const Allocator = std.mem.Allocator;
 const Py = json.Py;
-
-const sht_strtab = 3;
-const sht_rela = 4;
-const sht_dynsym = 11;
-const sht_verdef = 0x6ffffffd;
-
-const ehdr_size = 64;
-const shdr_min = 64;
-const sym_size = 24;
-const verdef_size = 20;
-const verdaux_size = 8;
-const rela_size = 24;
-
-const em_x86_64 = 62;
-const em_aarch64 = 183;
-const r_x86_64_copy = 5;
-const r_aarch64_copy = 1024;
-
-const stb_local = 0;
-const stt_object = 1;
-const stt_func = 2;
-const stt_tls = 6;
-const stt_ifunc = 10;
-const stv_default = 0;
-const stv_protected = 3;
-const shn_undef = 0;
-const ver_flg_base = 1;
-
-const max_section_table = 8 << 20;
-const max_symbol_bytes = 256 << 20;
-const max_string_bytes = 256 << 20;
-const max_verdef_bytes = 16 << 20;
-const max_verdefs = 65536;
-const max_reloc_bytes = 256 << 20;
 
 /// How many names a message lists before it counts the rest.
 pub const list_limit = 10;
 
-pub const Kind = enum { func, object, tls, ifunc };
-
-/// One defined dynamic symbol: a global or weak one of default or protected
-/// visibility.
-pub const Symbol = struct { name: []const u8, kind: Kind, size: u64 };
-
-pub const Interface = struct {
-    symbols: []const Symbol,
-    /// The version definitions other than the base one, which names the file.
-    versions: []const []const u8,
-};
+/// The defined, global or weak dynamic symbols of default or protected
+/// visibility of one library, its version definitions other than the base
+/// one, and its SONAME.
+pub const Interface = elfinfo.Interface;
 
 /// The interface of one file, or why it was skipped.
 pub const Read = union(enum) { ok: Interface, skip: []const u8 };
-
-/// The bytes of a file, from a descriptor or from memory.
-const Source = struct {
-    fd: ?sys.fd_t = null,
-    bytes: []const u8 = &.{},
-    size: u64,
-
-    fn read(self: Source, buf: []u8, off: u64) bool {
-        const end = std.math.add(u64, off, buf.len) catch return false;
-        if (end > self.size) return false;
-        if (buf.len == 0) return true;
-        if (self.fd) |fd| return soname.readAt(fd, buf, off);
-        const start: usize = @intCast(off);
-        @memcpy(buf, self.bytes[start..][0..buf.len]);
-        return true;
-    }
-
-    /// `len` bytes at `off`, or null when they lie outside the file or
-    /// exceed `cap`.
-    fn slice(self: Source, a: Allocator, off: u64, len: u64, cap: u64) Allocator.Error!?[]u8 {
-        if (len > cap) return null;
-        const end = std.math.add(u64, off, len) catch return null;
-        if (end > self.size) return null;
-        const buf = try a.alloc(u8, @intCast(len));
-        if (!self.read(buf, off)) return null;
-        return buf;
-    }
-};
-
-const Section = struct { kind: u32, offset: u64, size: u64, link: u32, info: u32, entsize: u64 };
-
-fn u16At(buf: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
-}
-
-fn u32At(buf: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
-}
-
-fn u64At(buf: []const u8, off: usize) u64 {
-    return std.mem.readInt(u64, buf[off..][0..8], .little);
-}
-
-fn sectionAt(table: []const u8, shentsize: usize, i: usize) ?Section {
-    const base = std.math.mul(usize, i, shentsize) catch return null;
-    if (base > table.len or table.len - base < shdr_min) return null;
-    const e = table[base..][0..shdr_min];
-    return .{
-        .kind = u32At(e, 4),
-        .offset = u64At(e, 24),
-        .size = u64At(e, 32),
-        .link = u32At(e, 40),
-        .info = u32At(e, 44),
-        .entsize = u64At(e, 56),
-    };
-}
-
-/// The NUL-terminated string at `off` in `strings`, or null when the offset
-/// lies outside or the string has no terminator.
-fn stringAt(strings: []const u8, off: u64) ?[]const u8 {
-    if (off >= strings.len) return null;
-    const rest = strings[@intCast(off)..];
-    const end = std.mem.findScalar(u8, rest, 0) orelse return null;
-    return rest[0..end];
-}
-
-fn loadStrings(a: Allocator, src: Source, table: []const u8, shentsize: usize, shnum: usize, which: u32) Allocator.Error!?[]const u8 {
-    if (which >= shnum) return null;
-    const sec = sectionAt(table, shentsize, which) orelse return null;
-    if (sec.kind != sht_strtab) return null;
-    return try src.slice(a, sec.offset, sec.size, max_string_bytes);
-}
 
 fn skip(why: []const u8) Read {
     return .{ .skip = why };
 }
 
-/// The ELF header and section header table of a file.
-const Header = struct { machine: u16, table: []const u8, shentsize: usize, shnum: usize };
-
-const Opened = union(enum) { ok: Header, skip: []const u8 };
-
-fn openHeader(a: Allocator, src: Source) Allocator.Error!Opened {
-    var magic: [4]u8 = undefined;
-    if (!src.read(&magic, 0) or !std.mem.eql(u8, &magic, "\x7fELF")) return .{ .skip = "not an ELF object" };
-    var eh: [ehdr_size]u8 = undefined;
-    if (!src.read(&eh, 0)) return .{ .skip = "the ELF header is truncated" };
-    if (eh[4] != 2 or eh[5] != 1) return .{ .skip = "not ELF64 little-endian" };
-    const shoff = u64At(&eh, 40);
-    const shentsize: usize = u16At(&eh, 58);
-    const shnum: usize = u16At(&eh, 60);
-    if (shoff == 0 or shnum == 0) return .{ .skip = "no section headers" };
-    if (shentsize < shdr_min) return .{ .skip = "the section header entries are too small" };
-    const table = (try src.slice(a, shoff, @as(u64, shnum) * shentsize, max_section_table)) orelse
-        return .{ .skip = "the section header table lies outside the file" };
-    return .{ .ok = .{ .machine = u16At(&eh, 18), .table = table, .shentsize = shentsize, .shnum = shnum } };
-}
-
-/// The raw entries of a .dynsym and the string table it names.
-const SymbolTable = union(enum) { ok: struct { raw: []const u8, strings: []const u8 }, skip: []const u8 };
-
-fn loadSymbols(a: Allocator, src: Source, h: Header, ds: Section) Allocator.Error!SymbolTable {
-    if (ds.entsize != 0 and ds.entsize != sym_size) return .{ .skip = "the .dynsym entry size is not 24" };
-    const strings = (try loadStrings(a, src, h.table, h.shentsize, h.shnum, ds.link)) orelse
-        return .{ .skip = ".dynsym names no readable string table" };
-    const raw = (try src.slice(a, ds.offset, ds.size, max_symbol_bytes)) orelse
-        return .{ .skip = ".dynsym lies outside the file" };
-    return .{ .ok = .{ .raw = raw, .strings = strings } };
-}
-
-fn parse(a: Allocator, src: Source) Allocator.Error!Read {
-    const h = switch (try openHeader(a, src)) {
-        .ok => |x| x,
-        .skip => |why| return skip(why),
+/// The note for a file `elfinfo` refused: what the file lacks, in words.
+fn refusal(err: elfinfo.Error, bytes: []const u8) []const u8 {
+    return switch (err) {
+        error.NotElf => if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "\x7fELF"))
+            "the ELF header is truncated"
+        else
+            "not an ELF object",
+        error.UnsupportedClass => "the ELF class is neither 32-bit nor 64-bit",
+        error.UnsupportedEncoding => "the ELF byte order is neither little nor big endian",
+        error.UnsupportedVersion => "the ELF version is not 1",
+        error.Truncated => "the headers or tables are truncated or lie outside the file",
+        error.Malformed => "a header or table is damaged",
+        error.Unmapped => "a table lies outside the loaded segments of the file",
+        error.LimitExceeded => "a table is larger than the reader accepts",
     };
-    const table = h.table;
-    const shentsize = h.shentsize;
-    const shnum = h.shnum;
+}
 
-    var dynsym: ?Section = null;
-    var verdef: ?Section = null;
-    var i: usize = 0;
-    while (i < shnum) : (i += 1) {
-        const sec = sectionAt(table, shentsize, i) orelse break;
-        if (sec.kind == sht_dynsym and dynsym == null) dynsym = sec;
-        if (sec.kind == sht_verdef and verdef == null) verdef = sec;
-    }
+/// The names of `iface` copied into `a`, which outlives the file bytes.
+fn own(a: Allocator, iface: Interface) Allocator.Error!Interface {
+    const symbols = try a.alloc(elfinfo.ExportedSymbol, iface.symbols.len);
+    for (iface.symbols, symbols) |s, *slot| slot.* = .{ .name = try a.dupe(u8, s.name), .kind = s.kind, .size = s.size };
+    const versions = try a.alloc([]const u8, iface.versions.len);
+    for (iface.versions, versions) |v, *slot| slot.* = try a.dupe(u8, v);
+    return .{ .soname = if (iface.soname) |n| try a.dupe(u8, n) else null, .symbols = symbols, .versions = versions };
+}
 
-    var symbols: std.ArrayList(Symbol) = .empty;
-    if (dynsym) |ds| {
-        const loaded = switch (try loadSymbols(a, src, h, ds)) {
-            .ok => |x| x,
-            .skip => |why| return skip(why),
-        };
-        const strings = loaded.strings;
-        const raw = loaded.raw;
-        const count = raw.len / sym_size;
-        var n: usize = 1;
-        while (n < count) : (n += 1) {
-            const e = raw[n * sym_size ..][0..sym_size];
-            const info = e[4];
-            const visibility = e[5] & 3;
-            if (u16At(e, 6) == shn_undef) continue;
-            if ((info >> 4) == stb_local) continue;
-            if (visibility != stv_default and visibility != stv_protected) continue;
-            const kind: Kind = switch (info & 0xf) {
-                stt_object => .object,
-                stt_func => .func,
-                stt_tls => .tls,
-                stt_ifunc => .ifunc,
-                else => continue,
-            };
-            const name = stringAt(strings, u32At(e, 0)) orelse return skip(".dynsym names a string outside .dynstr");
-            try symbols.append(a, .{ .name = name, .kind = kind, .size = u64At(e, 16) });
-        }
-    }
-
-    var versions: std.ArrayList([]const u8) = .empty;
-    if (verdef) |vd| {
-        const strings = (try loadStrings(a, src, table, shentsize, shnum, vd.link)) orelse
-            return skip(".gnu.version_d names no readable string table");
-        const raw = (try src.slice(a, vd.offset, vd.size, max_verdef_bytes)) orelse
-            return skip(".gnu.version_d lies outside the file");
-        const want: usize = @min(vd.info, max_verdefs);
-        var pos: usize = 0;
-        var seen: usize = 0;
-        while (seen < want) : (seen += 1) {
-            if (pos > raw.len or raw.len - pos < verdef_size) return skip(".gnu.version_d is truncated");
-            const flags = u16At(raw, pos + 2);
-            const cnt = u16At(raw, pos + 6);
-            const aux = u32At(raw, pos + 12);
-            const next = u32At(raw, pos + 16);
-            if ((flags & ver_flg_base) == 0 and cnt >= 1) {
-                const at = std.math.add(usize, pos, aux) catch return skip(".gnu.version_d is truncated");
-                if (at > raw.len or raw.len - at < verdaux_size) return skip(".gnu.version_d is truncated");
-                const name = stringAt(strings, u32At(raw, at)) orelse return skip(".gnu.version_d names a string outside .dynstr");
-                try versions.append(a, name);
-            }
-            if (next == 0) break;
-            pos = std.math.add(usize, pos, next) catch return skip(".gnu.version_d is truncated");
-        }
-    }
-    return .{ .ok = .{ .symbols = symbols.items, .versions = versions.items } };
+/// The interface of the ELF file held in `bytes`, or why it was skipped.
+pub fn interfaceOfBytes(a: Allocator, bytes: []const u8) Allocator.Error!Read {
+    const img = elfinfo.Image.parse(bytes) catch |err| return skip(refusal(err, bytes));
+    const found = img.interface(a) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| return skip(refusal(e, bytes)),
+    };
+    defer found.deinit(a);
+    return .{ .ok = try own(a, found) };
 }
 
 /// The interface of the file at `path`, or why it was skipped.
@@ -267,7 +85,9 @@ pub fn readInterface(a: Allocator, path: []const u8) Allocator.Error!Read {
     const f = pathwalk.openFile(path, true) catch return skip("cannot be opened");
     defer sys.close(f.fd);
     if (!f.stat.isReg()) return skip("not a regular file");
-    return parse(a, .{ .fd = f.fd, .size = @intCast(f.stat.size) });
+    const mapped = elfinfo.mapFile(std.heap.page_allocator, f.fd, std.math.maxInt(usize)) catch return skip("cannot be read");
+    defer mapped.deinit();
+    return interfaceOfBytes(a, mapped.bytes);
 }
 
 // ---- consumers ------------------------------------------------------------
@@ -285,14 +105,6 @@ pub const Consumer = struct {
 
 pub const ReadConsumer = union(enum) { ok: Consumer, skip: []const u8 };
 
-fn copyRelocation(machine: u16) ?u32 {
-    return switch (machine) {
-        em_x86_64 => r_x86_64_copy,
-        em_aarch64 => r_aarch64_copy,
-        else => null,
-    };
-}
-
 fn sortedKeys(a: Allocator, set: std.StringHashMapUnmanaged(void)) Allocator.Error![]const []const u8 {
     const out = try a.alloc([]const u8, set.count());
     var it = set.keyIterator();
@@ -302,58 +114,31 @@ fn sortedKeys(a: Allocator, set: std.StringHashMapUnmanaged(void)) Allocator.Err
     return out;
 }
 
-fn parseConsumer(a: Allocator, src: Source) Allocator.Error!ReadConsumer {
-    const h = switch (try openHeader(a, src)) {
-        .ok => |x| x,
-        .skip => |why| return .{ .skip = why },
-    };
-    var dynsym: ?Section = null;
-    var dynsym_index: u32 = 0;
-    var i: usize = 0;
-    while (i < h.shnum) : (i += 1) {
-        const sec = sectionAt(h.table, h.shentsize, i) orelse break;
-        if (sec.kind == sht_dynsym and dynsym == null) {
-            dynsym = sec;
-            dynsym_index = @intCast(i);
-        }
-    }
+fn consumerSkip(why_not: []const u8) ReadConsumer {
+    return .{ .skip = why_not };
+}
+
+/// The symbols the ELF file held in `bytes` imports and copies, or why it was
+/// skipped.
+pub fn consumerOfBytes(a: Allocator, bytes: []const u8) Allocator.Error!ReadConsumer {
+    const img = elfinfo.Image.parse(bytes) catch |err| return consumerSkip(refusal(err, bytes));
+    const table = img.dynamicSymbols() catch |err| return consumerSkip(refusal(err, bytes));
     // A file with no dynamic symbol table asks nothing of any library.
-    const ds = dynsym orelse return .{ .ok = .{ .imports = &.{}, .copied = &.{} } };
-    const loaded = switch (try loadSymbols(a, src, h, ds)) {
-        .ok => |x| x,
-        .skip => |why| return .{ .skip = why },
-    };
-    const raw = loaded.raw;
-    const count = raw.len / sym_size;
+    if (table.source == .none) return .{ .ok = .{ .imports = &.{}, .copied = &.{} } };
     var imports: std.StringHashMapUnmanaged(void) = .empty;
     var copied: std.StringHashMapUnmanaged(void) = .empty;
-    var n: usize = 1;
-    while (n < count) : (n += 1) {
-        const e = raw[n * sym_size ..][0..sym_size];
-        if (u16At(e, 6) != shn_undef or (e[4] >> 4) == stb_local) continue;
-        const name = stringAt(loaded.strings, u32At(e, 0)) orelse return .{ .skip = ".dynsym names a string outside .dynstr" };
-        if (name.len == 0) continue;
-        try imports.put(a, name, {});
+    var it = table.iterator();
+    while (it.next() catch |err| return consumerSkip(refusal(err, bytes))) |s| {
+        if (s.defined or s.binding == .local or s.name.len == 0) continue;
+        try imports.put(a, try a.dupe(u8, s.name), {});
     }
-    const copy_type = copyRelocation(h.machine) orelse return .{ .skip = "the copy relocation type of this machine is not known" };
-    i = 0;
-    while (i < h.shnum) : (i += 1) {
-        const sec = sectionAt(h.table, h.shentsize, i) orelse break;
-        if (sec.kind != sht_rela or sec.link != dynsym_index) continue;
-        if (sec.entsize != 0 and sec.entsize != rela_size) return .{ .skip = "a relocation section has an entry size other than 24" };
-        const rel = (try src.slice(a, sec.offset, sec.size, max_reloc_bytes)) orelse
-            return .{ .skip = "a relocation section lies outside the file" };
-        var at: usize = 0;
-        while (rel.len - at >= rela_size) : (at += rela_size) {
-            const info = u64At(rel, at + 8);
-            if (@as(u32, @truncate(info)) != copy_type) continue;
-            const sym_at: u64 = info >> 32;
-            if (sym_at == 0 or sym_at >= count) return .{ .skip = "a copy relocation names a symbol outside .dynsym" };
-            const e = raw[@as(usize, @intCast(sym_at)) * sym_size ..][0..sym_size];
-            const name = stringAt(loaded.strings, u32At(e, 0)) orelse return .{ .skip = ".dynsym names a string outside .dynstr" };
-            try copied.put(a, name, {});
-            try imports.put(a, name, {});
-        }
+    if (elfinfo.copyRelocationType(img.machine) == null) return consumerSkip("the copy relocation type of this machine is not known");
+    var relocs = img.copyRelocations() catch |err| return consumerSkip(refusal(err, bytes));
+    while (relocs.next() catch |err| return consumerSkip(refusal(err, bytes))) |r| {
+        if (r.symbol_index == 0) return consumerSkip("a copy relocation names a symbol outside .dynsym");
+        const name = try a.dupe(u8, r.name);
+        try copied.put(a, name, {});
+        try imports.put(a, name, {});
     }
     return .{ .ok = .{ .imports = try sortedKeys(a, imports), .copied = try sortedKeys(a, copied) } };
 }
@@ -363,7 +148,9 @@ pub fn readConsumer(a: Allocator, path: []const u8) Allocator.Error!ReadConsumer
     const f = pathwalk.openFile(path, true) catch return .{ .skip = "cannot be opened" };
     defer sys.close(f.fd);
     if (!f.stat.isReg()) return .{ .skip = "not a regular file" };
-    return parseConsumer(a, .{ .fd = f.fd, .size = @intCast(f.stat.size) });
+    const mapped = elfinfo.mapFile(std.heap.page_allocator, f.fd, std.math.maxInt(usize)) catch return .{ .skip = "cannot be read" };
+    defer mapped.deinit();
+    return consumerOfBytes(a, mapped.bytes);
 }
 
 /// `report` as it concerns `consumers`: a missing symbol counts only when
@@ -400,7 +187,7 @@ pub fn restrict(a: Allocator, report: Report, consumers: []const Consumer) Alloc
 
 // ---- comparison -----------------------------------------------------------
 
-pub const Resized = struct { name: []const u8, old: u64, new: u64 };
+pub const Resized = elfinfo.Resized;
 
 /// What one library of the current provider has that the library of the same
 /// SONAME in the new tree does not.
@@ -436,41 +223,14 @@ fn lessText(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.lessThan(u8, x, y);
 }
 
-fn lessResized(_: void, x: Resized, y: Resized) bool {
-    return std.mem.lessThan(u8, x.name, y.name);
-}
-
-fn hasName(list: []const []const u8, name: []const u8) bool {
-    for (list) |x| if (std.mem.eql(u8, x, name)) return true;
-    return false;
-}
-
 /// The differences between two interfaces of one SONAME.
 pub fn diff(a: Allocator, name: []const u8, old: Interface, new: Interface) Allocator.Error!Finding {
-    var defined: std.StringHashMapUnmanaged(Symbol) = .empty;
-    for (new.symbols) |s| try defined.put(a, s.name, s);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var missing: std.ArrayList([]const u8) = .empty;
-    var resized: std.ArrayList(Resized) = .empty;
-    for (old.symbols) |s| {
-        if ((try seen.fetchPut(a, s.name, {})) != null) continue;
-        const now = defined.get(s.name) orelse {
-            try missing.append(a, s.name);
-            continue;
-        };
-        if ((s.kind == .object or s.kind == .tls) and now.size != s.size)
-            try resized.append(a, .{ .name = s.name, .old = s.size, .new = now.size });
-    }
-    var lost: std.ArrayList([]const u8) = .empty;
-    for (old.versions) |v| if (!hasName(new.versions, v) and !hasName(lost.items, v)) try lost.append(a, v);
-    std.mem.sort([]const u8, missing.items, {}, lessText);
-    std.mem.sort(Resized, resized.items, {}, lessResized);
-    std.mem.sort([]const u8, lost.items, {}, lessText);
+    const d = try elfinfo.diff(a, old, new);
     return .{
         .soname = name,
-        .missing_symbols = missing.items,
-        .resized_objects = resized.items,
-        .missing_versions = lost.items,
+        .missing_symbols = d.missing_symbols,
+        .resized_objects = d.resized_objects,
+        .missing_versions = d.missing_versions,
     };
 }
 
@@ -661,37 +421,94 @@ const global_ifunc: u8 = 0x1a;
 const weak_func: u8 = 0x22;
 const local_func: u8 = 0x02;
 
-fn put(a: Allocator, out: *std.ArrayList(u8), comptime T: type, v: T) !void {
-    var b: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &b, v, .little);
-    try out.appendSlice(a, &b);
-}
+const em_mips = 8;
+const r_x86_64_copy = 5;
+const r_aarch64_copy = 1024;
+const r_arm_copy = 20;
+const r_386_copy = 5;
+const r_ppc_copy = 19;
 
-fn putSection(a: Allocator, out: *std.ArrayList(u8), kind: u32, offset: u64, size: u64, link: u32, info: u32, entsize: u64) !void {
-    try put(a, out, u32, 0);
-    try put(a, out, u32, kind);
-    try put(a, out, u64, 0);
-    try put(a, out, u64, 0);
-    try put(a, out, u64, offset);
-    try put(a, out, u64, size);
-    try put(a, out, u32, link);
-    try put(a, out, u32, info);
-    try put(a, out, u64, 8);
-    try put(a, out, u64, entsize);
-}
-
-// A shared object with a header, .dynstr, .dynsym, .gnu.version_d and a
-// section header table, and no program headers.
-fn fixture(a: Allocator, syms: []const Spec, versions: []const []const u8) ![]u8 {
-    return fixtureFull(a, syms, versions, em_x86_64, &.{});
-}
+const verdef_size = 20;
+const verdaux_size = 8;
+const shdr_min = 64;
+const sym_size = 24;
 
 /// One relocation of a fixture: the .dynsym index of its symbol and its type.
 const Reloc = struct { sym: u32, kind: u32 };
 
-// The same, for `machine`, with a .rela.dyn that holds `relocs` when there
-// are any.
-fn fixtureFull(a: Allocator, syms: []const Spec, versions: []const []const u8, machine: u16, relocs: []const Reloc) ![]u8 {
+/// What a fixture holds besides its symbols and versions.
+const Opts = struct {
+    wide: bool = true,
+    endian: std.builtin.Endian = .little,
+    machine: u16 = elfinfo.em.x86_64,
+    relocs: []const Reloc = &.{},
+    /// A DT_HASH, whose chain count sizes the symbol table.
+    hash: bool = false,
+    /// The section header table; without it `.dynsym` is sized by the hash.
+    sections: bool = true,
+    /// DT_SYMTAB and DT_SYMENT.
+    symtab: bool = true,
+};
+
+const Writer = struct {
+    a: Allocator,
+    out: std.ArrayList(u8) = .empty,
+    wide: bool,
+    endian: std.builtin.Endian,
+
+    fn int(self: *Writer, comptime T: type, v: T) !void {
+        var b: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &b, v, self.endian);
+        try self.out.appendSlice(self.a, &b);
+    }
+
+    fn word(self: *Writer, v: u64) !void {
+        if (self.wide) try self.int(u64, v) else try self.int(u32, @intCast(v));
+    }
+
+    fn padTo(self: *Writer, off: usize) !void {
+        try self.out.appendNTimes(self.a, 0, off - self.out.items.len);
+    }
+
+    fn section(self: *Writer, kind: u32, offset: u64, size: u64, link: u32, info: u32, entsize: u64) !void {
+        try self.int(u32, 0);
+        try self.int(u32, kind);
+        try self.word(0);
+        try self.word(0);
+        try self.word(offset);
+        try self.word(size);
+        try self.int(u32, link);
+        try self.int(u32, info);
+        try self.word(8);
+        try self.word(entsize);
+    }
+
+    fn program(self: *Writer, kind: u32, offset: u64, vaddr: u64, size: u64, align_to: u64) !void {
+        try self.int(u32, kind);
+        if (self.wide) try self.int(u32, 6);
+        try self.word(offset);
+        try self.word(vaddr);
+        try self.word(vaddr);
+        try self.word(size);
+        try self.word(size);
+        if (!self.wide) try self.int(u32, 6);
+        try self.word(align_to);
+    }
+};
+
+fn alignUp(n: usize) usize {
+    return (n + 7) / 8 * 8;
+}
+
+const load_base: usize = 0x400000;
+
+// A shared object a loader could map: one PT_LOAD over the whole file and a
+// PT_DYNAMIC with DT_STRTAB, DT_STRSZ, DT_SYMTAB, DT_SYMENT, DT_VERDEF,
+// DT_VERDEFNUM and, with relocations, DT_RELA, DT_RELASZ and DT_RELAENT. The
+// section header table (.dynstr, .dynsym, .gnu.version_d, and .rela.dyn with
+// relocations) follows the program headers, and .dynstr ends the file, so a
+// file cut anywhere lacks a table it needs.
+fn fixtureWith(a: Allocator, syms: []const Spec, versions: []const []const u8, o: Opts) ![]u8 {
     var strs: std.ArrayList(u8) = .empty;
     try strs.append(a, 0);
     const base_name = strs.items.len;
@@ -708,72 +525,172 @@ fn fixtureFull(a: Allocator, syms: []const Spec, versions: []const []const u8, m
         try strs.appendSlice(a, v);
         try strs.append(a, 0);
     }
-    var sym_bytes: std.ArrayList(u8) = .empty;
-    try sym_bytes.appendNTimes(a, 0, sym_size);
-    for (syms, name_offs.items) |s, off| {
-        try put(a, &sym_bytes, u32, off);
-        try put(a, &sym_bytes, u8, s.info);
-        try put(a, &sym_bytes, u8, s.other);
-        try put(a, &sym_bytes, u16, s.shndx);
-        try put(a, &sym_bytes, u64, 0);
-        try put(a, &sym_bytes, u64, s.size);
-    }
-    var ver_bytes: std.ArrayList(u8) = .empty;
-    const total = versions.len + 1;
-    for (0..total) |k| {
-        const name_off: u32 = if (k == 0) @intCast(base_name) else ver_offs.items[k - 1];
-        try put(a, &ver_bytes, u16, 1);
-        try put(a, &ver_bytes, u16, if (k == 0) ver_flg_base else 0);
-        try put(a, &ver_bytes, u16, @intCast(k + 1));
-        try put(a, &ver_bytes, u16, 1);
-        try put(a, &ver_bytes, u32, 0);
-        try put(a, &ver_bytes, u32, verdef_size);
-        try put(a, &ver_bytes, u32, if (k + 1 == total) 0 else verdef_size + verdaux_size);
-        try put(a, &ver_bytes, u32, name_off);
-        try put(a, &ver_bytes, u32, 0);
-    }
-    const str_off: u64 = ehdr_size;
-    const sym_off = str_off + strs.items.len;
-    const ver_off = sym_off + sym_bytes.items.len;
-    const rela_off = ver_off + ver_bytes.items.len;
-    const rela_len = relocs.len * rela_size;
-    const sh_off = rela_off + rela_len;
-    const shnum: u16 = if (relocs.len > 0) 5 else 4;
+    const wide = o.wide;
+    const ws: usize = if (wide) 8 else 4;
+    const eh: usize = if (wide) 64 else 52;
+    const ph: usize = if (wide) 56 else 32;
+    const sh: usize = if (wide) 64 else 40;
+    const symsz: usize = if (wide) 24 else 16;
+    const relsz: usize = if (wide) 24 else 12;
+    const shnum: usize = if (!o.sections) 0 else if (o.relocs.len > 0) 5 else 4;
+    const total_versions = versions.len + 1;
+    const nsyms = syms.len + 1;
+    const dyn_count: usize = 2 + (if (o.symtab) @as(usize, 2) else 0) + 2 + (if (o.hash) @as(usize, 1) else 0) + (if (o.relocs.len > 0) @as(usize, 3) else 0) + 1;
+    const sh_off = eh + 2 * ph;
+    const dyn_off = alignUp(sh_off + shnum * sh);
+    const dyn_len = dyn_count * 2 * ws;
+    const sym_off = alignUp(dyn_off + dyn_len);
+    const sym_len = nsyms * symsz;
+    const hash_off = alignUp(sym_off + sym_len);
+    const hash_len: usize = if (o.hash) 4 * (3 + nsyms) else 0;
+    const ver_off = alignUp(hash_off + hash_len);
+    const ver_len = total_versions * (verdef_size + verdaux_size);
+    const rela_off = alignUp(ver_off + ver_len);
+    const rela_len = o.relocs.len * relsz;
+    const str_off = alignUp(rela_off + rela_len);
+    const total = str_off + strs.items.len;
 
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "\x7fELF\x02\x01\x01");
-    try out.appendNTimes(a, 0, 9);
-    try put(a, &out, u16, 3);
-    try put(a, &out, u16, machine);
-    try put(a, &out, u32, 1);
-    try put(a, &out, u64, 0);
-    try put(a, &out, u64, 0);
-    try put(a, &out, u64, sh_off);
-    try put(a, &out, u32, 0);
-    try put(a, &out, u16, ehdr_size);
-    try put(a, &out, u16, 0);
-    try put(a, &out, u16, 0);
-    try put(a, &out, u16, shdr_min);
-    try put(a, &out, u16, shnum);
-    try put(a, &out, u16, 0);
-    try out.appendSlice(a, strs.items);
-    try out.appendSlice(a, sym_bytes.items);
-    try out.appendSlice(a, ver_bytes.items);
-    for (relocs) |r| {
-        try put(a, &out, u64, 0x1000);
-        try put(a, &out, u64, (@as(u64, r.sym) << 32) | r.kind);
-        try put(a, &out, u64, 0);
+    var w: Writer = .{ .a = a, .wide = wide, .endian = o.endian };
+    try w.out.appendSlice(a, "\x7fELF");
+    try w.out.append(a, if (wide) 2 else 1);
+    try w.out.append(a, if (o.endian == .little) 1 else 2);
+    try w.out.append(a, 1);
+    try w.out.appendNTimes(a, 0, 9);
+    try w.int(u16, 3);
+    try w.int(u16, o.machine);
+    try w.int(u32, 1);
+    try w.word(0);
+    try w.word(eh);
+    try w.word(if (o.sections) sh_off else 0);
+    try w.int(u32, 0);
+    try w.int(u16, @intCast(eh));
+    try w.int(u16, @intCast(ph));
+    try w.int(u16, 2);
+    try w.int(u16, @intCast(sh));
+    try w.int(u16, @intCast(shnum));
+    try w.int(u16, 0);
+    try w.program(1, 0, load_base, total, 0x1000);
+    try w.program(2, dyn_off, load_base + dyn_off, dyn_len, 8);
+    if (o.sections) {
+        try w.out.appendNTimes(a, 0, sh);
+        try w.section(elfinfo.sht.strtab, str_off, strs.items.len, 0, 0, 0);
+        try w.section(elfinfo.sht.dynsym, sym_off, sym_len, 1, 1, symsz);
+        try w.section(elfinfo.sht.gnu_verdef, ver_off, ver_len, 1, @intCast(total_versions), 0);
+        if (o.relocs.len > 0) try w.section(elfinfo.sht.rela, rela_off, rela_len, 2, 0, relsz);
     }
-    try out.appendNTimes(a, 0, shdr_min);
-    try putSection(a, &out, sht_strtab, str_off, strs.items.len, 0, 0, 0);
-    try putSection(a, &out, sht_dynsym, sym_off, sym_bytes.items.len, 1, 1, sym_size);
-    try putSection(a, &out, sht_verdef, ver_off, ver_bytes.items.len, 1, @intCast(total), 0);
-    if (relocs.len > 0) try putSection(a, &out, sht_rela, rela_off, rela_len, 2, 0, rela_size);
-    return out.items;
+    try w.padTo(dyn_off);
+    const dt = elfinfo.dt;
+    try w.word(dt.strtab);
+    try w.word(load_base + str_off);
+    try w.word(dt.strsz);
+    try w.word(strs.items.len);
+    if (o.symtab) {
+        try w.word(dt.symtab);
+        try w.word(load_base + sym_off);
+        try w.word(dt.syment);
+        try w.word(symsz);
+    }
+    if (o.hash) {
+        try w.word(dt.hash);
+        try w.word(load_base + hash_off);
+    }
+    try w.word(dt.verdef);
+    try w.word(load_base + ver_off);
+    try w.word(dt.verdefnum);
+    try w.word(total_versions);
+    if (o.relocs.len > 0) {
+        try w.word(dt.rela);
+        try w.word(load_base + rela_off);
+        try w.word(dt.relasz);
+        try w.word(rela_len);
+        try w.word(dt.relaent);
+        try w.word(relsz);
+    }
+    try w.word(dt.end);
+    try w.word(0);
+    try w.padTo(sym_off);
+    try w.out.appendNTimes(a, 0, symsz);
+    for (syms, name_offs.items) |s, off| {
+        try w.int(u32, off);
+        if (wide) {
+            try w.int(u8, s.info);
+            try w.int(u8, s.other);
+            try w.int(u16, s.shndx);
+            try w.int(u64, 0);
+            try w.int(u64, s.size);
+        } else {
+            try w.int(u32, 0);
+            try w.int(u32, @intCast(s.size));
+            try w.int(u8, s.info);
+            try w.int(u8, s.other);
+            try w.int(u16, s.shndx);
+        }
+    }
+    try w.padTo(hash_off);
+    if (o.hash) {
+        try w.int(u32, 1);
+        try w.int(u32, @intCast(nsyms));
+        try w.int(u32, 0);
+        for (0..nsyms) |_| try w.int(u32, 0);
+    }
+    try w.padTo(ver_off);
+    for (0..total_versions) |k| {
+        const name_off: u32 = if (k == 0) @intCast(base_name) else ver_offs.items[k - 1];
+        try w.int(u16, 1);
+        try w.int(u16, if (k == 0) 1 else 0);
+        try w.int(u16, @intCast(k + 1));
+        try w.int(u16, 1);
+        try w.int(u32, 0);
+        try w.int(u32, verdef_size);
+        try w.int(u32, if (k + 1 == total_versions) 0 else verdef_size + verdaux_size);
+        try w.int(u32, name_off);
+        try w.int(u32, 0);
+    }
+    try w.padTo(rela_off);
+    for (o.relocs) |r| {
+        if (wide) {
+            try w.int(u64, 0x1000);
+            try w.int(u64, (@as(u64, r.sym) << 32) | r.kind);
+            try w.int(u64, 0);
+        } else {
+            try w.int(u32, 0x1000);
+            try w.int(u32, (r.sym << 8) | r.kind);
+            try w.int(u32, 0);
+        }
+    }
+    try w.padTo(str_off);
+    try w.out.appendSlice(a, strs.items);
+    return w.out.items;
 }
 
-fn parseBytes(a: Allocator, bytes: []const u8) !Read {
-    return parse(a, .{ .bytes = bytes, .size = bytes.len });
+fn fixture(a: Allocator, syms: []const Spec, versions: []const []const u8) ![]u8 {
+    return fixtureWith(a, syms, versions, .{});
+}
+
+fn u16At(buf: []const u8, off: usize) u16 {
+    return std.mem.readInt(u16, buf[off..][0..2], .little);
+}
+
+fn u32At(buf: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, buf[off..][0..4], .little);
+}
+
+fn u64At(buf: []const u8, off: usize) u64 {
+    return std.mem.readInt(u64, buf[off..][0..8], .little);
+}
+
+/// The offset of the value of dynamic entry `tag` in an ELF64 little-endian
+/// fixture.
+fn dynValueAt(bytes: []const u8, tag: u64) usize {
+    var at: usize = @intCast(u64At(bytes, 64 + 56 + 8));
+    while (u64At(bytes, at) != elfinfo.dt.end) : (at += 16) {
+        if (u64At(bytes, at) == tag) return at + 8;
+    }
+    unreachable;
+}
+
+fn interfaceBytes(a: Allocator, bytes: []const u8) !Read {
+    return interfaceOfBytes(a, bytes);
 }
 
 fn isSkip(r: Read) bool {
@@ -783,34 +700,47 @@ fn isSkip(r: Read) bool {
     };
 }
 
-fn hasSymbol(i: Interface, name: []const u8, kind: Kind, size: u64) bool {
+fn skipText(r: Read) []const u8 {
+    return switch (r) {
+        .skip => |t| t,
+        .ok => "",
+    };
+}
+
+fn hasName(list: []const []const u8, name: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+    return false;
+}
+
+fn hasSymbol(i: Interface, name: []const u8, kind: elfinfo.ExportKind, size: u64) bool {
     for (i.symbols) |s| if (std.mem.eql(u8, s.name, name) and s.kind == kind and s.size == size) return true;
     return false;
 }
 
-test "parse reads the defined non-local symbols and the version definitions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const bytes = try fixture(a, &.{
-        .{ .name = "fn_a", .info = global_func },
-        .{ .name = "data_b", .info = global_object, .size = 16 },
-        .{ .name = "tls_c", .info = global_tls, .size = 8 },
-        .{ .name = "ifunc_d", .info = global_ifunc },
-        .{ .name = "weak_e", .info = weak_func },
-        .{ .name = "protected_f", .info = global_func, .other = 3 },
-        .{ .name = "local_g", .info = local_func },
-        .{ .name = "undefined_h", .info = global_func, .shndx = 0 },
-        .{ .name = "hidden_i", .info = global_func, .other = 2 },
-        .{ .name = "notype_j", .info = 0x10 },
-    }, &.{ "V_1", "V_2" });
-    const got = switch (try parseBytes(a, bytes)) {
+fn interfaceFrom(a: Allocator, bytes: []const u8) !Interface {
+    return switch (try interfaceBytes(a, bytes)) {
         .ok => |i| i,
-        .skip => |why| {
-            std.debug.print("skipped: {s}\n", .{why});
+        .skip => |text| {
+            std.debug.print("skipped: {s}\n", .{text});
             return error.TestUnexpectedResult;
         },
     };
+}
+
+const listing = [_]Spec{
+    .{ .name = "fn_a", .info = global_func },
+    .{ .name = "data_b", .info = global_object, .size = 16 },
+    .{ .name = "tls_c", .info = global_tls, .size = 8 },
+    .{ .name = "ifunc_d", .info = global_ifunc },
+    .{ .name = "weak_e", .info = weak_func },
+    .{ .name = "protected_f", .info = global_func, .other = 3 },
+    .{ .name = "local_g", .info = local_func },
+    .{ .name = "undefined_h", .info = global_func, .shndx = 0 },
+    .{ .name = "hidden_i", .info = global_func, .other = 2 },
+    .{ .name = "notype_j", .info = 0x10 },
+};
+
+fn expectListing(got: Interface) !void {
     try std.testing.expectEqual(@as(usize, 6), got.symbols.len);
     try std.testing.expect(hasSymbol(got, "fn_a", .func, 0));
     try std.testing.expect(hasSymbol(got, "data_b", .object, 16));
@@ -823,11 +753,20 @@ test "parse reads the defined non-local symbols and the version definitions" {
     try std.testing.expectEqualStrings("V_2", got.versions[1]);
 }
 
+test "the interface holds the defined non-local symbols and the version definitions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try fixture(a, &listing, &.{ "V_1", "V_2" });
+    try expectListing(try interfaceFrom(a, bytes));
+}
+
 test "diff names missing symbols, resized objects and missing versions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const old: Interface = .{
+        .soname = null,
         .symbols = &.{
             .{ .name = "keep", .kind = .func, .size = 0 },
             .{ .name = "gone", .kind = .func, .size = 0 },
@@ -839,6 +778,7 @@ test "diff names missing symbols, resized objects and missing versions" {
         .versions = &.{ "V_1", "V_2" },
     };
     const new: Interface = .{
+        .soname = null,
         .symbols = &.{
             .{ .name = "keep", .kind = .func, .size = 0 },
             .{ .name = "table", .kind = .object, .size = 16 },
@@ -873,19 +813,74 @@ test "joined lists ten names and counts the rest" {
     try std.testing.expectEqualStrings("a, b", try joined(a, names[0..2]));
 }
 
-test "a file that is not ELF64 little-endian is skipped with a note" {
+test "a file that is not ELF is skipped with a note" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expect(isSkip(try parseBytes(a, "")));
-    try std.testing.expect(isSkip(try parseBytes(a, "text\n")));
+    try std.testing.expectEqualStrings("not an ELF object", skipText(try interfaceBytes(a, "")));
+    try std.testing.expectEqualStrings("not an ELF object", skipText(try interfaceBytes(a, "text\n")));
+    try std.testing.expectEqualStrings("the ELF header is truncated", skipText(try interfaceBytes(a, "\x7fELF")));
     const good = try fixture(a, &.{.{ .name = "f", .info = global_func }}, &.{});
-    const wide_big = try a.dupe(u8, good);
-    wide_big[5] = 2;
-    try std.testing.expect(isSkip(try parseBytes(a, wide_big)));
-    const narrow = try a.dupe(u8, good);
-    narrow[4] = 1;
-    try std.testing.expect(isSkip(try parseBytes(a, narrow)));
+    const bad_class = try a.dupe(u8, good);
+    bad_class[4] = 3;
+    try std.testing.expect(isSkip(try interfaceBytes(a, bad_class)));
+    const bad_order = try a.dupe(u8, good);
+    bad_order[5] = 0;
+    try std.testing.expect(isSkip(try interfaceBytes(a, bad_order)));
+    const bad_version = try a.dupe(u8, good);
+    bad_version[6] = 2;
+    try std.testing.expect(isSkip(try interfaceBytes(a, bad_version)));
+}
+
+test "ELF32 and big-endian libraries are read and compared" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const combos = [_]Opts{
+        .{ .wide = false, .machine = elfinfo.em.x86 },
+        .{ .endian = .big, .machine = elfinfo.em.ppc64 },
+        .{ .wide = false, .endian = .big, .machine = elfinfo.em.ppc },
+    };
+    for (combos) |o| {
+        const bytes = try fixtureWith(a, &listing, &.{ "V_1", "V_2" }, o);
+        try expectListing(try interfaceFrom(a, bytes));
+        const old = try fixtureWith(a, &.{
+            .{ .name = "keep", .info = global_func },
+            .{ .name = "gone", .info = global_func },
+            .{ .name = "table", .info = global_object, .size = 8 },
+        }, &.{ "V_1", "V_2" }, o);
+        const new = try fixtureWith(a, &.{
+            .{ .name = "keep", .info = global_func },
+            .{ .name = "table", .info = global_object, .size = 16 },
+        }, &.{"V_1"}, .{});
+        const f = try diff(a, "libfix.so.1", try interfaceFrom(a, old), try interfaceFrom(a, new));
+        try std.testing.expectEqual(@as(usize, 1), f.missing_symbols.len);
+        try std.testing.expectEqualStrings("gone", f.missing_symbols[0]);
+        try std.testing.expectEqual(@as(usize, 1), f.resized_objects.len);
+        try std.testing.expectEqualStrings("table", f.resized_objects[0].name);
+        try std.testing.expectEqual(@as(u64, 8), f.resized_objects[0].old);
+        try std.testing.expectEqual(@as(u64, 16), f.resized_objects[0].new);
+        try std.testing.expectEqual(@as(usize, 1), f.missing_versions.len);
+        try std.testing.expectEqualStrings("V_2", f.missing_versions[0]);
+    }
+}
+
+test "a library without section headers is read through its dynamic section" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const combos = [_]Opts{
+        .{ .hash = true, .sections = false },
+        .{ .wide = false, .hash = true, .sections = false, .machine = elfinfo.em.x86 },
+        .{ .endian = .big, .hash = true, .sections = false, .machine = elfinfo.em.ppc64 },
+    };
+    for (combos) |o| {
+        const bytes = try fixtureWith(a, &listing, &.{ "V_1", "V_2" }, o);
+        try expectListing(try interfaceFrom(a, bytes));
+    }
+    // Nothing gives the length of the symbol table.
+    const sized_by_nothing = try fixtureWith(a, &listing, &.{ "V_1", "V_2" }, .{ .sections = false });
+    try std.testing.expect(isSkip(try interfaceBytes(a, sized_by_nothing)));
 }
 
 test "every prefix of a library parses or is skipped" {
@@ -898,10 +893,10 @@ test "every prefix of a library parses or is skipped" {
     }, &.{"V_1"});
     var n: usize = 0;
     while (n < bytes.len) : (n += 1) {
-        const got = try parseBytes(a, bytes[0..n]);
+        const got = try interfaceBytes(a, bytes[0..n]);
         try std.testing.expect(isSkip(got));
     }
-    try std.testing.expect(!isSkip(try parseBytes(a, bytes)));
+    try std.testing.expect(!isSkip(try interfaceBytes(a, bytes)));
 }
 
 test "a damaged field is skipped and never read out of range" {
@@ -914,7 +909,6 @@ test "a damaged field is skipped and never read out of range" {
     }, &.{ "V_1", "V_2" });
     const sh_off: usize = @intCast(u64At(bytes, 40));
     const dynsym_at = sh_off + 2 * shdr_min;
-    const verdef_at = sh_off + 3 * shdr_min;
     const Case = struct { at: usize, value: u64, width: u8 };
     const cases = [_]Case{
         .{ .at = 40, .value = 0xffff_ffff_ffff_fff0, .width = 8 },
@@ -928,9 +922,10 @@ test "a damaged field is skipped and never read out of range" {
         .{ .at = dynsym_at + 40, .value = 99, .width = 4 },
         .{ .at = dynsym_at + 40, .value = 0, .width = 4 },
         .{ .at = dynsym_at + 56, .value = 7, .width = 8 },
-        .{ .at = verdef_at + 24, .value = 0xffff_ffff_ffff_0000, .width = 8 },
-        .{ .at = verdef_at + 32, .value = 3, .width = 8 },
-        .{ .at = verdef_at + 40, .value = 99, .width = 4 },
+        // The version definitions are read through the dynamic section.
+        .{ .at = dynValueAt(bytes, elfinfo.dt.verdef), .value = 0xffff_ffff_ffff_0000, .width = 8 },
+        .{ .at = dynValueAt(bytes, elfinfo.dt.verdefnum), .value = 99999, .width = 8 },
+        .{ .at = dynValueAt(bytes, elfinfo.dt.strsz), .value = 3, .width = 8 },
     };
     for (cases) |c| {
         const copy = try a.dupe(u8, bytes);
@@ -939,7 +934,7 @@ test "a damaged field is skipped and never read out of range" {
             4 => std.mem.writeInt(u32, copy[c.at..][0..4], @intCast(c.value), .little),
             else => std.mem.writeInt(u64, copy[c.at..][0..8], c.value, .little),
         }
-        const got = try parseBytes(a, copy);
+        const got = try interfaceBytes(a, copy);
         try std.testing.expect(isSkip(got));
     }
 }
@@ -953,14 +948,14 @@ test "a symbol name outside .dynstr and a version chain that runs off the end ar
     const sym_off: usize = @intCast(u64At(bytes[sh_off + 2 * shdr_min ..], 24));
     const name_out = try a.dupe(u8, bytes);
     std.mem.writeInt(u32, name_out[sym_off + sym_size ..][0..4], 0x7fff_ffff, .little);
-    try std.testing.expect(isSkip(try parseBytes(a, name_out)));
+    try std.testing.expect(isSkip(try interfaceBytes(a, name_out)));
     const ver_off: usize = @intCast(u64At(bytes[sh_off + 3 * shdr_min ..], 24));
     const far = try a.dupe(u8, bytes);
     std.mem.writeInt(u32, far[ver_off + 16 ..][0..4], 0x7fff_ffff, .little);
-    try std.testing.expect(isSkip(try parseBytes(a, far)));
+    try std.testing.expect(isSkip(try interfaceBytes(a, far)));
     const aux_far = try a.dupe(u8, bytes);
     std.mem.writeInt(u32, aux_far[ver_off + verdef_size + verdaux_size + 12 ..][0..4], 0x7fff_ffff, .little);
-    try std.testing.expect(isSkip(try parseBytes(a, aux_far)));
+    try std.testing.expect(isSkip(try interfaceBytes(a, aux_far)));
 }
 
 test "no byte of a library, set to 0x00 or 0xff, makes the parser read out of range" {
@@ -975,24 +970,20 @@ test "no byte of a library, set to 0x00 or 0xff, makes the parser read out of ra
     for (0..bytes.len) |at| {
         for ([_]u8{ 0x00, 0xff, 0x80 }) |value| {
             copy[at] = value;
-            _ = try parseBytes(a, copy);
+            _ = try interfaceBytes(a, copy);
         }
         copy[at] = bytes[at];
     }
 }
 
 fn consumerFrom(a: Allocator, bytes: []const u8) !Consumer {
-    return switch (try parseConsumerBytes(a, bytes)) {
+    return switch (try consumerOfBytes(a, bytes)) {
         .ok => |c| c,
-        .skip => |why| {
-            std.debug.print("skipped: {s}\n", .{why});
+        .skip => |text| {
+            std.debug.print("skipped: {s}\n", .{text});
             return error.TestUnexpectedResult;
         },
     };
-}
-
-fn parseConsumerBytes(a: Allocator, bytes: []const u8) !ReadConsumer {
-    return parseConsumer(a, .{ .bytes = bytes, .size = bytes.len });
 }
 
 fn isConsumerSkip(r: ReadConsumer) bool {
@@ -1014,10 +1005,10 @@ test "readConsumer lists the undefined symbols and the symbols a copy relocation
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const bytes = try fixtureFull(a, &consumer_syms, &.{}, em_x86_64, &.{
+    const bytes = try fixtureWith(a, &consumer_syms, &.{}, .{ .relocs = &.{
         .{ .sym = 3, .kind = r_x86_64_copy },
         .{ .sym = 1, .kind = 7 },
-    });
+    } });
     const c = try consumerFrom(a, bytes);
     try std.testing.expectEqual(@as(usize, 3), c.imports.len);
     try std.testing.expect(hasName(c.imports, "func_in"));
@@ -1029,26 +1020,48 @@ test "readConsumer lists the undefined symbols and the symbols a copy relocation
     try std.testing.expectEqualStrings("table", c.copied[0]);
 }
 
+test "ELF32 and big-endian consumers are read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const combos = [_]Opts{
+        .{ .wide = false, .machine = elfinfo.em.x86, .relocs = &.{ .{ .sym = 3, .kind = r_386_copy }, .{ .sym = 1, .kind = 7 } } },
+        .{ .endian = .big, .relocs = &.{ .{ .sym = 3, .kind = r_x86_64_copy }, .{ .sym = 1, .kind = 7 } } },
+        .{ .wide = false, .endian = .big, .machine = elfinfo.em.ppc, .relocs = &.{ .{ .sym = 3, .kind = r_ppc_copy }, .{ .sym = 1, .kind = 7 } } },
+    };
+    for (combos) |o| {
+        const c = try consumerFrom(a, try fixtureWith(a, &consumer_syms, &.{}, o));
+        try std.testing.expectEqual(@as(usize, 3), c.imports.len);
+        try std.testing.expect(hasName(c.imports, "func_in"));
+        try std.testing.expectEqual(@as(usize, 1), c.copied.len);
+        try std.testing.expectEqualStrings("table", c.copied[0]);
+    }
+}
+
 test "the copy relocation type depends on the machine" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const arm = try fixtureFull(a, &consumer_syms, &.{}, em_aarch64, &.{
+    const arm64 = try fixtureWith(a, &consumer_syms, &.{}, .{ .machine = elfinfo.em.aarch64, .relocs = &.{
         .{ .sym = 3, .kind = r_aarch64_copy },
         .{ .sym = 1, .kind = r_x86_64_copy },
-    });
-    const c = try consumerFrom(a, arm);
+    } });
+    const c = try consumerFrom(a, arm64);
     try std.testing.expectEqual(@as(usize, 1), c.copied.len);
     try std.testing.expectEqualStrings("table", c.copied[0]);
-    const other = try fixtureFull(a, &consumer_syms, &.{}, 40, &.{});
-    try std.testing.expect(isConsumerSkip(try parseConsumerBytes(a, other)));
+    const arm32 = try fixtureWith(a, &consumer_syms, &.{}, .{ .wide = false, .machine = elfinfo.em.arm, .relocs = &.{.{ .sym = 3, .kind = r_arm_copy }} });
+    const arm = try consumerFrom(a, arm32);
+    try std.testing.expectEqual(@as(usize, 1), arm.copied.len);
+    try std.testing.expectEqualStrings("table", arm.copied[0]);
+    const other = try fixtureWith(a, &consumer_syms, &.{}, .{ .machine = em_mips });
+    try std.testing.expect(isConsumerSkip(try consumerOfBytes(a, other)));
 }
 
 test "a file with no dynamic symbol table asks nothing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const bytes = try a.dupe(u8, try fixture(a, &.{}, &.{}));
+    const bytes = try a.dupe(u8, try fixtureWith(a, &.{}, &.{}, .{ .symtab = false }));
     const sh_off: usize = @intCast(u64At(bytes, 40));
     std.mem.writeInt(u32, bytes[sh_off + 2 * shdr_min + 4 ..][0..4], 0, .little);
     const c = try consumerFrom(a, bytes);
@@ -1060,9 +1073,9 @@ test "every prefix of a consumer is read or skipped" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const bytes = try fixtureFull(a, &consumer_syms, &.{}, em_x86_64, &.{.{ .sym = 3, .kind = r_x86_64_copy }});
+    const bytes = try fixtureWith(a, &consumer_syms, &.{}, .{ .relocs = &.{.{ .sym = 3, .kind = r_x86_64_copy }} });
     var n: usize = 0;
-    while (n < bytes.len) : (n += 1) try std.testing.expect(isConsumerSkip(try parseConsumerBytes(a, bytes[0..n])));
+    while (n < bytes.len) : (n += 1) try std.testing.expect(isConsumerSkip(try consumerOfBytes(a, bytes[0..n])));
     _ = try consumerFrom(a, bytes);
 }
 
@@ -1070,29 +1083,29 @@ test "a damaged relocation section is skipped and never read out of range" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const bytes = try fixtureFull(a, &consumer_syms, &.{}, em_x86_64, &.{.{ .sym = 3, .kind = r_x86_64_copy }});
+    const bytes = try fixtureWith(a, &consumer_syms, &.{}, .{ .relocs = &.{.{ .sym = 3, .kind = r_x86_64_copy }} });
     const sh_off: usize = @intCast(u64At(bytes, 40));
-    const rela_at = sh_off + 4 * shdr_min;
-    const rela_off: usize = @intCast(u64At(bytes[rela_at..], 24));
-    const Case = struct { at: usize, value: u64, width: u8 };
+    const rela_off: usize = @intCast(u64At(bytes[sh_off + 4 * shdr_min ..], 24));
+    const Case = struct { at: usize, value: u64 };
+    // The relocations are read through the dynamic section.
     const cases = [_]Case{
-        .{ .at = rela_at + 24, .value = 0xffff_ffff_ffff_0000, .width = 8 },
-        .{ .at = rela_at + 32, .value = 0xffff_ffff, .width = 8 },
-        .{ .at = rela_at + 32, .value = bytes.len, .width = 8 },
-        .{ .at = rela_at + 56, .value = 7, .width = 8 },
-        .{ .at = rela_off + 8, .value = (@as(u64, 99) << 32) | r_x86_64_copy, .width = 8 },
-        .{ .at = rela_off + 8, .value = @as(u64, r_x86_64_copy), .width = 8 },
+        .{ .at = dynValueAt(bytes, elfinfo.dt.rela), .value = 0xffff_ffff_ffff_0000 },
+        .{ .at = dynValueAt(bytes, elfinfo.dt.relasz), .value = 0xffff_ffff },
+        .{ .at = dynValueAt(bytes, elfinfo.dt.relasz), .value = bytes.len },
+        .{ .at = dynValueAt(bytes, elfinfo.dt.relaent), .value = 7 },
+        .{ .at = rela_off + 8, .value = (@as(u64, 99) << 32) | r_x86_64_copy },
+        .{ .at = rela_off + 8, .value = @as(u64, r_x86_64_copy) },
     };
     for (cases) |c| {
         const copy = try a.dupe(u8, bytes);
         std.mem.writeInt(u64, copy[c.at..][0..8], c.value, .little);
-        try std.testing.expect(isConsumerSkip(try parseConsumerBytes(a, copy)));
+        try std.testing.expect(isConsumerSkip(try consumerOfBytes(a, copy)));
     }
     const copy = try a.dupe(u8, bytes);
     for (0..bytes.len) |at| {
         for ([_]u8{ 0x00, 0xff, 0x80 }) |value| {
             copy[at] = value;
-            _ = try parseConsumerBytes(a, copy);
+            _ = try consumerOfBytes(a, copy);
         }
         copy[at] = bytes[at];
     }

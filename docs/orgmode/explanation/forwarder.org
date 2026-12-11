@@ -73,7 +73,8 @@ The path carries the mechanism, so anything that did not go through it keeps its
 
 ** What the interface check covers and what it does not
 
-The check reads =.dynsym=, =.dynstr= and =.gnu.version_d= of ELF64 little-endian files, with no external tool.
+The check reads the dynamic symbols, their string table and the version definitions of ELF32 and ELF64 files of either byte order, with no external tool.
+It follows the dynamic section, as the loader does, and falls back to the matching section header only for a table whose dynamic tag is absent, so a library whose section headers are stripped reads the same as one that has them.
 It refuses a switch when the new library
 
 - lacks a symbol the current one exports (defined, global or weak, function, data object, thread-local or indirect function, default or protected visibility);
@@ -89,7 +90,7 @@ It does not check:
 - that the tree runs on the CPU in use.
 
 =abidiff= from libabigail, run on the two libraries with debug information, covers types and layouts, and it is a manual step: the debug information of a production build is often stripped, and the report needs a reader.
-A file that is not ELF64 little-endian, or whose tables point outside the file, is reported as skipped and does not stop the switch.
+A file that is not ELF, or whose tables point outside the file, is reported as skipped and does not stop the switch.
 =--allow-abi-change= accepts the differences it found and records them.
 
 A give back adds one more check, on the libraries themselves: the base stack has to hold new library files before a give back makes sense.
