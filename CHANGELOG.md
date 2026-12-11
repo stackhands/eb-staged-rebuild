@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.3.0 (2026-12-11)
+
+### Features
+
+- The interface check of `forward` and `run`, and `abi`, read 32-bit and big-endian libraries and libraries without section headers.
+
+
 ## 3.2.1 (2026-12-10)
 
 ### Fixes
