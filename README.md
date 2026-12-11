@@ -81,6 +81,7 @@ MIT, see [LICENSE](LICENSE). Author: Rohit Goswami &lt;rgoswami@ieee.org&gt;.
 The [stackhands lesson](https://supersurf.rgoswami.me/stackhands/) runs `eb-staged-rebuild` on a production cluster. Each step shows the command, the output it printed, and the EasyBuild, EESSI and Slurm commands that do the same job by hand. Its [reference page](https://supersurf.rgoswami.me/stackhands/reference.html) maps every command to an episode.
 
 - [Live rebuilds, durable logs and provenance](https://supersurf.rgoswami.me/stackhands/05-safe-rebuilds-logs-and-provenance.html)
+- [Fix a base module locally, then give it back](https://supersurf.rgoswami.me/stackhands/11-fix-a-base-module-and-give-it-back.html)
 
 <!-- stackhands:begin -->
 ## Part of stackhands
