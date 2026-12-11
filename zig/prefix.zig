@@ -84,6 +84,18 @@ fn readlinkExact(a: Allocator, path: []const u8) ![]u8 {
     return a.dupe(u8, buf[0..n]);
 }
 
+test "a generation prefix in a compiler or linker flag becomes the stable prefix" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+    const old = "/tmp/ex/state/generations/run1";
+    const text = "Libs: -L/tmp/ex/state/generations/run1/software/demo/1/lib -ldemo\nCflags: -I/tmp/ex/state/generations/run1/software/demo/1/include\n";
+    const replaced = try replacePrefix(a, text, old, "/tmp/ex", &why);
+    try std.testing.expectEqualStrings("Libs: -L/tmp/ex/software/demo/1/lib -ldemo\nCflags: -I/tmp/ex/software/demo/1/include\n", replaced.bytes);
+    try std.testing.expectEqual(@as(usize, 2), replaced.count);
+}
+
 test "a generation prefix becomes the stable prefix, and a tight binary is refused" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
