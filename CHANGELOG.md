@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.2.1 (2026-12-10)
+
+### Fixes
+
+- Relocation pads a path with slashes from zig-common, and a padded path stays valid when a tool collapses repeated slashes.
+
+
 ## 3.2.0 (2026-12-11)
 
 ### Features
