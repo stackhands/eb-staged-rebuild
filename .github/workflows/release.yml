@@ -46,6 +46,7 @@ jobs:
           zig build -Drelease=true -Dcommit="${GITHUB_SHA::7}" -Dtarget=${{ matrix.arch }}-linux-musl --prefix out
           ! grep -aq EB_STAGED_REBUILD_ACL_MODEL out/bin/eb-staged-rebuild
           ! grep -aq EB_STAGED_REBUILD_FAIL_AT out/bin/eb-staged-rebuild
+          ! grep -aq EB_STAGED_REBUILD_PAUSE_AT out/bin/eb-staged-rebuild
           ! grep -aq EB_STAGED_REBUILD_NOW out/bin/eb-staged-rebuild
           ! zig build -Dtest-ops -Drelease=true
           zon=$(sed -nE 's/^ *\.version = "([^"]+)".*/\1/p' build.zig.zon)
@@ -80,8 +81,8 @@ jobs:
       - run: shellcheck -S warning tests/golden_cli.sh tests/build_version.sh
       - name: the release binary against the golden files
         run: TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" bash tests/golden_cli.sh
-      - name: a run and a rollback killed at every step, then resumed
-        run: TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" python tests/crash_matrix.py
+      - name: a run and a rollback killed at every step, then resumed, against the test artifact
+        run: TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python tests/crash_matrix.py
       - name: a run signalled while its build command runs
         run: TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" python tests/signal_harness.py
       - name: publication access metadata

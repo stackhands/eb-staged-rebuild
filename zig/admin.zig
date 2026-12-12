@@ -266,7 +266,10 @@ pub fn eqlStr(v: ?Py, s: []const u8) bool {
 }
 
 /// Pause before a step the tests name in EB_STAGED_REBUILD_PAUSE_AT, as
-/// the Python fault injector does.
+/// the Python fault injector does. Only a replaceable build (the
+/// -Dtest-ops artifact) installs it: an installed tool that paused where
+/// its environment said would hold the state root's lock for whoever set
+/// the variable.
 const PauseCtx = struct { env: probe.Env };
 
 fn reachStep(ctx: ?*anyopaque, step: []const u8) void {
@@ -304,10 +307,10 @@ pub const Ctx = struct {
     pause: PauseCtx,
     now_fn: *const fn () f64 = nowSeconds,
 
-    /// The fault hooks: pause at EB_STAGED_REBUILD_PAUSE_AT and, in the
-    /// -Dtest-ops artifact only, fail at EB_STAGED_REBUILD_FAIL_AT.
+    /// The fault hooks, in the -Dtest-ops artifact only: pause at
+    /// EB_STAGED_REBUILD_PAUSE_AT and fail at EB_STAGED_REBUILD_FAIL_AT.
     pub fn faults(c: *Ctx) atomic.Faults {
-        return .{ .ctx = &c.pause, .reach_fn = reachStep, .fail_fn = if (atomic.replaceable) failStep else null };
+        return .{ .ctx = &c.pause, .reach_fn = if (atomic.replaceable) reachStep else null, .fail_fn = if (atomic.replaceable) failStep else null };
     }
 };
 
