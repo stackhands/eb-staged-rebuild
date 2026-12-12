@@ -13,7 +13,30 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  # A release is cut from reviewed history only: the tagged commit must be an
+  # ancestor of main. build needs this job and publish needs build, so a tag
+  # pushed on an unmerged commit by mistake builds and publishes nothing. A
+  # tag on a commit that edits this file can drop the check; the tag ruleset
+  # and the `release` environment of the publish job cover that case
+  # (RELEASING.md).
+  guard:
+    name: tagged commit is on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
+            exit 1
+          fi
+
   build:
+    needs: guard
     strategy:
       matrix:
         include:
