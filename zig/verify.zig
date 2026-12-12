@@ -545,20 +545,15 @@ const Stage = struct {
         const a = s.a;
         const euid = linux.geteuid();
         const live = admin.abspath(a, str(pyfmt.get(m, "live_software")));
-        var info: [2]fsx.Stat = undefined;
-        var acls: [2][]const Xattr = undefined;
+        var tops: [2]Top = undefined;
         for ([_][]const u8{ root, live }, 0..) |p, i| {
-            info[i] = fsx.statAt(fsx.cwd, p, false) catch |err| {
-                s.add(access_check, "{s}: cannot read access metadata of {s}: {s}", .{ install, p, strerror(err) });
-                return;
-            };
-            acls[i] = directoryAcls(a, p) catch |err| {
+            tops[i] = topAccess(a, p) catch |err| {
                 s.add(access_check, "{s}: cannot read access metadata of {s}: {s}", .{ install, p, strerror(err) });
                 return;
             };
         }
-        const mine = info[0];
-        const theirs = info[1];
+        const mine = tops[0].info;
+        const theirs = tops[1].info;
         if (euid != 0 and mine.uid != euid)
             s.add(access_check, "{s}: the staged tree belongs to uid {d}, not uid {d}, which publishes it", .{ install, mine.uid, euid });
         if (!s.prepare) {
@@ -573,7 +568,7 @@ const Stage = struct {
             } else if (mine.perm() & 0o7000 != theirs.perm() & 0o7000) {
                 s.add(access_check, "{s}: the staged tree has mode {o:0>4} and the live tree {o:0>4}; publishing would change the set-user-ID, set-group-ID or sticky bit", .{ install, mine.perm(), theirs.perm() });
             }
-            if (!sameXattrs(acls[0], acls[1]))
+            if (!sameXattrs(tops[0].acls, tops[1].acls))
                 s.add(access_check, "{s}: the staged tree's ACLs are not the live tree's", .{install});
         }
         for ([_][]const u8{ live, admin.abspath(a, str(pyfmt.get(m, "live_module"))) }) |target| {
@@ -720,6 +715,42 @@ fn sameXattrs(x: []const Xattr, y: []const Xattr) bool {
     if (x.len != y.len) return false;
     for (x, y) |p, q| if (!std.mem.eql(u8, p.name, q.name) or !std.mem.eql(u8, p.value, q.value)) return false;
     return true;
+}
+
+/// What the access comparison reads of a tree's top directory: its owner,
+/// group and mode, and its ACLs.
+pub const Top = struct { info: fsx.Stat, acls: []const Xattr };
+
+pub fn topAccess(a: Allocator, path: []const u8) sys.Error!Top {
+    return .{ .info = try fsx.statAt(fsx.cwd, path, false), .acls = try directoryAcls(a, path) };
+}
+
+const access_acl = "system.posix_acl_access";
+
+fn accessAcl(acls: []const Xattr) ?[]const u8 {
+    for (acls) |x| if (std.mem.eql(u8, x.name, access_acl)) return x.value;
+    return null;
+}
+
+/// Why publishing the tree with the top directory `staged` in place of the
+/// one with `live` would open the installation further, or null. Narrower
+/// than the comparison of `Stage.access`, which reports every difference:
+/// this is what a run refuses when no --prepare program states the access
+/// that the site intends, whether or not it verifies its stage.
+pub fn opens(a: Allocator, staged: Top, live: Top) ?[]const u8 {
+    const mine = staged.info;
+    const theirs = live.info;
+    const what: []const u8 = blk: {
+        if (mine.perm() & 0o077 & ~theirs.perm() != 0) break :blk "give group or others permissions that the live tree does not";
+        if (theirs.perm() & 0o2000 != 0 and mine.perm() & 0o2000 == 0) break :blk "drop the set-group-ID bit of the live tree";
+        if (mine.gid != theirs.gid) break :blk "change the group of the installation";
+        if (accessAcl(live.acls)) |acl| {
+            const same = if (accessAcl(staged.acls)) |other| std.mem.eql(u8, acl, other) else false;
+            if (!same) break :blk "replace the access ACL of the live tree";
+        }
+        return null;
+    };
+    return a.print("the staged tree has mode {o:0>4} and group {d}, the live tree mode {o:0>4} and group {d}; publishing would {s}", .{ mine.perm(), mine.gid, theirs.perm(), theirs.gid, what }) catch oom();
 }
 
 /// _entries and the per-entry checks of Stage.tree: depth first, names in
