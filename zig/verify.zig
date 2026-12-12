@@ -564,8 +564,15 @@ const Stage = struct {
         if (!s.prepare) {
             if (mine.uid != theirs.uid or mine.gid != theirs.gid)
                 s.add(access_check, "{s}: the staged tree is owned by {d}:{d}, the live tree by {d}:{d}", .{ install, mine.uid, mine.gid, theirs.uid, theirs.gid });
-            if (mine.perm() & 0o077 != theirs.perm() & 0o077)
+            // The comparison of the top directory covers 0o7077: the bits
+            // for group and others, and set-user-ID, set-group-ID and sticky.
+            // A restricted tree often carries set-group-ID, so that what is
+            // made in it keeps its group.
+            if (mine.perm() & 0o077 != theirs.perm() & 0o077) {
                 s.add(access_check, "{s}: the staged tree has mode {o:0>4} and the live tree {o:0>4}; publishing would change what group and others may do", .{ install, mine.perm(), theirs.perm() });
+            } else if (mine.perm() & 0o7000 != theirs.perm() & 0o7000) {
+                s.add(access_check, "{s}: the staged tree has mode {o:0>4} and the live tree {o:0>4}; publishing would change the set-user-ID, set-group-ID or sticky bit", .{ install, mine.perm(), theirs.perm() });
+            }
             if (!sameXattrs(acls[0], acls[1]))
                 s.add(access_check, "{s}: the staged tree's ACLs are not the live tree's", .{install});
         }

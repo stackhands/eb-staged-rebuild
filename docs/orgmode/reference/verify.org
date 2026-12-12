@@ -55,7 +55,7 @@ Without =LMOD_CMD= the check is skipped, and the report says so.
 *** access
 
 The new tree belongs to the user who publishes, unless that is root, and that user can write the directories that the exchange renames in and the module file is written to, and is not kept out of them by a sticky bit.
-Without =--prepare=, the new tree also has the owner, the group, the mode bits for group and others, and the ACLs of the live tree, and nothing in it is less readable by group or others than its top directory.
+Without =--prepare=, the new tree also has the owner, the group, the mode bits for group and others, the set-user-ID, set-group-ID and sticky bits, and the ACLs of the live tree, and nothing in it is less readable by group or others than its top directory.
 With =--prepare=, the program sets the access policy, and these comparisons are not made.
 
 *** Time limits

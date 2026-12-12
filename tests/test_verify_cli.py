@@ -11,6 +11,7 @@ LMOD_CMD is then tests/fake_lmod.py or a script.
 """
 
 import os
+import stat
 import unittest
 
 from tests.fake_eb import elf_bytes
@@ -301,6 +302,20 @@ class VerifyCliTests(unittest.TestCase):
         os.chmod(site.live, 0o700)
         done = site.run("--prepare", prepare, extra=extra)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_set_group_id_bit_that_publishing_would_drop(self):
+        site = self.site()
+        os.chmod(site.live, 0o2755)
+        if stat.S_IMODE(os.stat(site.live).st_mode) != 0o2755:
+            self.skipTest("this user cannot set the set-group-ID bit here")
+        done = site.run()
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual(
+            self.problems(site),
+            ["access: demo/1: the staged tree has mode 0755 and the live tree 2755; "
+             "publishing would change the set-user-ID, set-group-ID or sticky bit"],
+        )
+        self.assertEqual(site.payload(), "old\n")
 
     def test_a_parent_the_publisher_cannot_write(self):
         site = self.site()
