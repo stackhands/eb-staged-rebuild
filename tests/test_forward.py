@@ -106,6 +106,27 @@ class AdoptTests(ForwardCase):
         again = self.ok(self.rollback("f1"))
         self.assertIn("already rolled back", again.stdout)
 
+    def test_an_unfinished_forward_whose_journal_others_may_write_is_not_continued(self):
+        self.ok(self.forward(self.base, run_id="f1"))
+        path = os.path.join(self.state, "runs", "f1", "journal.json")
+        journal = self.journal("f1")
+        journal["state"] = "publishing"
+        write(path, json.dumps(journal, indent=2, sort_keys=True) + "\n")
+        os.chmod(path, 0o664)
+        self.refused(
+            self.forward(self.base),
+            f"journal {path} has mode 0664, which lets group or others write it; it is not read",
+        )
+        os.chmod(path, 0o644)
+        run_dir = os.path.dirname(path)
+        os.chmod(run_dir, 0o775)
+        self.refused(
+            self.forward(self.base),
+            f"run directory {run_dir} has mode 0775, which lets group or others write it; it is not read",
+        )
+        os.chmod(run_dir, 0o700)
+        self.assertEqual(self.journal("f1")["state"], "publishing")
+
     def test_same_target_says_so_and_changes_nothing(self):
         self.ok(self.forward(self.base, run_id="f1"))
         before = sorted(os.listdir(os.path.join(self.state, "runs")))

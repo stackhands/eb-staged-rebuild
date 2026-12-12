@@ -950,6 +950,22 @@ fn unfinished(c: *admin.Ctx, state_root: []const u8, live: []const u8) ?Py {
     return null;
 }
 
+/// The unfinished forward `listed`, read again as admin.loadRunJournal
+/// reads a journal: continuing it moves trees and runs the ledger command
+/// its journal records, so the journal and its run directory have to
+/// belong to the caller, with no write access for group or others, and the
+/// journal has to name its own directory. What is read has to be the
+/// unfinished forward of `live` still.
+fn ownUnfinished(c: *admin.Ctx, state_root: []const u8, listed: Py, live: []const u8) Py {
+    const id = text(pyfmt.get(listed, "run_id"));
+    const j = admin.loadRunJournal(c.a, state_root, id).journal;
+    const st = text(pyfmt.get(j, "state"));
+    const open = std.mem.eql(u8, st, "created") or std.mem.eql(u8, st, "publishing");
+    if (!admin.eqlStr(pyfmt.get(j, "kind"), "forward") or !open or !std.mem.eql(u8, text(pyfmt.get(entryOf(j), "live_software")), live))
+        refuse("the journal of run {s} is not the unfinished forward of {s}; check the journals under {s}/runs", .{ id, live, state_root });
+    return j;
+}
+
 // ---- standing check and run-path filter -------------------------------------
 
 /// One forwarder the state root records: the newest complete record for a
@@ -1513,7 +1529,8 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
     if (unfinished(c, state_root, live) == null) _ = inspect(c, o, state_root);
     const l = admin.lock(c, state_root, o.lock_timeout);
     defer admin.release(l);
-    if (unfinished(c, state_root, live)) |open| {
+    if (unfinished(c, state_root, live)) |listed| {
+        const open = ownUnfinished(c, state_root, listed, live);
         const same = std.mem.eql(u8, text(pyfmt.get(open, "new_target")), admin.abspath(a, o.to));
         if (!same) refuse("forward {s} of {s} is unfinished with another provider tree; run it again with --to {s}, or roll it back", .{ text(pyfmt.get(open, "run_id")), live, text(pyfmt.get(open, "new_target")) });
         const id = text(pyfmt.get(open, "run_id"));
