@@ -224,6 +224,28 @@ def _skip(case: unittest.TestCase, reason: str) -> None:
     case.skipTest(reason)
 
 
+def use_test_ops(case: unittest.TestCase) -> None:
+    """Make the -Dtest-ops artifact the binary under test until CASE ends.
+
+    Only that artifact has the pause hook (EB_STAGED_REBUILD_PAUSE_AT), so a
+    case that stops a command at a step runs it. Without TOOL_BIN_TEST_OPS
+    the case is skipped, or fails when EB_STAGED_REBUILD_REQUIRE_TESTS is 1.
+    """
+    tool = os.environ.get("TOOL_BIN_TEST_OPS")
+    if not tool:
+        _skip(case, "TOOL_BIN_TEST_OPS names no -Dtest-ops artifact, and only it pauses at a step")
+    previous = os.environ.get("TOOL_BIN")
+
+    def restore() -> None:
+        if previous is None:
+            os.environ.pop("TOOL_BIN", None)
+        else:
+            os.environ["TOOL_BIN"] = previous
+
+    os.environ["TOOL_BIN"] = tool
+    case.addCleanup(restore)
+
+
 def _ptrace_problem() -> str | None:
     libc = ctypes.CDLL(None, use_errno=True)
     read_fd, write_fd = os.pipe()

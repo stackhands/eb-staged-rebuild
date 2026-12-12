@@ -1,7 +1,8 @@
 """Kill a run at every step it reaches, resume it, and compare the outcome.
 
 For each fault step a run reaches (tests/golden/crash_matrix/steps.json), the
-program named by TOOL_BIN runs on a fresh copy of one fixture, is paused at
+-Dtest-ops artifact named by TOOL_BIN_TEST_OPS, the only build with the pause
+hook, runs on a fresh copy of one fixture, is paused at
 that step (EB_STAGED_REBUILD_PAUSE_AT), killed with SIGKILL, and resumed. It
 must leave the live tree, the module file and the journal state that
 tests/golden/crash_matrix/results.json records; a run must end either with
@@ -27,7 +28,7 @@ rollback --to over two runs is killed at every step it reaches, on one
 module, two modules and the fallback, and run again; it must end with
 each tree where it belongs.
 
-    TOOL_BIN=zig-out/bin/eb-staged-rebuild python3 tests/crash_matrix.py
+    TOOL_BIN_TEST_OPS=zig-out/bin/eb-staged-rebuild-test-ops python3 tests/crash_matrix.py
 """
 
 import json
@@ -710,9 +711,10 @@ def report(label, results, ok):
 
 
 def main():
-    if not os.environ.get("TOOL_BIN"):
-        print("set TOOL_BIN", file=sys.stderr)
+    if not os.environ.get("TOOL_BIN_TEST_OPS"):
+        print("set TOOL_BIN_TEST_OPS", file=sys.stderr)
         return 2
+    os.environ["TOOL_BIN"] = os.environ["TOOL_BIN_TEST_OPS"]
     failures = total = 0
     for fixture in (ONE, TWO, PREPARE, SEALED, VERIFY):
         f, t = run_matrix(fixture)

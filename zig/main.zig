@@ -303,7 +303,13 @@ fn needsIntervention(comptime f: []const u8, args: anytype) noreturn {
 pub fn loadJournal(a: Allocator, path: []const u8) Py {
     const f = pathwalk.openFile(path, true) catch |err| needsIntervention("journal cannot be read: {s}: {s}", .{ path, osError(a, err, path) });
     defer sys.close(f.fd);
-    const data = fsx.readAll(a, f.fd, 256 << 20) catch |err| needsIntervention("journal cannot be read: {s}: {s}", .{ path, osError(a, err, path) });
+    return loadJournalFd(a, f.fd, path);
+}
+
+/// loadJournal of the open journal `fd`; `path` is the name the messages
+/// give it. The caller closes `fd`.
+pub fn loadJournalFd(a: Allocator, fd: sys.fd_t, path: []const u8) Py {
+    const data = fsx.readAll(a, fd, 256 << 20) catch |err| needsIntervention("journal cannot be read: {s}: {s}", .{ path, osError(a, err, path) });
     if (!std.unicode.utf8ValidateSlice(data)) needsIntervention("journal cannot be read: {s}: not UTF-8 text", .{path});
     const parsed = json.parse(a, data) catch needsIntervention("journal cannot be read: {s}: not valid JSON", .{path});
     const j = json.toPy(a, parsed) catch needsIntervention("journal cannot be read: {s}: not valid JSON", .{path});
@@ -396,7 +402,7 @@ fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py
         const p = std.fs.path.join(a, &.{ runs, n, "journal.json" }) catch continue;
         const st = fsx.statAt(fsx.cwd, p, false) catch continue;
         if (!st.isReg()) continue;
-        const j = loadJournal(a, p);
+        const j = if (checked) admin.loadOwnJournal(a, p) else loadJournal(a, p);
         if (checked) admin.checkRunJournal(a, state_root, n, j);
         found.append(a, j) catch oom();
     }

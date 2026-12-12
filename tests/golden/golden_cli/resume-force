@@ -4,7 +4,7 @@ eb-staged-rebuild: resume v1 from built: publishing
 eb-staged-rebuild: verify: elf: demo/1/bin/demo: libgone.so.1 not found
 eb-staged-rebuild: verify: references: demo/1/lib/libt.so: symbolic link to /tmp/eb-abcd1234/libt.so, under /tmp
 eb-staged-rebuild: verify: references: demo/1/share/demo.pc: names @SITE@/build/demo/1, in the build directory @SITE@/build
-eb-staged-rebuild: verify: access: demo/1: the staged tree has mode 0755 and the live tree 0750; publishing would change what group and others may do
+eb-staged-rebuild: verify: access: demo/1: the staged tree has mode 0700 and the live tree 0750; publishing would change what group and others may do
 eb-staged-rebuild: verify v1: fail (elf 1, references 2, modules skipped (LMOD_CMD is not set), access 1); 2 ELF object(s); report @SITE@/state/runs/v1/verify.json
 eb-staged-rebuild: verify failed; publishing run v1 anyway (--force)
 eb-staged-rebuild: swapped all/demo/1.lua (renameat2-exchange)

@@ -3,7 +3,9 @@
 Each case stages demo/1 with tests/fake_eb.py, whose FAKE_EB_EXTRA adds ELF
 objects, text files, links and modes to the installation, then runs
 ``run --verify``, ``verify`` and ``resume`` on it; a few run without
-``--verify``, which publishes without the gate. Runs the program TOOL_BIN
+``--verify``, which publishes without the gate. The last cases are the
+refusal of a stage more open than the live tree, which needs no
+``--verify``. Runs the program TOOL_BIN
 names. LMOD_CMD and the EESSI variables are unset unless a case sets them;
 LMOD_CMD is then tests/fake_lmod.py or a script.
 
@@ -11,6 +13,8 @@ LMOD_CMD is then tests/fake_lmod.py or a script.
 """
 
 import os
+import stat
+import sys
 import unittest
 
 from tests.fake_eb import elf_bytes
@@ -302,6 +306,20 @@ class VerifyCliTests(unittest.TestCase):
         done = site.run("--prepare", prepare, extra=extra)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def test_a_set_group_id_bit_that_publishing_would_drop(self):
+        site = self.site()
+        os.chmod(site.live, 0o2755)
+        if stat.S_IMODE(os.stat(site.live).st_mode) != 0o2755:
+            self.skipTest("this user cannot set the set-group-ID bit here")
+        done = site.run()
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual(
+            self.problems(site),
+            ["access: demo/1: the staged tree has mode 0755 and the live tree 2755; "
+             "publishing would change the set-user-ID, set-group-ID or sticky bit"],
+        )
+        self.assertEqual(site.payload(), "old\n")
+
     def test_a_parent_the_publisher_cannot_write(self):
         site = self.site()
         if os.geteuid() == 0:
@@ -345,6 +363,99 @@ class VerifyCliTests(unittest.TestCase):
         refused = site.cli("verify", "--state-root", site.state, record)
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
         self.assertIn(f"run {record} is a retire record; it has no stage to verify", refused.stderr)
+
+
+class OpenerAccessTests(unittest.TestCase):
+    """Without --prepare, a stage more open than the live tree is not published."""
+
+    def setUp(self):
+        self.previous_umask = os.umask(0o022)
+
+    def tearDown(self):
+        os.umask(self.previous_umask)
+
+    def site(self):
+        return make_site(self, "opener-access-")
+
+    def refused(self, site, done, what):
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("refusing to publish all/demo/1.lua: the staged tree has mode ", done.stdout + done.stderr)
+        self.assertIn(f"; publishing would {what}. ", done.stdout + done.stderr)
+        self.assertEqual(site.payload(), "old\n")
+        self.assertEqual(site.journal()["state"], "built")
+
+    def test_a_stage_that_others_may_read_over_a_group_only_tree(self):
+        site = self.site()
+        os.chmod(site.live, 0o750)
+        gid = os.stat(site.live).st_gid
+        done = site.run(verify=False)
+        self.refused(site, done, "give group or others permissions that the live tree does not")
+        self.assertIn(
+            f"the staged tree has mode 0755 and group {gid}, the live tree mode 0750 and group {gid}; ",
+            done.stdout + done.stderr,
+        )
+        self.assertEqual(stat.S_IMODE(os.stat(site.live).st_mode), 0o750)
+
+    def test_force_does_not_publish_it(self):
+        site = self.site()
+        os.chmod(site.live, 0o750)
+        done = site.run()
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("verify failed; the live directory was not swapped", done.stdout + done.stderr)
+        again = site.cli("resume", "--state-root", site.state, "--force", "r1")
+        self.refused(site, again, "give group or others permissions that the live tree does not")
+
+    def test_a_stage_without_the_set_group_id_bit_of_the_live_tree(self):
+        site = self.site()
+        os.chmod(site.live, 0o2755)
+        if stat.S_IMODE(os.stat(site.live).st_mode) != 0o2755:
+            self.skipTest("this user cannot set the set-group-ID bit here")
+        done = site.run(verify=False)
+        self.refused(site, done, "drop the set-group-ID bit of the live tree")
+
+    def test_a_stage_of_another_group(self):
+        site = self.site()
+        mine = os.stat(site.live).st_gid
+        others = [gid for gid in os.getgroups() if gid != mine]
+        if not others:
+            self.skipTest("this user belongs to one group only")
+        try:
+            os.chown(site.live, -1, others[0])
+        except OSError as error:
+            self.skipTest(f"this user cannot give a directory to group {others[0]}: {error}")
+        done = site.run(verify=False)
+        self.refused(site, done, "change the group of the installation")
+        self.assertIn(f"and group {mine}, the live tree mode 0755 and group {others[0]}; ", done.stdout + done.stderr)
+
+    def test_the_same_access_is_published(self):
+        site = self.site()
+        os.chmod(site.live, 0o750)
+        done = site.run(verify=False, EASYBUILD_UMASK="027")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(site.payload(), "from-eb\n")
+        self.assertEqual(stat.S_IMODE(os.stat(site.live).st_mode), 0o750)
+
+    def test_a_narrower_stage_is_published(self):
+        site = self.site()
+        done = site.run(verify=False, EASYBUILD_UMASK="077")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(site.payload(), "from-eb\n")
+        self.assertEqual(stat.S_IMODE(os.stat(site.live).st_mode), 0o700)
+
+    def test_a_prepare_program_that_restricts_the_stage(self):
+        site = self.site()
+        os.chmod(site.live, 0o750)
+        prepare = os.path.join(site.root, "prepare")
+        write(
+            prepare,
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            'for m in json.load(open(sys.argv[1]))["modules"]:\n    os.chmod(m["staged"], 0o750)\n',
+            0o755,
+        )
+        done = site.run("--prepare", prepare, verify=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(site.payload(), "from-eb\n")
+        self.assertEqual(stat.S_IMODE(os.stat(site.live).st_mode), 0o750)
 
 
 if __name__ == "__main__":

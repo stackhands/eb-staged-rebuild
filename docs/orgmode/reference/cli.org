@@ -183,7 +183,8 @@ The arguments after =--= reach EasyBuild with =--rebuild= added, unless they hol
 These options would point EasyBuild at the live tree, and are dropped: =--prefix=, =--installpath=, =--installpath-software=, =--installpath-modules=, =--subdir-software=, =--subdir-modules=, =--bwrap=, =--disable-bwrap=, =--bwrap-installpath=, =--bwrap-options= and =--remove-ghost-install-dirs=.
 When =--build-dir= is given, =--buildpath= after =--= is also dropped and replaced with =--buildpath=DIR=; without =--build-dir=, EasyBuild receives any =--buildpath= from after =--= or =EASYBUILD_BUILDPATH= unchanged.
 With =--verify=, after the build and the =--prepare= program, =run= checks the generation as =verify= does, and publishes it only when it passes, or with =--force=; one that fails leaves the run =built=, and the command exits 2.
-Without =--verify=, nothing checks the generation before the exchange.
+Without =--verify=, the checks of =verify= do not run before the exchange.
+With or without it, a run without =--prepare= does not publish a new tree that is more open than the live one, and exits 2; [[file:verify.org][The checks before publication]] says what that compares.
 EasyBuild's output and the program's own lines, each starting =eb-staged-rebuild:=, go to stdout; a refusal goes to stderr.
 
 **** Take over of a forwarder

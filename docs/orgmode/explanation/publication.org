@@ -22,6 +22,7 @@ After the build and its checks, the run goes through these steps under the state
    It has to exit 0 and leave the tree complete.
 2. With =--verify=, the checks of =verify=: that the libraries each program needs are found, that no file names the build directory or a temporary directory of EasyBuild, that Lmod loads the new module files, and that publishing would not change who may use the installation; [[file:../reference/verify.org][The checks before publication]] lists them.
    A generation that fails stays =built=, with nothing recorded in the ledger, unless =--force= publishes it all the same.
+   With or without =--verify=, and unless a preparation program ran, a new tree that is more open than the live one is refused here, and =--force= does not publish it.
 3. A =started= record for each module goes to the ledger, if =--ledger-config= names one; [[file:ledger.org][What the ledger records]] has the rest.
 4. For each module, the live module file is copied to =runs/RUN_ID/backups/=, the paths the build wrote are changed to the stable path, and the new tree moves to its hidden name, =software/NAME/.VERSION.RUN_ID=.
 5. For each module, the hidden tree and the live one are exchanged.

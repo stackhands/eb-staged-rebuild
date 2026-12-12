@@ -109,9 +109,71 @@ pub fn loadRunJournal(a: Allocator, state_root: []const u8, run_id: []const u8) 
     const path = journalPath(a, state_root, run_id);
     const st = fsx.statAt(fsx.cwd, path, false) catch refuse("no journal at {s}", .{path});
     if (!st.isReg()) refuse("no journal at {s}", .{path});
-    const journal = main_mod.loadJournal(a, path);
+    const journal = loadOwnJournal(a, path);
     checkRunJournal(a, state_root, run_id, journal);
     return .{ .path = path, .journal = journal };
+}
+
+/// Refuse `path`, a journal or the run directory that holds one, unless it
+/// belongs to the effective user and neither group nor others may write
+/// it. A journal names the programs resume and rollback run and the trees
+/// they move, so one that another user could have written is not read. The
+/// group bits of a mode also bound what an ACL grants a named user or
+/// group, so the mode covers both.
+fn requireOwn(what: []const u8, path: []const u8, st: fsx.Stat) void {
+    const euid = linux.geteuid();
+    if (st.uid != euid)
+        refuse("{s} {s} belongs to uid {d}, not to uid {d}, which runs this command; it is not read", .{ what, path, st.uid, euid });
+    if (st.perm() & 0o022 != 0)
+        refuse("{s} {s} has mode {o:0>4}, which lets group or others write it; it is not read. Check it, then remove that access with chmod go-w", .{ what, path, st.perm() });
+}
+
+/// The journal at `path`, read only when the journal and its run directory
+/// pass requireOwn. The directory is opened first and the journal is
+/// opened inside it without following a link, so the two that are checked
+/// are the two that are read.
+pub fn loadOwnJournal(a: Allocator, path: []const u8) Py {
+    const run_dir = dirname(path);
+    const dir = pathwalk.openDir(run_dir, true) catch |err| refuse("journal cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, run_dir) });
+    defer sys.close(dir);
+    const dir_st = fsx.fstat(dir) catch |err| refuse("journal cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, run_dir) });
+    requireOwn("run directory", run_dir, dir_st);
+    const opened = fsx.openRegular(dir, std.fs.path.basename(path), false) catch |err| refuse("journal cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+    defer sys.close(opened.fd);
+    requireOwn("journal", path, opened.stat);
+    return main_mod.loadJournalFd(a, opened.fd, path);
+}
+
+/// Create `state_root`/runs/`run_id` for a new run. `runs` and the run
+/// directory get mode 0700 whatever the umask is: only the user who runs
+/// the tool reads or writes a journal. An existing `runs` keeps its mode,
+/// and loadOwnJournal judges each run directory. The state root and the
+/// directories above it are made as atomic.makedirs makes them, and each
+/// failure is the one atomic.makedirs of the run directory reports.
+pub fn makeRunDir(a: Allocator, state_root: []const u8, run_id: []const u8) sys.Error!void {
+    const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
+    const run_dir = std.fs.path.join(a, &.{ runs, run_id }) catch oom();
+    atomic.makedirs(state_root) catch |err| switch (err) {
+        error.Exists => {},
+        else => return err,
+    };
+    mkdirOwn(runs) catch |err| switch (err) {
+        error.Exists => {},
+        else => return err,
+    };
+    mkdirOwn(run_dir) catch |err| switch (err) {
+        error.Exists => {
+            const st = fsx.statAt(fsx.cwd, run_dir, true) catch return error.Exists;
+            if (!st.isDir()) return error.Exists;
+        },
+        else => return err,
+    };
+}
+
+fn mkdirOwn(path: []const u8) sys.Error!void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = try sys.z(&zb, path);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, z.ptr, @as(linux.mode_t, 0o700) });
 }
 
 /// check_run_journal: a journal read from `state_root`/runs/`run_id` has
@@ -204,7 +266,10 @@ pub fn eqlStr(v: ?Py, s: []const u8) bool {
 }
 
 /// Pause before a step the tests name in EB_STAGED_REBUILD_PAUSE_AT, as
-/// the Python fault injector does.
+/// the Python fault injector does. Only a replaceable build (the
+/// -Dtest-ops artifact) installs it: an installed tool that paused where
+/// its environment said would hold the state root's lock for whoever set
+/// the variable.
 const PauseCtx = struct { env: probe.Env };
 
 fn reachStep(ctx: ?*anyopaque, step: []const u8) void {
@@ -242,10 +307,10 @@ pub const Ctx = struct {
     pause: PauseCtx,
     now_fn: *const fn () f64 = nowSeconds,
 
-    /// The fault hooks: pause at EB_STAGED_REBUILD_PAUSE_AT and, in the
-    /// -Dtest-ops artifact only, fail at EB_STAGED_REBUILD_FAIL_AT.
+    /// The fault hooks, in the -Dtest-ops artifact only: pause at
+    /// EB_STAGED_REBUILD_PAUSE_AT and fail at EB_STAGED_REBUILD_FAIL_AT.
     pub fn faults(c: *Ctx) atomic.Faults {
-        return .{ .ctx = &c.pause, .reach_fn = reachStep, .fail_fn = if (atomic.replaceable) failStep else null };
+        return .{ .ctx = &c.pause, .reach_fn = if (atomic.replaceable) reachStep else null, .fail_fn = if (atomic.replaceable) failStep else null };
     }
 };
 
@@ -635,6 +700,8 @@ pub fn retire(
         .{ .key = "message", .value = Py.s("") },
     };
     for (fields) |f| journal = dictSet(a, journal, f.key, f.value);
+    // The save below reports a directory that cannot be made.
+    makeRunDir(a, state_root, run_id) catch {};
     if (policy) |pol| {
         journal = dictSet(a, journal, "ledger_config", pyfmt.get(pol, "path") orelse Py.s(ledger_config.?));
         journal = dictSet(a, journal, "ledger_policy", pol);
@@ -1815,6 +1882,27 @@ test "gc does not keep hidden trees when the retired path is a symlink to the li
     try std.testing.expectEqual(@as(u8, 0), try quietGc(&c, root));
     try expectAliasExpired(a, site.live, site.sibling, site.generation);
     try std.testing.expectEqualStrings("symlink", main_mod.lstatKind(site.retired));
+}
+
+test "makeRunDir makes runs and the run directory with mode 0700 under umask 002" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try a.print("/tmp/esr-run-dir-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const previous = linux.syscall1(.umask, 0o002);
+    defer _ = linux.syscall1(.umask, previous);
+    const state_root = try a.print("{s}/state", .{root});
+    try makeRunDir(a, state_root, "r1");
+    const runs = try a.print("{s}/runs", .{state_root});
+    const run_dir = try a.print("{s}/r1", .{runs});
+    try std.testing.expectEqual(@as(u32, 0o700), (try fsx.statAt(fsx.cwd, runs, false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o700), (try fsx.statAt(fsx.cwd, run_dir, false)).perm());
+    // A second call accepts the directories that are there.
+    try makeRunDir(a, state_root, "r1");
+    // A file at the name of the run directory is EEXIST, as for makedirs.
+    sys.close(try sys.openat(fsx.cwd, try a.print("{s}/r2", .{runs}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644));
+    try std.testing.expectError(error.Exists, makeRunDir(a, state_root, "r2"));
 }
 
 test "abspath delegates to fsx.absPath for relative and normalized paths" {

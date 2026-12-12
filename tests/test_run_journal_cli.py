@@ -13,6 +13,7 @@ before anything under the site is written. Runs the program TOOL_BIN names.
 import json
 import os
 import shutil
+import stat
 import unittest
 
 from tests.support import FAKE_LMOD, write
@@ -88,6 +89,48 @@ class RunJournalCliTests(unittest.TestCase):
         self.assert_refused(site, "journal run id does not match its directory")
         self.edit(site, lambda journal: journal.update(run_id="../r1"))
         self.assert_refused(site, "journal run id does not match its directory")
+
+    def test_a_journal_that_group_or_others_may_write(self):
+        site = self.built()
+        path = site.journal_path()
+        for mode in (0o664, 0o646, 0o666):
+            with self.subTest(journal=oct(mode)):
+                os.chmod(path, mode)
+                self.assert_refused(
+                    site,
+                    f"journal {path} has mode {mode:04o}, which lets group or others write it; "
+                    "it is not read. Check it, then remove that access with chmod go-w",
+                )
+        os.chmod(path, 0o644)
+        run_dir = os.path.dirname(path)
+        for mode in (0o775, 0o757):
+            with self.subTest(run_directory=oct(mode)):
+                os.chmod(run_dir, mode)
+                self.assert_refused(
+                    site,
+                    f"run directory {run_dir} has mode {mode:04o}, which lets group or others write it; "
+                    "it is not read. Check it, then remove that access with chmod go-w",
+                )
+        os.chmod(run_dir, 0o700)
+        done = site.cli("resume", "--state-root", site.state, "r1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(site.journal()["state"], "complete")
+
+    def test_the_run_directory_is_private_under_an_open_umask(self):
+        site = make_site(self, "run-journal-cli-")
+        prepare = os.path.join(site.root, "prepare")
+        write(prepare, "#!/bin/sh\nexit 42\n", 0o755)
+        os.umask(0o002)
+        try:
+            stopped = site.run("--prepare", prepare, verify=False)
+        finally:
+            os.umask(0o022)
+        self.assertEqual(stopped.returncode, 42, stopped.stdout + stopped.stderr)
+        runs = os.path.join(site.state, "runs")
+        for directory in (runs, os.path.join(runs, "r1")):
+            with self.subTest(directory=directory):
+                self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode) & 0o777, 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(site.journal_path()).st_mode) & 0o022, 0)
 
     def test_a_journal_that_describes_another_state_root(self):
         site = self.built()
@@ -206,6 +249,27 @@ class RollbackJournalCliTests(unittest.TestCase):
         shutil.rmtree(copy)
         self.edit(site, "r3", lambda journal: journal.update(run_id="r9"))
         self.assert_refused(site, "journal run id does not match its directory")
+
+    def test_any_journal_that_group_or_others_may_write(self):
+        site = self.published()
+        path = site.journal_path("r3")
+        os.chmod(path, 0o664)
+        self.assert_refused(
+            site,
+            f"journal {path} has mode 0664, which lets group or others write it; "
+            "it is not read. Check it, then remove that access with chmod go-w",
+        )
+        os.chmod(path, 0o644)
+        run_dir = os.path.dirname(path)
+        os.chmod(run_dir, 0o770)
+        self.assert_refused(
+            site,
+            f"run directory {run_dir} has mode 0770, which lets group or others write it; "
+            "it is not read. Check it, then remove that access with chmod go-w",
+        )
+        os.chmod(run_dir, 0o700)
+        done = site.cli("rollback", "--state-root", site.state, "r3")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_to_looks_the_generation_up_by_its_directory(self):
         site = self.published()
