@@ -3028,7 +3028,7 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
     if (r.spec.allow_abi_change) try j_entries.append(a, .{ .key = "allow_abi_change", .value = .{ .bool = true } });
     r.journal = .{ .dict = j_entries.items };
     try guardRecordedStage(r);
-    atomic.makedirs(runDir(a, r.spec.state_root, run_id)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
+    admin.makeRunDir(a, r.spec.state_root, run_id) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
     if (r.spec.verify) {
         r.set("verify_before_swap", .{ .bool = true });
         r.set("verify_context", verify_mod.context(a, r.spec.eb_args, r.env));

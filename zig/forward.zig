@@ -1531,7 +1531,7 @@ pub fn forward(a: Allocator, env: probe.Env, o_in: Options) u8 {
     for (p.notices) |line| log("{s}", .{line});
     const run_id = pick(a, "", o, p, state_root);
     o.run_id = run_id;
-    atomic.makedirs(runDir(a, state_root, run_id)) catch |err| refuse("{s}", .{main_mod.osError(a, err, state_root)});
+    admin.makeRunDir(a, state_root, run_id) catch |err| refuse("{s}", .{main_mod.osError(a, err, state_root)});
     const path = journalPath(a, state_root, run_id);
     var j = newJournal(c, o, p, state_root, run_id, policy);
     j = save(c, path, j, "journal.forward.created");

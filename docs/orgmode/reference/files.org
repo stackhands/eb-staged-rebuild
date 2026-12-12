@@ -10,6 +10,8 @@ What eb-staged-rebuild writes, and where: in the state root, and beside each ins
 
 The state root is =--state-root=, or =EB_STAGED_REBUILD_STATE_ROOT=, or else, for =run=, =.eb-staged-rebuild= beside the software tree.
 It has to be on the filesystem of the software tree, and its path must not pass through a symbolic link.
+=run=, =retire= and =forward= make =runs/= and each =runs/RUN_ID/= with mode =0700=, whatever the umask is; =generations/= keeps the umask, as the modes of a generation become those of the published tree.
+=resume=, =rollback= and =verify= read a journal only when it and its =runs/RUN_ID/= directory belong to the user who runs the command and neither group nor others may write them.
 
 | Path                               | What it holds                                                                                                                                                                                   |
 |------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
