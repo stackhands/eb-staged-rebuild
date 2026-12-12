@@ -55,3 +55,11 @@ Repository settings cover that case:
 
 - a tag ruleset on `v*` that restricts who creates, moves or deletes release
   tags.
+- the `release` environment, which the job holding `contents: write`,
+  `id-token: write` and `attestations: write` runs in. The environment has a
+  required reviewer and a deployment rule that admits `v*` tags only, so no
+  workflow copy reaches those permissions without a second person approving
+  the run.
+
+The publish job waits for an approval of its `release` deployment; approve
+it after checking the run is for the tag just pushed.

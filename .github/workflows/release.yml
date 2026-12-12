@@ -145,6 +145,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The only job with write permissions runs in the `release` environment:
+    # its required reviewer and tag rule are repository settings, outside the
+    # reach of a workflow file edited on the tagged commit.
+    environment: release
     permissions:
       contents: write
       id-token: write
