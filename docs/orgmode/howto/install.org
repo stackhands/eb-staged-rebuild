@@ -30,6 +30,15 @@ The Python package also carries the site hook file (=eb_staged_rebuild.site_hook
    eb-staged-rebuild-3.3.1-x86_64-linux-musl: OK
    #+end_example
 
+   The examples quote release 3.3.1: its checksum, its attestation and the commit its binary prints.
+   Set =v=3.4.0= to install the current release; the digest and the commit it prints differ from the ones shown.
+   Release 3.3.1 lacks the fixes of 3.4.0.
+   It reads a run journal that another user owns or that group or others may write, and continues an unfinished forward from one.
+   Without =--prepare= it publishes a new tree that is more open than the live one.
+   Its =verify= does not compare the set-user-ID, set-group-ID and sticky bits of the top directory.
+   It sleeps while it holds the state root's lock when =EB_STAGED_REBUILD_PAUSE_AT= is set.
+   It acts on a =.ebsr-ready= recovery file or a =.ebsr-seal= journal that another user left in a directory they may write.
+
 2. Check that the binary was built by the release workflow of the repository, from the tag:
 
    #+begin_src bash
