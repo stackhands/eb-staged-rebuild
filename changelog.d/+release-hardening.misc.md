@@ -1,1 +1,0 @@
-The `release` workflow refuses a tag whose commit is not on `main`, runs its publish job in the `release` environment, builds without the Zig cache, and installs setuptools, jsonschema and auditwheel from a hash lock. `RELEASING.md` says what the ancestry check does not cover and which repository settings do.

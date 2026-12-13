@@ -1,1 +1,0 @@
-`forward` continues an unfinished forward only when its journal and its `runs/RUN_ID/` directory belong to the user who runs the command and neither group nor others may write them, as `resume` and `rollback` require; continuing moves the trees the journal names and runs the ledger command it records. `forward --check`, `--list` and `--users` only read journals and are unchanged.
