@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zig_common = .{
-            .url = "git+https://github.com/stackhands/zig-common?ref=v0.19.0#af63a320b84a71ce2fab5508dcf282d5da6fdf1a",
-            .hash = "zig_common-0.19.0-kBaPea2REwBQscX5HNWdopZfot-6vOdaSt-1OyooTAJ1",
+            .url = "git+https://github.com/stackhands/zig-common?ref=v0.19.1#9c6758ad16ee06b82e0b882146f5c88ca48703bd",
+            .hash = "zig_common-0.19.1-kBaPeQzLEwBhjKYssjxX6BOgzk_G_GOPvo_ZTY8X_C90",
         },
     },
     .paths = .{
