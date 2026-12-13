@@ -9,6 +9,10 @@ and a symlink two directories above the live destination.
 Publish refuses when ``state/generations`` is a symlink to a directory
 outside the state root, and leaves that directory and the live tree
 unchanged.
+
+Runs the program TOOL_BIN names. The cases that stop a run before its
+exchange run the -Dtest-ops artifact TOOL_BIN_TEST_OPS names, the only
+build with the pause hook.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.support import pause_fifo, run_cli, tool_bin, wait_for_pause
+from tests.support import pause_fifo, run_cli, tool_bin, use_test_ops, wait_for_pause
 
 _EB = """\
 #!/usr/bin/env python3
@@ -560,6 +564,8 @@ if not os.path.islink(parent):
             self.assertEqual(handle.read(), "new\n")
 
     def _publishing_journal(self, nest: str = ""):
+        # The run is stopped at a step, which only the -Dtest-ops artifact does.
+        use_test_ops(self)
         software, modules, state, outside, env = self._root("inside")
         if nest:
             # software/demo/1 has to stay, because the module name is checked

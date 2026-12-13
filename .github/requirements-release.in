@@ -1,0 +1,8 @@
+# Python packages the release workflow installs. The lock beside this file,
+# requirements-release.txt, pins each one and its dependencies by hash:
+#
+#   uv pip compile --universal --python-version 3.14 --generate-hashes \
+#     --no-header .github/requirements-release.in -o .github/requirements-release.txt
+jsonschema
+setuptools
+auditwheel

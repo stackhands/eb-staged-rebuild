@@ -55,8 +55,24 @@ Without =LMOD_CMD= the check is skipped, and the report says so.
 *** access
 
 The new tree belongs to the user who publishes, unless that is root, and that user can write the directories that the exchange renames in and the module file is written to, and is not kept out of them by a sticky bit.
-Without =--prepare=, the new tree also has the owner, the group, the mode bits for group and others, and the ACLs of the live tree, and nothing in it is less readable by group or others than its top directory.
+Without =--prepare=, the new tree also has the owner, the group, the mode bits for group and others, the set-user-ID, set-group-ID and sticky bits, and the ACLs of the live tree, and nothing in it is less readable by group or others than its top directory.
 With =--prepare=, the program sets the access policy, and these comparisons are not made.
+
+** A new tree more open than the live one
+
+=run= and =resume= make one comparison whether or not the run has =--verify=, after the checks and before the first ledger record and the exchange.
+Without =--prepare=, a module whose live tree exists is not published when the top directory of the new tree:
+
+- gives group or others a permission bit that the live one does not;
+- lacks the set-group-ID bit that the live one has;
+- has another group than the live one; or
+- has another access ACL than the live one, when the live one has an access ACL.
+
+The command exits 2 with =eb-staged-rebuild: refusing to publish REL: the staged tree has mode MODE and group GID, the live tree mode MODE and group GID; publishing would ...= on stderr, and the journal stays =built=.
+=--force= does not publish such a tree: it overrides the checks of =verify=, not this comparison.
+A new tree that is narrower than the live one is published; with =--verify=, the =access= check reports that difference too.
+With =--prepare=, the program states the access that the site intends, and the comparison is not made.
+A module with no live tree has nothing to compare.
 
 *** Time limits
 

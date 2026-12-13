@@ -47,6 +47,7 @@ jobs:
         run: |
           ! grep -aq EB_STAGED_REBUILD_ACL_MODEL zig-out/bin/eb-staged-rebuild
           ! grep -aq EB_STAGED_REBUILD_FAIL_AT zig-out/bin/eb-staged-rebuild
+          ! grep -aq EB_STAGED_REBUILD_PAUSE_AT zig-out/bin/eb-staged-rebuild
           ! grep -aq EB_STAGED_REBUILD_NOW zig-out/bin/eb-staged-rebuild
           ! zig build -Dtest-ops -Drelease=true
       - name: the -Dtest-ops test artifact
@@ -62,8 +63,8 @@ jobs:
       - run: shellcheck -S warning tests/golden_cli.sh tests/build_version.sh
       - name: commands against the golden files
         run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" bash tests/golden_cli.sh
-      - name: a run and a rollback killed at every step, then resumed
-        run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" python tests/crash_matrix.py
+      - name: a run and a rollback killed at every step, then resumed, against the test artifact
+        run: TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python tests/crash_matrix.py
       - name: a run signalled while its build command runs
         run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" python tests/signal_harness.py
       - name: publication access metadata

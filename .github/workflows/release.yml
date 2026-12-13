@@ -13,7 +13,30 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  # A release is cut from reviewed history only: the tagged commit must be an
+  # ancestor of main. build needs this job and publish needs build, so a tag
+  # pushed on an unmerged commit by mistake builds and publishes nothing. A
+  # tag on a commit that edits this file can drop the check; the tag ruleset
+  # and the `release` environment of the publish job cover that case
+  # (RELEASING.md).
+  guard:
+    name: tagged commit is on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
+            exit 1
+          fi
+
   build:
+    needs: guard
     strategy:
       matrix:
         include:
@@ -30,9 +53,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+      # No Zig cache in a release job: a cache entry is writable by any
+      # workflow run on the default branch, and a release builds from source.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+          use-cache: false
       - run: zig fmt --check build.zig build.zig.zon zig
       - name: fuse3 before the zig tests that compile faultfs
         run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config shellcheck bubblewrap
@@ -46,6 +72,7 @@ jobs:
           zig build -Drelease=true -Dcommit="${GITHUB_SHA::7}" -Dtarget=${{ matrix.arch }}-linux-musl --prefix out
           ! grep -aq EB_STAGED_REBUILD_ACL_MODEL out/bin/eb-staged-rebuild
           ! grep -aq EB_STAGED_REBUILD_FAIL_AT out/bin/eb-staged-rebuild
+          ! grep -aq EB_STAGED_REBUILD_PAUSE_AT out/bin/eb-staged-rebuild
           ! grep -aq EB_STAGED_REBUILD_NOW out/bin/eb-staged-rebuild
           ! zig build -Dtest-ops -Drelease=true
           zon=$(sed -nE 's/^ *\.version = "([^"]+)".*/\1/p' build.zig.zon)
@@ -69,19 +96,24 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      # setuptools for build_ext, jsonschema for the tests and auditwheel for
+      # the wheel check, each pinned by hash.
+      - name: Python packages for the tests and the wheel check
+        run: |
+          python -m pip install --require-hashes --only-binary :all: \
+            -r .github/requirements-release.txt
       - name: build the _launch extension in place
-        run: python -m pip install setuptools && python setup.py build_ext --inplace
+        run: python setup.py build_ext --inplace
       - name: tests against the release and test-ops binaries
         run: |
-          python -m pip install jsonschema
           EB_STAGED_REBUILD_REQUIRE_TESTS=1 TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python -m unittest discover -s tests -v
       - name: build.zig.zon's version and -Dcommit reach --version
         run: bash tests/build_version.sh
       - run: shellcheck -S warning tests/golden_cli.sh tests/build_version.sh
       - name: the release binary against the golden files
         run: TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" bash tests/golden_cli.sh
-      - name: a run and a rollback killed at every step, then resumed
-        run: TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" python tests/crash_matrix.py
+      - name: a run and a rollback killed at every step, then resumed, against the test artifact
+        run: TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python tests/crash_matrix.py
       - name: a run signalled while its build command runs
         run: TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" python tests/signal_harness.py
       - name: publication access metadata
@@ -106,7 +138,6 @@ jobs:
           output-dir: dist
       - name: check the wheels
         run: |
-          python -m pip install --quiet auditwheel
           test "$(ls dist/*.whl | wc -l)" -eq 2
           for wheel in dist/*.whl; do
             python tools/check_wheel.py "$wheel"
@@ -122,6 +153,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The only job with write permissions runs in the `release` environment:
+    # its required reviewer and tag rule are repository settings, outside the
+    # reach of a workflow file edited on the tagged commit.
+    environment: release
     permissions:
       contents: write
       id-token: write

@@ -2,9 +2,12 @@
 
 Each case publishes demo/1 one or more times with tests/fake_eb.py, each run
 with its own payload, and reads the generations back with ``list``. Runs the
-program TOOL_BIN names.
+program TOOL_BIN names; the rollback cases, one of which stops a rollback at a
+step, run the -Dtest-ops artifact TOOL_BIN_TEST_OPS names, the only build with
+the pause hook.
 
-    TOOL_BIN=zig-out/bin/eb-staged-rebuild python3 -m unittest -v tests.test_generations_cli
+    TOOL_BIN=zig-out/bin/eb-staged-rebuild TOOL_BIN_TEST_OPS=zig-out/bin/eb-staged-rebuild-test-ops \\
+        python3 -m unittest -v tests.test_generations_cli
 """
 
 import os
@@ -14,7 +17,7 @@ import subprocess
 import sys
 import unittest
 
-from tests.support import pause_fifo, tool_bin, wait_for_pause, write
+from tests.support import pause_fifo, tool_bin, use_test_ops, wait_for_pause, write
 from tests.support import site as make_site
 
 ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
@@ -128,6 +131,10 @@ class GenerationsCliTests(Generations):
 
 class RollbackCliTests(Generations):
     """rollback --latest, and rollback --to a named generation."""
+
+    def setUp(self):
+        super().setUp()
+        use_test_ops(self)
 
     def rollback(self, site, *args, code=0, **env):
         done = site.cli("rollback", "--state-root", site.state, *args, **env)

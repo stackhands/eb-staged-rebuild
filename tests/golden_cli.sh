@@ -291,7 +291,8 @@ norm() {
         -e 's#(retired/STAMP)/[^ ]*#\1/PATH#' \
         -e 's#"(mount|fstype|device)": "[^"]*"#"\1": "HOST"#g' \
         -e 's#"(device|inode)": [0-9]+#"\1": HOST#' -e 's#^( {6})[0-9]{5,}(,?)$#\1INO\2#' \
-        -e 's#pid [0-9]+ has a file open#pid PID has a file open#' | hostfacts |
+        -e 's#pid [0-9]+ has a file open#pid PID has a file open#' \
+        -e 's/ and group [0-9]+([,;])/ and group GID\1/g' | hostfacts |
     if [ -n "${NORM_HASH:-}" ]; then sed -E -e 's/[0-9a-f]{64}/HASH/g' -e 's#eb-staged-rebuild/[0-9a-f]{16}/#eb-staged-rebuild/SCOPE/#g'; else cat; fi |
     # What the host reports about its sandboxes is not what the cases test.
     perl -0pe 's/("(?:bwrap|userns_sandbox|user_namespaces)": )\{[^{}]*\}/$1HOST/g'
@@ -818,6 +819,10 @@ compare_admin "module files after the barrier" env cat @ROOT@/modules/all/alpha/
 compare_admin "run, prepare restricts the staged tree" run ${pr} --run-id p3 --prepare @ROOT@/prepare-context --module demo/1 -- demo-1.eb
 compare_admin "the context the prepare saw" env cat @ROOT@/context.json
 compare_admin "modes after a restricting prepare" env sh -c 'cd "$1" && find . -printf "%m %p\n" | LC_ALL=C sort' sh @ROOT@/software/demo/1
+# The prepare-context run left the live tree group-only. A run without
+# --prepare does not publish a stage more open than the live tree, so the
+# runs that follow publish over one that everyone may read.
+chmod 755 "${site}/software/demo/1"
 # A published module retired: gc removes the hidden sibling and leaves the
 # live tree for the operator.
 compare_admin "retire a published module" retire --state-root @ROOT@/state --module-file @ROOT@/modules/all/demo/1.lua
@@ -872,6 +877,9 @@ compare_admin "a run without --verify writes no report" env ls @ROOT@/state/runs
 compare_admin "rollback the run without --verify" rollback --state-root @ROOT@/state v0
 # shellcheck disable=SC2086
 compare_admin "run, --force without --verify" run ${vr} --force --run-id v9 -- demo-1.eb
+# The verify cases meet a group-only live tree: verify names a stage that
+# would widen it.
+chmod 750 "${site}/software/demo/1"
 # shellcheck disable=SC2086
 compare_admin "run --verify, verify fails" env FAKE_EB_EXTRA="${vx}" @CMD@ run ${vr} --verify --run-id v1 -- demo-1.eb --buildpath=@ROOT@/build
 compare_admin "the verify report" env cat @ROOT@/state/runs/v1/verify.json
@@ -880,6 +888,11 @@ compare_admin "verify, no such run" verify --state-root @ROOT@/state nope
 compare_admin "verify a complete run" verify --state-root @ROOT@/state r2
 compare_admin "verify a retire record" verify --state-root @ROOT@/state @RETIRE@
 compare_admin "resume, the journal keeps --verify" resume --state-root @ROOT@/state v1
+# --force overrides verify, not the refusal of a stage more open than the
+# live tree; a stage narrower than the live tree still fails verify, and
+# --force publishes it.
+compare_admin "resume --force, a stage more open than the live tree" resume --state-root @ROOT@/state --force v1
+chmod 700 "${site}/state/generations/v1/software/demo/1"
 compare_admin "resume --force" resume --state-root @ROOT@/state --force v1
 compare_admin "rollback the forced run" rollback --state-root @ROOT@/state v1
 compare_admin "resume --force, a run without --verify" resume --state-root @ROOT@/state --force r2
@@ -898,9 +911,8 @@ compare_admin "verify with Lmod" env LMOD_CMD="${repo_root}/tests/fake_lmod.py" 
 compare_admin "resume the verified stage" env LMOD_CMD="${repo_root}/tests/fake_lmod.py" @CMD@ resume --state-root @ROOT@/state v2
 compare_admin "rollback the verified run" rollback --state-root @ROOT@/state v2
 compare_admin "list every generation" list --state-root @ROOT@/state
-# rollback --latest, and rollback --to over more than one run. The
-# prepare-context run left the live tree group-only; verify refuses a stage
-# that would widen it.
+# rollback --latest, and rollback --to over more than one run, over a live
+# tree that everyone may read again.
 chmod 755 "${site}/software/demo/1"
 for g in g1 g2 g3; do
     # shellcheck disable=SC2086

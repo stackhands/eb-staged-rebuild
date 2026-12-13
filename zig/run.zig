@@ -2779,12 +2779,39 @@ pub fn verifyCommand(r: *R) E!u8 {
     return if (std.mem.eql(u8, s(pyfmt.get(verified, "result")), "pass")) 0 else 1;
 }
 
+/// Without a --prepare program nothing states the access that the site
+/// intends for the new tree, so the live tree's is the limit: a staged tree
+/// that would open the installation further is refused before a ledger
+/// record or a directory moves, whether or not the run verifies its stage.
+/// A module that has no live directory, or whose live directory this run
+/// already put there, has nothing to compare.
+fn refuseOpenerAccess(r: *R) E!void {
+    const a = r.a;
+    if (r.str("prepare_executable").len != 0) return;
+    for (r.list("modules_plan")) |m| {
+        if (linkMode(m)) continue;
+        const live = s(pyfmt.get(m, "live_software"));
+        if (!isKind(live, "dir")) continue;
+        const run_id = r.str("run_id");
+        if (treeRunId(a, live)) |id| if (std.mem.eql(u8, id, run_id)) continue;
+        const staged = s(pyfmt.get(m, "staged"));
+        const tree = if (isKind(staged, "dir")) staged else s(pyfmt.get(m, "retired"));
+        if (!isKind(tree, "dir")) continue;
+        const rel = s(pyfmt.get(m, "rel"));
+        const mine = verify_mod.topAccess(a, tree) catch |err| return r.refuse("cannot read access metadata: {s}", .{main_mod.osError(a, err, tree)});
+        const theirs = verify_mod.topAccess(a, live) catch |err| return r.refuse("cannot read access metadata: {s}", .{main_mod.osError(a, err, live)});
+        if (verify_mod.opens(a, mine, theirs)) |why|
+            return r.refuse("refusing to publish {s}: {s}. Give the staged tree {s} the access of the live tree {s}, or set the intended access with --prepare", .{ rel, why, tree, live });
+    }
+}
+
 fn publishRecorded(r: *R) E!Result {
     try requirePublicationFields(r);
     const rc = try preparePublication(r);
     if (rc != 0) return .{ .code = rc, .message = r.str("message") };
     const gated = std.mem.eql(u8, r.str("state"), "built") and pyfmt.truthy(r.get("verify_before_swap"));
     if (gated and !try verifyGate(r)) return .{ .code = 2, .message = r.str("message") };
+    try refuseOpenerAccess(r);
     const config = try publisher(r);
     if (config) |c| {
         try validatePublicationSet(r);
@@ -3028,7 +3055,7 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
     if (r.spec.allow_abi_change) try j_entries.append(a, .{ .key = "allow_abi_change", .value = .{ .bool = true } });
     r.journal = .{ .dict = j_entries.items };
     try guardRecordedStage(r);
-    atomic.makedirs(runDir(a, r.spec.state_root, run_id)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
+    admin.makeRunDir(a, r.spec.state_root, run_id) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
     if (r.spec.verify) {
         r.set("verify_before_swap", .{ .bool = true });
         r.set("verify_context", verify_mod.context(a, r.spec.eb_args, r.env));

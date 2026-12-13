@@ -1,7 +1,7 @@
 """The ledger append, recovery and idempotence checks against a real eb-stack.
 
-The checks run through ``run``, ``resume`` and ``rollback`` of the program
-TOOL_BIN names: the run is killed with SIGKILL after its first append returned
+The checks run through ``run``, ``resume`` and ``rollback`` of the -Dtest-ops
+artifact TOOL_BIN_TEST_OPS names, the only build with the pause hook: the run is killed with SIGKILL after its first append returned
 and before the receipt was saved (EB_STAGED_REBUILD_PAUSE_AT="ledger.acked:*"),
 then resumed twice and rolled back twice. A run that ``run --verify`` refuses is
 then published with ``resume --force``, and its records carry ``build.verify``.
@@ -10,7 +10,7 @@ Set ``EB_STACK_BIN`` to the executable from eb-stack 0.10.0 (tag
 test is whatever the temporary directory uses; this is not a General Parallel
 File System acceptance test.
 
-    EB_STACK_BIN=.../eb-stack TOOL_BIN=zig-out/bin/eb-staged-rebuild \\
+    EB_STACK_BIN=.../eb-stack TOOL_BIN_TEST_OPS=zig-out/bin/eb-staged-rebuild-test-ops \\
         python3 -m unittest -v tests.test_ledger_eb_stack_cli
 """
 
@@ -24,7 +24,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.support import classic_install, pause_fifo, run_cli, tool_bin, wait_for_pause
+from tests.support import classic_install, pause_fifo, run_cli, tool_bin, use_test_ops, wait_for_pause
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKE_EB = os.path.join(REPO, "tests", "fake_eb.py")
@@ -56,6 +56,9 @@ class CliEbStackLedgerTests(unittest.TestCase):
         completed = subprocess.run([BINARY, "--version"], check=True, capture_output=True, text=True)
         cls.version = completed.stdout.strip() or completed.stderr.strip()
         print(f"eb-stack binary {_sha256(BINARY)} version {cls.version}", flush=True)
+
+    def setUp(self):
+        use_test_ops(self)
 
     def entries(self, log):
         with open(log, encoding="utf-8") as handle:

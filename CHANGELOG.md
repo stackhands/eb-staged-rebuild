@@ -2,6 +2,22 @@
 
 <!-- towncrier release notes start -->
 
+## 3.4.0 (2026-12-13)
+
+### Fixes
+
+- The Zig build uses zig-common v0.19.0. The prefix rewrite finishes an interrupted rewrite only from a `.<inode>.ebsr-ready` recovery file that the rewrite itself could have left: a regular file of the calling user, or of the owner of the file it replaces, with every hard link inside the tree and beside a name of the file it replaces. A `.NAME.ebsr-seal` journal of a sealed directory is applied only when it is a regular file of the calling user with one hard link that neither group nor others can write. Any other file of either name is left in place, and `run`, `resume` and `rollback` refuse with exit 2 and a message that names it, where a user with write access to that directory could have had the file renamed over an installed one or the directory's mode and ACL changed. A copy that cannot be given its source's owner drops the set-user-ID or set-group-ID bit it would otherwise hand to the copying user. A `PATH` search for a program to run skips an empty entry, as in `/usr/bin:` or `::`, where it searched the working directory; `probe` still reports the path `shutil.which` gives for such an entry.
+- The `access` check of `verify` and `--verify` compares the set-user-ID, set-group-ID and sticky bits of the new tree's top directory with the live one, as well as the bits for group and others: a new tree that lost the set-group-ID bit of a restricted installation fails the check with `publishing would change the set-user-ID, set-group-ID or sticky bit`. With `--prepare` the comparison is not made, as before.
+- The installed tool does not read `EB_STAGED_REBUILD_PAUSE_AT`, `EB_STAGED_REBUILD_PAUSE_READY` or `EB_STAGED_REBUILD_PAUSE_SECONDS`: the pause before a named step is compiled into the `-Dtest-ops` test artifact only, as the failure hook `EB_STAGED_REBUILD_FAIL_AT` is. A variable in the environment of `run`, `resume` or `rollback` can therefore not make the installed tool sleep while it holds the state root's lock. The tests that stop a command at a step run the test artifact, and the release workflow checks that the release binary contains neither variable name.
+- Without `--prepare`, `run` and `resume` no longer publish a new tree that is more open than the live one, with or without `--verify`: a top directory that gives group or others a permission the live one does not, that lacks the live one's set-group-ID bit, that has another group, or whose access ACL differs from the one the live tree has, is refused with exit 2 and `refusing to publish REL: the staged tree has mode MODE and group GID, the live tree mode MODE and group GID; ...`, and the journal stays `built`. `--force` does not override it. Give the staged tree the access of the live tree and `resume`, or set the intended access with `--prepare`.
+- `forward` continues an unfinished forward only when its journal and its `runs/RUN_ID/` directory belong to the user who runs the command and neither group nor others may write them, as `resume` and `rollback` require; continuing moves the trees the journal names and runs the ledger command it records. `forward --check`, `--list` and `--users` only read journals and are unchanged.
+- `resume`, `rollback` and `verify` refuse a journal, or the `runs/RUN_ID/` directory that holds it, when it belongs to another user or when group or others may write it, with exit 2 and a message that names the path and its mode or owner; `rollback --latest` and `rollback --to` judge every journal under `runs/` that way. A journal names the programs these commands run, so a journal that a group member could edit, under umask 002 or a default ACL, let that member run a program as the account that runs the tool. `run`, `retire` and `forward` make `runs/` and each run directory with mode `0700` whatever the umask is. A state root made by an earlier release under an open umask needs `chmod go-w` on its run directories before these commands read them.
+
+### Miscellaneous
+
+- The `release` workflow refuses a tag whose commit is not on `main`, runs its publish job in the `release` environment, builds without the Zig cache, and installs setuptools, jsonschema and auditwheel from a hash lock. `RELEASING.md` says what the ancestry check does not cover and which repository settings do.
+
+
 ## 3.3.1 (2026-12-11)
 
 ### Fixes
