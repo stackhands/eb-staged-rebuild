@@ -1447,7 +1447,7 @@ fn plan(r: *R) E!void {
     const tree = discover.walkModuleTree(a, roots.modules, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
     if (tree.files.len == 0) return r.refuse("no module files under {s}", .{roots.modules});
     const ordered = discover.orderModuleFiles(a, tree.files, roots.modules, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
-    const Draft = struct { rel: []const u8, staged: []const u8, live: []const u8, retired: []const u8, text: []const u8, live_module: []const u8, path: []const u8, old_link: ?[]const u8 };
+    const Draft = struct { rel: []const u8, staged: []const u8, live: []const u8, retired: []const u8, text: []const u8, live_module: []const u8, path: []const u8, old_link: ?[]const u8, old: ?[]const u8 };
     var drafted: std.ArrayList(Draft) = .empty;
     const run_id = r.str("run_id");
     for (ordered.order) |path| {
@@ -1479,14 +1479,12 @@ fn plan(r: *R) E!void {
         // link keeps that spelling: a site writes its roots through a link
         // that resolves per node, such as /sw/arch, and hands the run the
         // physical tree, which would pin the module to one node's view.
+        const old: ?[]const u8 = if (std.mem.eql(u8, lk, "file")) try readBytes(r, live_module, .os_fail) else null;
         var text = inst.text;
-        if (std.mem.eql(u8, lk, "file")) {
-            const old = try readBytes(r, live_module, .os_fail);
-            if (modulefile.parseRoot(old)) |pr| if (aliasOf(a, pr.path, inst.live)) {
-                text = modulefile.rewriteRoot(a, inst.text, pr.path, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
-            };
-        }
-        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = text, .live_module = live_module, .path = path, .old_link = if (forwarder) readlinkText(a, inst.live) else null });
+        if (old) |o| if (modulefile.parseRoot(o)) |pr| if (aliasOf(a, pr.path, inst.live)) {
+            text = modulefile.rewriteRoot(a, inst.text, pr.path, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
+        };
+        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = text, .live_module = live_module, .path = path, .old_link = if (forwarder) readlinkText(a, inst.live) else null, .old = old });
     }
     const rdir = runDir(a, r.spec.state_root, run_id);
     var plan_items: std.ArrayList(Py) = .empty;
@@ -1515,11 +1513,10 @@ fn plan(r: *R) E!void {
             dirseal.writeHeld(a, held.?.fd, stamp_path, stamp_text, stamp_step, r.faults(), &seal_why) catch |err| mapSeal(r, err, seal_why);
         if (held) |*h| dirseal.Hold.finish(h, d.staged, &seal_why) catch |err| return mapSeal(r, err, seal_why);
         try res;
-        const existed = isKind(d.live_module, "file");
+        const existed = d.old != null;
         var old_hash: Py = .null;
         var previous_root: Py = .null;
-        if (existed) {
-            const old = try readBytes(r, d.live_module, .os_fail);
+        if (d.old) |old| {
             old_hash = Py.s(sha(a, old));
             if (!std.unicode.utf8ValidateSlice(old)) return r.refuse("{s} is not UTF-8 text", .{d.live_module});
             if (modulefile.parseRoot(old)) |pr| if (pr.path.len > 0) {

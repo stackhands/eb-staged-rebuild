@@ -67,13 +67,13 @@ class LiveModuleReadOsErrorTest(unittest.TestCase):
 
     def test_open_of_the_live_module_is_reported(self):
         tool = os.environ["TOOL_BIN"]
-        # The fourth open whose path contains the live module file is the
-        # read of its previous bytes. run_cli cannot do this: the tracer
+        # The second open whose path contains the live module file is the
+        # read of its previous bytes, when run plans the module. run_cli cannot do this: the tracer
         # must be the parent of the tool.
         root, state, args, env = self._layout()
         needle = "modules/all/demo/1.lua"
         zig = subprocess.run(
-            [self.program, "5", "open", "4", needle, "--", tool, *args],
+            [self.program, "5", "open", "2", needle, "--", tool, *args],
             cwd=root,
             env=env,
             capture_output=True,
