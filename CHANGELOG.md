@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.4.2 (2026-12-14)
+
+### Fixes
+
+- `run` publishes over a live module whose root names the stable install path through a symbolic link, and keeps that spelling in the new module. A site that writes its module roots through a link that resolves per node, such as `/sw/arch` on Snellius, hands `run` the physical tree, because `run` refuses a root under a link; every rebuild there was refused with "live module ... points at /sw/arch/..., not its stable install path".
+
+
 ## 3.4.1 (2026-12-13)
 
 ### Fixes

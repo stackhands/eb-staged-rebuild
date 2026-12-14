@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import _launch
 
-__version__ = "3.4.1"
+__version__ = "3.4.2"
 
 BINARY_NAME = "eb-staged-rebuild"
 
