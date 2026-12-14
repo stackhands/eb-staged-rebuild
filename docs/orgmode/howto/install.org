@@ -38,7 +38,7 @@ The Python package also carries the site hook file (=eb_staged_rebuild.site_hook
    Its =verify= does not compare the set-user-ID, set-group-ID and sticky bits of the top directory.
    It sleeps while it holds the state root's lock when =EB_STAGED_REBUILD_PAUSE_AT= is set.
    It acts on a =.ebsr-ready= recovery file or a =.ebsr-seal= journal that another user left in a directory they may write.
-   From a =.ebsr-ready= recovery file in a directory that group or others can write, it replaces every hard link of the file, in other directories as well, where 3.4.1 replaces only the names beside the recovery file.
+   From a =.ebsr-ready= recovery file in a directory that group or others can write, it replaces every hard link of the file, in other directories as well, where 3.4.1 and later replace only the names beside the recovery file.
 
 2. Check that the binary was built by the release workflow of the repository, from the tag:
 
