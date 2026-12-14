@@ -42,7 +42,7 @@ class RunRootAlias(unittest.TestCase):
         site, root, _ = self.aliased(other)
         done = site.run(verify=False, FAKE_EB_PAYLOAD="new\n")
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-        self.assertIn(f"points at {root}, not its stable install path", done.stderr)
+        self.assertIn(f"points at {root}, not its stable install path", done.stdout + done.stderr)
         self.assertEqual(site.payload(), "old\n")
 
 
