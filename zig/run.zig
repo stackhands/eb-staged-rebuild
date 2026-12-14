@@ -190,6 +190,18 @@ fn now() f64 {
     return admin.nowSeconds();
 }
 
+/// Whether `root`, spelled otherwise, is the directory `live` on this node
+/// once every link is resolved: the root of a module written through a link
+/// that resolves per node.
+fn aliasOf(a: Allocator, root: []const u8, live: []const u8) bool {
+    if (root.len == 0 or std.mem.eql(u8, admin.abspath(a, root), admin.abspath(a, live))) return false;
+    var rb: [sys.path_max]u8 = undefined;
+    var lb: [sys.path_max]u8 = undefined;
+    const rr = fsx.realpath(fsx.cwd, root, &rb) catch return false;
+    const lr = fsx.realpath(fsx.cwd, live, &lb) catch return false;
+    return std.mem.eql(u8, rr, lr);
+}
+
 fn kind(p: []const u8) []const u8 {
     return main_mod.lstatKind(p);
 }
@@ -1463,7 +1475,18 @@ fn plan(r: *R) E!void {
         }
         const lk = kind(live_module);
         if (!std.mem.eql(u8, lk, "missing") and !std.mem.eql(u8, lk, "file")) return r.refuse("{s} is not a regular file", .{live_module});
-        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = inst.text, .live_module = live_module, .path = path, .old_link = if (forwarder) readlinkText(a, inst.live) else null });
+        // A live module whose root names the stable install path through a
+        // link keeps that spelling: a site writes its roots through a link
+        // that resolves per node, such as /sw/arch, and hands the run the
+        // physical tree, which would pin the module to one node's view.
+        var text = inst.text;
+        if (std.mem.eql(u8, lk, "file")) {
+            const old = try readBytes(r, live_module, .os_fail);
+            if (modulefile.parseRoot(old)) |pr| if (aliasOf(a, pr.path, inst.live)) {
+                text = modulefile.rewriteRoot(a, inst.text, pr.path, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
+            };
+        }
+        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = text, .live_module = live_module, .path = path, .old_link = if (forwarder) readlinkText(a, inst.live) else null });
     }
     const rdir = runDir(a, r.spec.state_root, run_id);
     var plan_items: std.ArrayList(Py) = .empty;
@@ -1501,7 +1524,7 @@ fn plan(r: *R) E!void {
             if (!std.unicode.utf8ValidateSlice(old)) return r.refuse("{s} is not UTF-8 text", .{d.live_module});
             if (modulefile.parseRoot(old)) |pr| if (pr.path.len > 0) {
                 previous_root = Py.s(pr.path);
-                if (!std.mem.eql(u8, admin.abspath(a, pr.path), admin.abspath(a, d.live)))
+                if (!std.mem.eql(u8, admin.abspath(a, pr.path), admin.abspath(a, d.live)) and !aliasOf(a, pr.path, d.live))
                     return r.refuse("live module {s} points at {s}, not its stable install path {s}", .{ d.live_module, pr.path, d.live });
             };
         }
