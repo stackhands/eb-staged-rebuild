@@ -2,6 +2,19 @@
 
 <!-- towncrier release notes start -->
 
+## 3.5.0 (2026-12-15)
+
+### Features
+
+- `run --prepare-arg ARG`, repeatable, passes arguments to the preparation
+  program before the context path. The journal records them, so a resumed
+  run calls the program with the same argv.
+
+### Fixes
+
+- A staged rebuild on GPFS publishes under a directory with a default POSIX ACL: rewriting a file whose only ACL is the view GPFS derives from its mode no longer stores an NFSv4 ACL that GPFS refuses to remove ("cannot preserve access control of a rewritten file"). zig-common is pinned to the commit with that fix.
+
+
 ## 3.4.2 (2026-12-14)
 
 ### Fixes
