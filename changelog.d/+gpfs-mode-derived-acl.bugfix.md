@@ -1,0 +1,1 @@
+A staged rebuild on GPFS publishes under a directory with a default POSIX ACL: rewriting a file whose only ACL is the view GPFS derives from its mode no longer stores an NFSv4 ACL that GPFS refuses to remove ("cannot preserve access control of a rewritten file"). zig-common is pinned to the commit with that fix.
