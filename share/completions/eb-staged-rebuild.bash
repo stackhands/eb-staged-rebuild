@@ -4,7 +4,7 @@ _shtab_eb_staged_rebuild_subparsers=('probe' 'run' 'resume' 'verify' 'rollback' 
 
 _shtab_eb_staged_rebuild_option_strings=('-h' '--help' '--version')
 _shtab_eb_staged_rebuild_probe_option_strings=('-h' '--help' '--path' '--no-create' '--eb' '--require-eb' '--json')
-_shtab_eb_staged_rebuild_run_option_strings=('-h' '--help' '--software' '--modules' '--state-root' '--eb' '--backend' '--grace-hours' '--dry-run' '--module' '--run-id' '--lock-timeout' '--skip-live-check' '--prepare' '--ledger-config' '--build-dir' '--min-free-bytes' '--require-exchange' '--verify' '--force' '--end-condition' '--allow-abi-change')
+_shtab_eb_staged_rebuild_run_option_strings=('-h' '--help' '--software' '--modules' '--state-root' '--eb' '--backend' '--grace-hours' '--dry-run' '--module' '--run-id' '--lock-timeout' '--skip-live-check' '--prepare' '--prepare-arg' '--ledger-config' '--build-dir' '--min-free-bytes' '--require-exchange' '--verify' '--force' '--end-condition' '--allow-abi-change')
 _shtab_eb_staged_rebuild_resume_option_strings=('-h' '--help' '--state-root' '--lock-timeout' '--verify' '--force')
 _shtab_eb_staged_rebuild_verify_option_strings=('-h' '--help' '--state-root' '--lock-timeout')
 _shtab_eb_staged_rebuild_rollback_option_strings=('-h' '--help' '--state-root' '--lock-timeout' '--to' '--latest')

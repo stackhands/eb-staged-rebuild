@@ -1003,6 +1003,7 @@ fn cmdRun(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     const grace = grace_cli orelse envGrace(a, env);
     const min_free_bytes: ?u128 = if (min_free_cli) |v| v else if (envMinFreeBytes(a, env)) |v| v else null;
     if (sub.value("prepare")) |p| if (p.len == 0) refuse("--prepare must name a program; it is empty", .{});
+    if (sub.values("prepare-arg").len != 0 and sub.value("prepare") == null) refuse("--prepare-arg needs --prepare: it is an argument of that program", .{});
     if (sub.value("build-dir")) |bd| if (bd.len == 0) refuse("--build-dir must name a directory; it is empty", .{});
     if (sub.seen("force") and !sub.seen("verify")) refuse("--force needs --verify; without it, nothing checks the stage before the swap", .{});
     return engine.run(a, env, .{
@@ -1019,6 +1020,7 @@ fn cmdRun(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         .skip_live_check = sub.seen("skip-live-check"),
         .lock_timeout = lock_timeout,
         .prepare_executable = sub.value("prepare"),
+        .prepare_args = sub.values("prepare-arg"),
         .ledger_config = sub.value("ledger-config"),
         .build_dir = sub.value("build-dir"),
         .min_free_bytes = min_free_bytes,
@@ -1216,6 +1218,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         lock_opt,
         .{ .name = "skip-live-check", .kind = .flag },
         .{ .name = "prepare", .kind = .value },
+        .{ .name = "prepare-arg", .kind = .append },
         .{ .name = "ledger-config", .kind = .value },
         .{ .name = "build-dir", .kind = .value },
         bytes_opt,

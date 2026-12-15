@@ -142,6 +142,7 @@ _shtab_eb_staged_rebuild_run_options=(
   "--lock-timeout[]:lock_timeout:"
   "--skip-live-check[]"
   "--prepare[executable called with a directory-swap context JSON before the live directory is exchanged]:prepare:"
+  "*--prepare-arg[an argument PREPARE gets before the context JSON; repeatable, in order]:arg:"
   "--ledger-config[JSON eb-stack ledger configuration\; started records precede the directory swap]:ledger_config:"
   "--build-dir[scratch build directory passed to eb as --buildpath]:build_dir:"
   "--min-free-bytes[refuse before the build unless the generation filesystem has at least BYTES available]:min_free_bytes:"

@@ -2640,7 +2640,11 @@ fn preparePublication(r: *R) E!u8 {
     }) };
     try write(r, context_path, try a.print("{s}\n", .{try json.dumps(a, context, 2, true)}), "prepare.context", null, r.faults());
     log("preparing publication permissions: {s} {s}", .{ exe, context_path });
-    const rc = builders.runCommand(a, exe, &.{ exe, context_path }, r.env.envp, r.faults(), "prepare.invoke") catch |err| {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(a, exe);
+    try argv.appendSlice(a, r.spec.prepare_args);
+    try argv.append(a, context_path);
+    const rc = builders.runCommand(a, exe, argv.items, r.env.envp, r.faults(), "prepare.invoke") catch |err| {
         if (err == error.Refused) return r.refuse("external commands require /proc to confirm their process group stopped", .{});
         if (builders.injected_at) |st| return preparationFailure(r, try a.print("publication preparation failed: [Errno 5] injected failure at {s}", .{st}), 2);
         const e: linux.E = if (err == error.ExecFailed) builders.exec_errno else .NOENT;
@@ -3073,6 +3077,8 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
     if (r.spec.build_dir) |bd| try j_entries.append(a, .{ .key = "build_dir", .value = Py.s(admin.abspath(a, bd)) });
     if (r.spec.end_condition.len > 0) try j_entries.append(a, .{ .key = "end_condition", .value = Py.s(r.spec.end_condition) });
     if (r.spec.allow_abi_change) try j_entries.append(a, .{ .key = "allow_abi_change", .value = .{ .bool = true } });
+    // A resumed run calls the preparation program with the same argv.
+    if (r.spec.prepare_args.len > 0) try j_entries.append(a, .{ .key = "prepare_args", .value = pyList(a, r.spec.prepare_args) });
     r.journal = .{ .dict = j_entries.items };
     try guardRecordedStage(r);
     admin.makeRunDir(a, r.spec.state_root, run_id) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.state_root)});
@@ -3098,6 +3104,8 @@ fn specFromJournal(a: Allocator, state_root: []const u8, run_id: []const u8, j: 
     if (pyfmt.get(j, "module_rels")) |v| if (v == .list) for (v.list) |x| if (x == .str) rels.append(a, x.str) catch oom();
     var args: std.ArrayList([]const u8) = .empty;
     if (pyfmt.get(j, "eb_args")) |v| if (v == .list) for (v.list) |x| if (x == .str) args.append(a, x.str) catch oom();
+    var prepare_args: std.ArrayList([]const u8) = .empty;
+    if (pyfmt.get(j, "prepare_args")) |v| if (v == .list) for (v.list) |x| if (x == .str) prepare_args.append(a, x.str) catch oom();
     const grace = pyfmt.get(j, "grace_hours");
     return .{
         .software = s(pyfmt.get(j, "software")),
@@ -3117,6 +3125,7 @@ fn specFromJournal(a: Allocator, state_root: []const u8, run_id: []const u8, j: 
         .require_exchange = pyfmt.truthy(pyfmt.get(j, "require_exchange")),
         .lock_timeout = lock_timeout,
         .prepare_executable = if (pyfmt.get(j, "prepare_executable")) |p| (if (p == .str) p.str else null) else null,
+        .prepare_args = prepare_args.items,
         .ledger_config = if (pyfmt.get(j, "ledger_config")) |p| (if (p == .str and p.str.len > 0) p.str else null) else null,
         .build_dir = if (pyfmt.get(j, "build_dir")) |p| (if (p == .str and p.str.len > 0) p.str else null) else null,
         .end_condition = s(pyfmt.get(j, "end_condition")),

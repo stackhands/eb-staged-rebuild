@@ -44,6 +44,8 @@ pub const Spec = struct {
     skip_live_check: bool = false,
     lock_timeout: ?f64 = null,
     prepare_executable: ?[]const u8 = null,
+    /// Arguments passed to the preparation program before the context path.
+    prepare_args: []const []const u8 = &.{},
     ledger_config: ?[]const u8 = null,
     build_dir: ?[]const u8 = null,
     min_free_bytes: ?u128 = null,

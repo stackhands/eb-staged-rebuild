@@ -76,7 +76,7 @@ usage: eb\-staged\-rebuild run [\-h] [\-\-software SOFTWARE] [\-\-modules MODULE
                              [\-\-grace\-hours GRACE_HOURS] [\-\-dry\-run]
                              [\-\-module NAME/VERSION] [\-\-run\-id RUN_ID]
                              [\-\-lock\-timeout LOCK_TIMEOUT] [\-\-skip\-live\-check]
-                             [\-\-prepare PREPARE]
+                             [\-\-prepare PREPARE] [\-\-prepare\-arg ARG]
                              [\-\-ledger\-config LEDGER_CONFIG] [\-\-build\-dir DIR]
                              [\-\-min\-free\-bytes BYTES] [\-\-require\-exchange]
                              [\-\-verify] [\-\-force] [\-\-end\-condition TEXT]
@@ -131,6 +131,9 @@ unsandboxed install\-path fallback
 \fB\-\-prepare\fR \fI\,PREPARE\/\fR
 executable called with a directory\-swap context JSON before the live directory
 is exchanged
+.TP
+\fB\-\-prepare\-arg\fR \fI\,ARG\/\fR
+an argument PREPARE gets before the context JSON; repeatable, in order
 
 .TP
 \fB\-\-ledger\-config\fR \fI\,LEDGER_CONFIG\/\fR

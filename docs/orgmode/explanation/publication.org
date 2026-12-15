@@ -18,7 +18,7 @@ A failure part way must not leave a module file that names a tree it does not be
 
 After the build and its checks, the run goes through these steps under the state root's lock, and records each in its journal before it goes on:
 
-1. A /preparation program/, if =--prepare= names one, gets the path of a JSON file that describes the publication, and may set permissions on the new tree and on the new module file; [[file:../howto/set-permissions.org][Set the permissions of a rebuild before it goes live]] has an example.
+1. A /preparation program/, if =--prepare= names one, gets the arguments =--prepare-arg= gives it, in order, then the path of a JSON file that describes the publication, and may set permissions on the new tree and on the new module file; [[file:../howto/set-permissions.org][Set the permissions of a rebuild before it goes live]] has an example.
    It has to exit 0 and leave the tree complete.
 2. With =--verify=, the checks of =verify=: that the libraries each program needs are found, that no file names the build directory or a temporary directory of EasyBuild, that Lmod loads the new module files, and that publishing would not change who may use the installation; [[file:../reference/verify.org][The checks before publication]] lists them.
    A generation that fails stays =built=, with nothing recorded in the ledger, unless =--force= publishes it all the same.
