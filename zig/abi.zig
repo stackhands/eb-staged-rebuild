@@ -63,7 +63,13 @@ fn refusal(err: elfinfo.Error, bytes: []const u8) []const u8 {
 /// The names of `iface` copied into `a`, which outlives the file bytes.
 fn own(a: Allocator, iface: Interface) Allocator.Error!Interface {
     const symbols = try a.alloc(elfinfo.ExportedSymbol, iface.symbols.len);
-    for (iface.symbols, symbols) |s, *slot| slot.* = .{ .name = try a.dupe(u8, s.name), .kind = s.kind, .size = s.size };
+    for (iface.symbols, symbols) |s, *slot| slot.* = .{
+        .name = try a.dupe(u8, s.name),
+        .kind = s.kind,
+        .size = s.size,
+        .version = if (s.version) |v| try a.dupe(u8, v) else null,
+        .hidden = s.hidden,
+    };
     const versions = try a.alloc([]const u8, iface.versions.len);
     for (iface.versions, versions) |v, *slot| slot.* = try a.dupe(u8, v);
     return .{ .soname = if (iface.soname) |n| try a.dupe(u8, n) else null, .symbols = symbols, .versions = versions };
@@ -153,6 +159,10 @@ pub fn readConsumer(a: Allocator, path: []const u8) Allocator.Error!ReadConsumer
     return consumerOfBytes(a, mapped.bytes);
 }
 
+fn symbolBaseName(name: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, name, '@')) |at| name[0..at] else name;
+}
+
 /// `report` as it concerns `consumers`: a missing symbol counts only when
 /// one of them imports it, and a resized data symbol counts only when one of
 /// them has a copy relocation for it. A symbol of the second kind that no
@@ -168,17 +178,20 @@ pub fn restrict(a: Allocator, report: Report, consumers: []const Consumer) Alloc
     const out = try a.alloc(Finding, report.findings.len);
     for (report.findings, out) |f, *slot| {
         var missing: std.ArrayList([]const u8) = .empty;
-        for (f.missing_symbols) |name| if (imported.contains(name)) try missing.append(a, name);
+        for (f.missing_symbols) |name| if (imported.contains(symbolBaseName(name))) try missing.append(a, name);
         var broken: std.ArrayList(Resized) = .empty;
         var loose: std.ArrayList(Resized) = .empty;
         for (f.resized_objects) |r| {
             if (copied.contains(r.name)) try broken.append(a, r) else try loose.append(a, r);
         }
+        var kinds: std.ArrayList(ChangedKind) = .empty;
+        for (f.changed_kinds) |ck| if (imported.contains(ck.name)) try kinds.append(a, ck);
         slot.* = .{
             .soname = f.soname,
             .missing_symbols = missing.items,
             .resized_objects = broken.items,
             .resized_unreferenced = loose.items,
+            .changed_kinds = kinds.items,
             .missing_versions = f.missing_versions,
         };
     }
@@ -188,6 +201,7 @@ pub fn restrict(a: Allocator, report: Report, consumers: []const Consumer) Alloc
 // ---- comparison -----------------------------------------------------------
 
 pub const Resized = elfinfo.Resized;
+pub const ChangedKind = elfinfo.ChangedKind;
 
 /// What one library of the current provider has that the library of the same
 /// SONAME in the new tree does not.
@@ -196,12 +210,18 @@ pub const Finding = struct {
     missing_symbols: []const []const u8,
     resized_objects: []const Resized,
     missing_versions: []const []const u8,
+    /// Symbols whose ELF type class changed incompatibly (`func <-> object/tls`
+    /// or `object <-> tls`; `func <-> ifunc` is compatible).
+    changed_kinds: []const ChangedKind = &.{},
     /// With consumers: the resized data symbols that none of them copies.
     /// They do not make a finding.
     resized_unreferenced: []const Resized = &.{},
 
     pub fn clean(self: Finding) bool {
-        return self.missing_symbols.len == 0 and self.resized_objects.len == 0 and self.missing_versions.len == 0;
+        return self.missing_symbols.len == 0 and
+            self.resized_objects.len == 0 and
+            self.changed_kinds.len == 0 and
+            self.missing_versions.len == 0;
     }
 };
 
@@ -226,10 +246,22 @@ fn lessText(_: void, x: []const u8, y: []const u8) bool {
 /// The differences between two interfaces of one SONAME.
 pub fn diff(a: Allocator, name: []const u8, old: Interface, new: Interface) Allocator.Error!Finding {
     const d = try elfinfo.diff(a, old, new);
+    const missing: []const []const u8 = if (d.missing_versioned_symbols.len == 0)
+        d.missing_symbols
+    else blk: {
+        var combined: std.ArrayList([]const u8) = .empty;
+        try combined.appendSlice(a, d.missing_symbols);
+        for (d.missing_versioned_symbols) |mv| {
+            try combined.append(a, try a.print("{s}@{s}", .{ mv.name, mv.version }));
+        }
+        std.mem.sort([]const u8, combined.items, {}, lessText);
+        break :blk combined.items;
+    };
     return .{
         .soname = name,
-        .missing_symbols = d.missing_symbols,
+        .missing_symbols = missing,
         .resized_objects = d.resized_objects,
+        .changed_kinds = d.changed_kinds,
         .missing_versions = d.missing_versions,
     };
 }
@@ -343,6 +375,17 @@ pub fn lines(a: Allocator, report: Report, old_tree: []const u8, new_tree: []con
                 .{ f.soname, new_tree, f.resized_objects.len, old_tree, try joined(a, shown.items) },
             ));
         }
+        if (f.changed_kinds.len > 0) {
+            var shown: std.ArrayList([]const u8) = .empty;
+            for (f.changed_kinds) |ck| {
+                const label = if (ck.version) |v| try a.print("{s}@{s}", .{ ck.name, v }) else ck.name;
+                try shown.append(a, try a.print("{s} ({s} to {s})", .{ label, @tagName(ck.old), @tagName(ck.new) }));
+            }
+            try out.append(a, try a.print(
+                "{s} in {s} changes the ELF symbol type of {d} symbol(s) of {s}: {s}",
+                .{ f.soname, new_tree, f.changed_kinds.len, old_tree, try joined(a, shown.items) },
+            ));
+        }
         if (f.missing_versions.len > 0)
             try out.append(a, try a.print("{s} in {s} lacks {d} symbol version definition(s) that {s} has: {s}", .{
                 f.soname, new_tree, f.missing_versions.len, old_tree, try joined(a, f.missing_versions),
@@ -387,10 +430,24 @@ pub fn toPy(a: Allocator, report: Report) Allocator.Error!Py {
         try entries.append(a, .{ .key = "missing_symbols", .value = try stringList(a, f.missing_symbols) });
         try entries.append(a, .{ .key = "resized_objects", .value = try resizedList(a, f.resized_objects) });
         if (report.scoped) try entries.append(a, .{ .key = "resized_unreferenced", .value = try resizedList(a, f.resized_unreferenced) });
+        if (f.changed_kinds.len > 0) try entries.append(a, .{ .key = "changed_kinds", .value = try changedKindsList(a, f.changed_kinds) });
         try entries.append(a, .{ .key = "missing_versions", .value = try stringList(a, f.missing_versions) });
         slot.* = .{ .key = f.soname, .value = .{ .dict = entries.items } };
     }
     return .{ .dict = out };
+}
+
+fn changedKindsList(a: Allocator, items: []const ChangedKind) Allocator.Error!Py {
+    const out = try a.alloc(Py, items.len);
+    for (items, out) |ck, *cell| {
+        const label = if (ck.version) |v| try a.print("{s}@{s}", .{ ck.name, v }) else ck.name;
+        cell.* = .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "name", .value = Py.s(label) },
+            .{ .key = "old", .value = Py.s(@tagName(ck.old)) },
+            .{ .key = "new", .value = Py.s(@tagName(ck.new)) },
+        }) };
+    }
+    return .{ .list = out };
 }
 
 fn resizedList(a: Allocator, items: []const Resized) Allocator.Error!Py {
@@ -1163,4 +1220,50 @@ test "toPy adds resized_unreferenced only to a scoped report" {
     const scoped = try toPy(a, .{ .findings = &.{finding}, .scoped = true });
     try std.testing.expectEqual(@as(usize, 4), scoped.dict[0].value.dict.len);
     try std.testing.expectEqualStrings("resized_unreferenced", scoped.dict[0].value.dict[2].key);
+}
+
+test "diff and restrict catch versioned symbol moves and incompatible kind transitions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old: Interface = .{
+        .soname = "libv.so.1",
+        .symbols = &.{
+            .{ .name = "keep", .kind = .func, .size = 8, .version = "V_1", .hidden = true },
+            .{ .name = "keep", .kind = .func, .size = 8, .version = "V_2", .hidden = false },
+            .{ .name = "moved", .kind = .func, .size = 8, .version = "V_1", .hidden = false },
+            .{ .name = "turned_data", .kind = .func, .size = 8 },
+            .{ .name = "turned_ifunc", .kind = .func, .size = 8 },
+        },
+        .versions = &.{ "V_1", "V_2" },
+    };
+    const new: Interface = .{
+        .soname = "libv.so.1",
+        .symbols = &.{
+            .{ .name = "keep", .kind = .func, .size = 8, .version = "V_1", .hidden = true },
+            .{ .name = "keep", .kind = .func, .size = 8, .version = "V_2", .hidden = false },
+            .{ .name = "moved", .kind = .func, .size = 8, .version = "V_2", .hidden = false },
+            .{ .name = "turned_data", .kind = .object, .size = 8 },
+            .{ .name = "turned_ifunc", .kind = .ifunc, .size = 8 },
+        },
+        .versions = &.{ "V_1", "V_2" },
+    };
+    const f = try diff(a, "libv.so.1", old, new);
+    try std.testing.expect(!f.clean());
+    try std.testing.expectEqual(@as(usize, 1), f.missing_symbols.len);
+    try std.testing.expectEqualStrings("moved@V_1", f.missing_symbols[0]);
+    try std.testing.expectEqual(@as(usize, 1), f.changed_kinds.len);
+    try std.testing.expectEqualStrings("turned_data", f.changed_kinds[0].name);
+    const out_lines = try lines(a, .{ .findings = &.{f} }, "/old", "/new");
+    try std.testing.expectEqual(@as(usize, 2), out_lines.len);
+    try std.testing.expect(std.mem.indexOf(u8, out_lines[1], "changes the ELF symbol type") != null);
+    const py = try toPy(a, .{ .findings = &.{f} });
+    try std.testing.expectEqual(@as(usize, 4), py.dict[0].value.dict.len);
+    // Consumer importing `moved` and `turned_data` keeps both; importing neither clears both.
+    const kept = try restrict(a, .{ .findings = &.{f} }, &.{.{ .imports = &.{ "moved", "turned_data" }, .copied = &.{} }});
+    try std.testing.expect(!kept.clean());
+    try std.testing.expectEqual(@as(usize, 1), kept.findings[0].missing_symbols.len);
+    try std.testing.expectEqual(@as(usize, 1), kept.findings[0].changed_kinds.len);
+    const dropped = try restrict(a, .{ .findings = &.{f} }, &.{.{ .imports = &.{"keep"}, .copied = &.{} }});
+    try std.testing.expect(dropped.clean());
 }

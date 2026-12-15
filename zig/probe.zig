@@ -14,6 +14,7 @@ const proc = common.proc;
 const json = common.json;
 const pytext = common.pytext;
 const cli = common.cli;
+const mount_table = common.mountinfo;
 const Allocator = std.mem.Allocator;
 const Py = json.Py;
 
@@ -265,7 +266,10 @@ fn isDir(path: []const u8) bool {
     return st.isDir();
 }
 
-/// filesystem(): the longest /proc/mounts entry covering the path.
+/// filesystem(): the active mount entry covering `path`, matched first by
+/// `statx.mnt_id` against `/proc/self/mountinfo` (exact, immune to overmounts
+/// and path-prefix ambiguity) and falling back to the deepest covering target
+/// with full kernel octal unescaping.
 fn filesystem(a: Allocator, path: []const u8) Py {
     const base = if (isDir(path)) path else blk: {
         const dn = std.fs.path.dirname(path) orelse "";
@@ -273,34 +277,32 @@ fn filesystem(a: Allocator, path: []const u8) Py {
     };
     var rb: [sys.path_max]u8 = undefined;
     const target = a.dupe(u8, fsx.realpath(fsx.cwd, base, &rb) catch base) catch base;
+    const target_mnt_id: u64 = if (comptime @hasField(fsx.Stat, "mnt_id"))
+        (if (fsx.statAt(fsx.cwd, target, true)) |st| st.mnt_id else |_| 0)
+    else
+        0;
     var d: D = .empty;
-    const f = pathwalk.openFile("/proc/mounts", true) catch |err| {
-        put(a, &d, "error", Py.s(osText(a, err, "/proc/mounts")));
+    const f = pathwalk.openFile("/proc/self/mountinfo", true) catch |err| {
+        put(a, &d, "error", Py.s(osText(a, err, "/proc/self/mountinfo")));
         put(a, &d, "path", Py.s(target));
         return .{ .dict = d.items };
     };
     defer sys.close(f.fd);
     const data = fsx.readAll(a, f.fd, 16 << 20) catch "";
-    var best_mount: ?[]const u8 = null;
-    var best: D = .empty;
-    var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |l| {
-        const parts = pytext.pySplit(a, l) catch continue;
-        if (parts.len < 3) continue;
-        const mount = std.mem.replaceOwned(u8, a, parts[1], "\\040", " ") catch continue;
-        const trimmed = std.mem.trimEnd(u8, mount, "/");
-        const covers = std.mem.eql(u8, target, mount) or (std.mem.startsWith(u8, target, trimmed) and target.len > trimmed.len and target[trimmed.len] == '/');
-        if (!covers) continue;
-        if (best_mount == null or mount.len > best_mount.?.len) {
-            best_mount = mount;
-            best = .empty;
-            put(a, &best, "device", Py.s(parts[0]));
-            put(a, &best, "mount", Py.s(mount));
-            put(a, &best, "fstype", Py.s(parts[2]));
-            put(a, &best, "path", Py.s(target));
-        }
+    const list = mount_table.entries(a, data) catch &.{};
+    const by_id: ?mount_table.Entry = if (comptime @hasDecl(mount_table, "findById"))
+        mount_table.findById(list, target_mnt_id)
+    else
+        null;
+    const chosen = by_id orelse mount_table.holdingMount(list, target);
+    if (chosen) |m| {
+        var best: D = .empty;
+        put(a, &best, "device", Py.s(m.source));
+        put(a, &best, "mount", Py.s(m.target));
+        put(a, &best, "fstype", Py.s(m.fstype));
+        put(a, &best, "path", Py.s(target));
+        return .{ .dict = best.items };
     }
-    if (best_mount != null) return .{ .dict = best.items };
     put(a, &d, "path", Py.s(target));
     put(a, &d, "fstype", .null);
     return .{ .dict = d.items };
@@ -633,35 +635,30 @@ const MS_NOATIME = 1 << 10;
 const MS_NODIRATIME = 1 << 11;
 const MS_RELATIME = 1 << 21;
 
-// statfs f_flags bits, linux/statfs.h.
-const ST_NOSUID = 0x2;
-const ST_NODEV = 0x4;
-const ST_NOEXEC = 0x8;
-const ST_NOATIME = 0x400;
-const ST_NODIRATIME = 0x800;
-const ST_RELATIME = 0x1000;
+// statfs f_flags bits from zig_common.fsprofile.ST (linux/statfs.h).
+const ST = common.fsprofile.ST;
 
 /// The mount(2) flags for the statfs FLAGS of a mount that a user namespace
 /// locks: a bind remount inside one that leaves any of them out fails with
 /// EPERM, so the read-only remount carries them over, as bwrap does.
 fn lockedMountFlags(flags: usize) u32 {
     var out: u32 = 0;
-    if (flags & ST_NOSUID != 0) out |= MS_NOSUID;
-    if (flags & ST_NODEV != 0) out |= MS_NODEV;
-    if (flags & ST_NOEXEC != 0) out |= MS_NOEXEC;
-    if (flags & ST_NOATIME != 0) out |= MS_NOATIME;
-    if (flags & ST_NODIRATIME != 0) out |= MS_NODIRATIME;
-    if (flags & ST_RELATIME != 0) out |= MS_RELATIME;
+    if (flags & ST.nosuid != 0) out |= MS_NOSUID;
+    if (flags & ST.nodev != 0) out |= MS_NODEV;
+    if (flags & ST.noexec != 0) out |= MS_NOEXEC;
+    if (flags & ST.noatime != 0) out |= MS_NOATIME;
+    if (flags & ST.nodiratime != 0) out |= MS_NODIRATIME;
+    if (flags & ST.relatime != 0) out |= MS_RELATIME;
     return out;
 }
 
 test "the read-only remount keeps the flags a user namespace locks" {
     try std.testing.expectEqual(@as(u32, 0), lockedMountFlags(0));
     // /dev/shm on a common host: rw,nosuid,nodev,relatime.
-    try std.testing.expectEqual(@as(u32, MS_NOSUID | MS_NODEV | MS_RELATIME), lockedMountFlags(ST_NOSUID | ST_NODEV | ST_RELATIME));
+    try std.testing.expectEqual(@as(u32, MS_NOSUID | MS_NODEV | MS_RELATIME), lockedMountFlags(ST.nosuid | ST.nodev | ST.relatime));
     try std.testing.expectEqual(
         @as(u32, MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME),
-        lockedMountFlags(ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_NOATIME | ST_NODIRATIME | ST_RELATIME),
+        lockedMountFlags(ST.nosuid | ST.nodev | ST.noexec | ST.noatime | ST.nodiratime | ST.relatime),
     );
     // ST_RDONLY (0x1) and the bits mount(2) has no lock for are not carried.
     try std.testing.expectEqual(@as(u32, 0), lockedMountFlags(0x1 | 0x40 | 0x80));
@@ -760,7 +757,42 @@ pub fn sandboxMain(a: Allocator, env: Env, args: []const []const u8) u8 {
     return sandbox_setup_exit;
 }
 
-/// _protect: bind the directory onto itself, then remount it read-only.
+/// Linux `struct mount_attr` for `mount_setattr(2)`. Invoked via `syscall5`
+/// directly (Zig 0.17.1's `std.os.linux.mount_setattr` wrapper takes 3 args).
+const MountAttr = extern struct {
+    attr_set: u64 = 0,
+    attr_clr: u64 = 0,
+    propagation: u64 = 0,
+    userns_fd: u64 = 0,
+};
+
+fn remountSubtreeReadonly(a: Allocator, target: []const u8) ?[]const u8 {
+    const f = pathwalk.openFile("/proc/self/mountinfo", true) catch |err|
+        return a.print("open /proc/self/mountinfo: {s}", .{osText(a, err, "/proc/self/mountinfo")}) catch "mountinfo failed";
+    defer sys.close(f.fd);
+    const data = fsx.readAll(a, f.fd, 16 << 20) catch return "mountinfo read failed";
+    const list = mount_table.entries(a, data) catch return "mountinfo parse failed";
+    var saw_target = false;
+    for (list) |m| {
+        if (!mount_table.mountCovers(target, m.target)) continue;
+        if (std.mem.eql(u8, m.target, target)) saw_target = true;
+        var zb: [sys.path_max:0]u8 = undefined;
+        const z = sys.z(&zb, m.target) catch return "path too long";
+        const sf = fsx.statfs(m.target) catch |err|
+            return a.print("statfs {s}: {s}", .{ m.target, osText(a, err, m.target) }) catch "statfs failed";
+        const locked = lockedMountFlags(@bitCast(sf.flags));
+        const e = mountRaw(z.ptr, z.ptr, MS_BIND | MS_REMOUNT | MS_RDONLY | locked);
+        if (e != .SUCCESS) return a.print("mount {s}: {s}", .{ m.target, strerror(e) }) catch "mount failed";
+    }
+    if (!saw_target) return a.print("mount {s}: missing from /proc/self/mountinfo", .{target}) catch "mount missing";
+    return null;
+}
+
+/// _protect: bind the directory onto itself, then mark it and every nested
+/// submount read-only. Prefers the FD-based mount API (`open_tree(OPEN_TREE_CLONE)`
+/// + `mount_setattr(AT_EMPTY_PATH|AT_RECURSIVE, MOUNT_ATTR_RDONLY)` + `move_mount`,
+/// zero writable window); falls back to `MS_BIND|MS_REC` + `mount_setattr` +
+/// `/proc/self/mountinfo` recursive remounting on older kernels or locked userns.
 /// Null on success, else the reason.
 fn protect(a: Allocator, path_in: []const u8) ?[]const u8 {
     var rb: [sys.path_max]u8 = undefined;
@@ -770,15 +802,36 @@ fn protect(a: Allocator, path_in: []const u8) ?[]const u8 {
     if (!st.isDir()) return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
     var zb: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&zb, path) catch return "path too long";
-    var e = mountRaw(z.ptr, z.ptr, MS_BIND | MS_REC);
+    if (comptime @hasDecl(common, "mount")) {
+        if (common.mount.bindReadonlyDetached(z, z)) |_| {
+            return null;
+        } else |err| switch (err) {
+            error.Unsupported, error.AccessDenied, error.InvalidArgument => {},
+            else => return a.print("mount {s}: {s}", .{ path, osText(a, err, path) }) catch "mount failed",
+        }
+    }
+    const e = mountRaw(z.ptr, z.ptr, MS_BIND | MS_REC);
     if (e != .SUCCESS) return a.print("mount {s}: {s}", .{ path, strerror(e) }) catch "mount failed";
-    var info: run_mod.StatFs = undefined;
-    const sr = linux.syscall2(.statfs, @intFromPtr(z.ptr), @intFromPtr(&info));
-    if (linux.errno(sr) != .SUCCESS) return a.print("statfs {s}: {s}", .{ path, strerror(linux.errno(sr)) }) catch "statfs failed";
-    const locked = lockedMountFlags(@bitCast(info.flags));
-    e = mountRaw(z.ptr, z.ptr, MS_BIND | MS_REMOUNT | MS_RDONLY | locked);
-    if (e != .SUCCESS) return a.print("mount {s}: {s}", .{ path, strerror(e) }) catch "mount failed";
-    return null;
+    var attr: MountAttr = .{ .attr_set = 1 }; // MOUNT_ATTR_RDONLY
+    const rc = linux.syscall5(
+        .mount_setattr,
+        @as(u32, @bitCast(@as(i32, linux.AT.FDCWD))),
+        @intFromPtr(z.ptr),
+        linux.AT.RECURSIVE,
+        @intFromPtr(&attr),
+        @sizeOf(MountAttr),
+    );
+    return switch (linux.errno(rc)) {
+        .SUCCESS => null,
+        // Linux 5.12-5.14 can reject mount_setattr inside an unprivileged user
+        // namespace with EINVAL/EPERM on mounts carrying locked parent flags.
+        .NOSYS, .INVAL, .OPNOTSUPP, .PERM => blk: {
+            var canon_buf: [sys.path_max]u8 = undefined;
+            const canon = fsx.realpath(fsx.cwd, path, &canon_buf) catch path;
+            break :blk remountSubtreeReadonly(a, canon);
+        },
+        else => |se| a.print("mount_setattr {s}: {s}", .{ path, strerror(se) }) catch "mount_setattr failed",
+    };
 }
 
 /// _parent_id: the id of the parent namespace that `inner` maps to in the

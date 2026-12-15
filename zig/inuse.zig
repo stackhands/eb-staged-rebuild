@@ -245,18 +245,27 @@ fn resetDirentFault() void {
 const HeldStat = struct {
     dev: u64,
     ino: u64,
+    mnt_id: u64 = 0,
+    mount_root: bool = false,
     directory: bool,
     link: bool,
 };
 
 /// statx of `name` relative to `dir`. A symbolic link is not followed.
 /// With `AT_NO_AUTOMOUNT`, statx on an automount point returns the autofs
-/// node and triggers no mount.
+/// node and triggers no mount. Requests `STATX_MNT_ID` so same-device bind
+/// mounts are detected alongside cross-device mounts.
 fn statNoAutomount(dir: linux.fd_t, name: []const u8) sys.Error!HeldStat {
     var zbuf: [sys.path_max:0]u8 = undefined;
     var x: linux.Statx = undefined;
     const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
-    _ = try sys.call(linux.statx, .{ dir, (try sys.z(&zbuf, name)).ptr, flags, linux.STATX{ .TYPE = true, .INO = true }, &x });
+    _ = try sys.call(linux.statx, .{ dir, (try sys.z(&zbuf, name)).ptr, flags, linux.STATX{ .TYPE = true, .INO = true, .MNT_ID = true }, &x });
+    return heldStat(x);
+}
+
+fn fstatHeld(fd: linux.fd_t) sys.Error!HeldStat {
+    var x: linux.Statx = undefined;
+    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH, linux.STATX{ .TYPE = true, .INO = true, .MNT_ID = true }, &x });
     return heldStat(x);
 }
 
@@ -268,9 +277,18 @@ fn heldStat(x: linux.Statx) sys.Error!HeldStat {
     return .{
         .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
         .ino = x.ino,
+        .mnt_id = if (x.mask.MNT_ID) x.mnt_id else 0,
+        .mount_root = x.attributes_mask.MOUNT_ROOT and x.attributes.MOUNT_ROOT,
         .directory = mode & fsx.S.IFMT == fsx.S.IFDIR,
         .link = mode & fsx.S.IFMT == fsx.S.IFLNK,
     };
+}
+
+fn sameMountHeld(st: HeldStat, dev: u64, root_mnt_id: u64) bool {
+    if (st.dev != dev) return false;
+    if (st.mount_root) return false;
+    if (root_mnt_id != 0 and st.mnt_id != 0 and st.mnt_id != root_mnt_id) return false;
+    return true;
 }
 
 /// One open directory in the iterative listing. The buffer is this level's
@@ -315,6 +333,7 @@ fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux
         sys.close(dir);
         return error.NameTooLong;
     }
+    const root_mnt_id: u64 = if (fstatHeld(dir)) |rs| rs.mnt_id else |_| 0;
     var levels: std.ArrayList(WalkLevel) = .empty;
     defer levels.deinit(walk_allocator);
     pushLevel(&levels, dir);
@@ -362,12 +381,22 @@ fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux
             releaseLevels(&levels);
             return err;
         };
-        if (!st.directory or st.link or st.dev != dev) continue;
+        if (!st.directory or st.link or !sameMountHeld(st, dev, root_mnt_id)) continue;
         const child = sys.openat(dir_fd, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
             if (missing(err)) continue;
             releaseLevels(&levels);
             return err;
         };
+        const child_st = fstatHeld(child) catch |err| {
+            sys.close(child);
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (!sameMountHeld(child_st, dev, root_mnt_id)) {
+            sys.close(child);
+            continue;
+        }
         if (depth + levels.items.len >= sys.path_max) {
             sys.close(child);
             releaseLevels(&levels);
@@ -2020,6 +2049,10 @@ test "a file listed after a large subdirectory is still found" {
     }
     const root = try sys.openat(fsx.cwd, tree, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
     defer sys.close(root);
+    // Create sibling files both before and after `sub` so filesystems that
+    // iterate in creation order, reverse-creation order (tmpfs), or hash
+    // order (ext4 dir_index) all list at least one sibling after `sub`.
+    try createFile(root, "a00");
     _ = try sys.call(linux.mkdirat, .{ root, @as([*:0]const u8, "sub"), @as(linux.mode_t, 0o755) });
     const wide = try sys.openat(root, "sub", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
     defer sys.close(wide);

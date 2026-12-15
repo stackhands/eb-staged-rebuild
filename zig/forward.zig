@@ -119,14 +119,25 @@ fn trusted(a: Allocator, o: Options, live: []const u8, target: []const u8) bool 
 }
 
 /// Whether `target` is a hidden generation of `live`: a sibling named
-/// `.VERSION.RUN_ID`.
+/// `.VERSION.RUN_ID` with a non-empty run id.
 fn isGeneration(live: []const u8, target: []const u8) bool {
     const dir = std.fs.path.dirname(live) orelse return false;
     const tdir = std.fs.path.dirname(target) orelse return false;
     if (!std.mem.eql(u8, dir, tdir)) return false;
-    const prefix_ok = std.mem.startsWith(u8, std.fs.path.basename(target), ".");
-    const want = std.fmt.allocPrint(std.heap.page_allocator, ".{s}.", .{std.fs.path.basename(live)}) catch return false;
-    return prefix_ok and std.mem.startsWith(u8, std.fs.path.basename(target), want);
+    const lbase = std.fs.path.basename(live);
+    const tbase = std.fs.path.basename(target);
+    return tbase.len > lbase.len + 2 and
+        tbase[0] == '.' and
+        std.mem.eql(u8, tbase[1 .. 1 + lbase.len], lbase) and
+        tbase[1 + lbase.len] == '.';
+}
+
+test "isGeneration requires matching parent and non-empty run id" {
+    try std.testing.expect(isGeneration("/sw/demo/1.0", "/sw/demo/.1.0.run-42"));
+    try std.testing.expect(!isGeneration("/sw/demo/1.0", "/sw/demo/.1.0."));
+    try std.testing.expect(!isGeneration("/sw/demo/1.0", "/sw/demo/.1.0"));
+    try std.testing.expect(!isGeneration("/sw/demo/1.0", "/sw/other/.1.0.run-42"));
+    try std.testing.expect(!isGeneration("/sw/demo/1.0", "/sw/demo/1.0.run-42"));
 }
 
 test "cpuTarget reads the arch parts between software/linux and the next software" {

@@ -53,13 +53,21 @@ fn privateFile(a: Allocator, root: []const u8, name: []const u8) !bool {
     return st.isReg() and st.nlink == 1;
 }
 
+fn privateFileAt(dir: fsx.fd_t, name: []const u8) bool {
+    const st = fsx.statAt(dir, name, false) catch return true;
+    return st.isReg() and st.nlink == 1;
+}
+
 fn tighten(fd: fsx.fd_t) bool {
     return linux.errno(linux.fchmod(fd, 0o600)) == .SUCCESS;
 }
 
 /// Lock `root` the way `FileLock.acquire` does.
 /// `detail` receives an owned copy of the symlink component when the error is
-/// `Unsafe`.
+/// `Unsafe`. When `normalized` is absolute, pins the state root with
+/// `anchor.open` (`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)`)
+/// so no intermediate directory component can be swapped for a symlink between
+/// validation and lock acquisition.
 pub fn acquire(a: Allocator, root: []const u8, timeout_ms: ?u32, detail: *[]const u8) Error!state.RootLock {
     const normalized = fsx.absPath(a, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -70,6 +78,31 @@ pub fn acquire(a: Allocator, root: []const u8, timeout_ms: ?u32, detail: *[]cons
     if (offendingComponent(normalized)) |component| {
         detail.* = a.dupe(u8, component) catch return error.OutOfMemory;
         return error.Unsafe;
+    }
+    if (normalized.len > 0 and normalized[0] == '/') {
+        var note: []u8 = "";
+        if (common.anchor.open(a, normalized, .{ .create = true }, &note)) |pinned_val| {
+            var pinned = pinned_val;
+            defer pinned.deinit();
+            if (!privateFileAt(pinned.fd, ".lock")) return error.Gate;
+            if (!privateFileAt(pinned.fd, ".lock.posix")) return error.NotPrivate;
+            const lock = try state.RootLock.acquireFd(pinned.fd, normalized, timeout_ms);
+            if (!tighten(lock.gate) or !tighten(lock.posix)) {
+                releaseAfterError(lock);
+                return error.Unexpected;
+            }
+            return lock;
+        } else |err| {
+            switch (err) {
+                error.SymLink, error.Changed, error.Refused => {
+                    detail.* = if (note.len > 0) note else (a.dupe(u8, normalized) catch return error.OutOfMemory);
+                    return error.Unsafe;
+                },
+                else => {
+                    if (note.len > 0) a.free(note);
+                },
+            }
+        }
     }
     if (!(privateFile(a, normalized, ".lock") catch return error.OutOfMemory)) return error.Gate;
     if (!(privateFile(a, normalized, ".lock.posix") catch return error.OutOfMemory)) return error.NotPrivate;
