@@ -277,10 +277,7 @@ fn filesystem(a: Allocator, path: []const u8) Py {
     };
     var rb: [sys.path_max]u8 = undefined;
     const target = a.dupe(u8, fsx.realpath(fsx.cwd, base, &rb) catch base) catch base;
-    const target_mnt_id: u64 = if (comptime @hasField(fsx.Stat, "mnt_id"))
-        (if (fsx.statAt(fsx.cwd, target, true)) |st| st.mnt_id else |_| 0)
-    else
-        0;
+    const target_mnt_id: u64 = if (fsx.statAt(fsx.cwd, target, true)) |st| st.mnt_id else |_| 0;
     var d: D = .empty;
     const f = pathwalk.openFile("/proc/self/mountinfo", true) catch |err| {
         put(a, &d, "error", Py.s(osText(a, err, "/proc/self/mountinfo")));
@@ -290,10 +287,7 @@ fn filesystem(a: Allocator, path: []const u8) Py {
     defer sys.close(f.fd);
     const data = fsx.readAll(a, f.fd, 16 << 20) catch "";
     const list = mount_table.entries(a, data) catch &.{};
-    const by_id: ?mount_table.Entry = if (comptime @hasDecl(mount_table, "findById"))
-        mount_table.findById(list, target_mnt_id)
-    else
-        null;
+    const by_id: ?mount_table.Entry = mount_table.findById(list, target_mnt_id);
     const chosen = by_id orelse mount_table.holdingMount(list, target);
     if (chosen) |m| {
         var best: D = .empty;
@@ -802,13 +796,11 @@ fn protect(a: Allocator, path_in: []const u8) ?[]const u8 {
     if (!st.isDir()) return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
     var zb: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&zb, path) catch return "path too long";
-    if (comptime @hasDecl(common, "mount")) {
-        if (common.mount.bindReadonlyDetached(z, z)) |_| {
-            return null;
-        } else |err| switch (err) {
-            error.Unsupported, error.AccessDenied, error.InvalidArgument => {},
-            else => return a.print("mount {s}: {s}", .{ path, osText(a, err, path) }) catch "mount failed",
-        }
+    if (common.mount.bindReadonlyDetached(z, z)) |_| {
+        return null;
+    } else |err| switch (err) {
+        error.Unsupported, error.AccessDenied, error.InvalidArgument => {},
+        else => return a.print("mount {s}: {s}", .{ path, osText(a, err, path) }) catch "mount failed",
     }
     const e = mountRaw(z.ptr, z.ptr, MS_BIND | MS_REC);
     if (e != .SUCCESS) return a.print("mount {s}: {s}", .{ path, strerror(e) }) catch "mount failed";
