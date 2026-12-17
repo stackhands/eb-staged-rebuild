@@ -209,7 +209,7 @@ fn stateOpt(has_default: bool) argparse.OptionSpec {
 /// reported as missing.
 pub fn lstatKind(path: []const u8) []const u8 {
     if (path.len < sys.path_max) {
-        const st = fsx.statAt(fsx.cwd, path, false) catch return "missing";
+        const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return "missing";
         if (st.isLink()) return "symlink";
         if (st.isDir()) return "dir";
         if (st.isReg()) return "file";
@@ -239,7 +239,8 @@ fn generationComplete(a: Allocator, path: []const u8) bool {
     if (!std.mem.eql(u8, lstatKind(meta), "dir")) return false;
     const fd = pathwalk.openDir(meta, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch return false;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     while (it.next() catch return false) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
         const p = std.fs.path.join(a, &.{ meta, e.name }) catch continue;
@@ -390,17 +391,18 @@ pub fn runJournals(a: Allocator, state_root: []const u8) []const Py {
 fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py {
     var found: std.ArrayList(Py) = .empty;
     const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
-    const runs_st = fsx.statAt(fsx.cwd, runs, true) catch return &.{};
+    const runs_st = fsx.statAtFlags(fsx.cwd, runs, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return &.{};
     if (!runs_st.isDir()) return &.{};
     const fd = pathwalk.openDir(runs, true) catch |err| refuse("{s}", .{osError(a, err, runs)});
     defer sys.close(fd);
     var names: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(a, fd) catch oom();
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     while (it.next() catch |err| refuse("{s}", .{osError(a, err, runs)})) |e| names.append(a, a.dupe(u8, e.name) catch continue) catch oom();
     std.mem.sort([]const u8, names.items, {}, lessName);
     for (names.items) |n| {
         const p = std.fs.path.join(a, &.{ runs, n, "journal.json" }) catch continue;
-        const st = fsx.statAt(fsx.cwd, p, false) catch continue;
+        const st = fsx.statAtFlags(fsx.cwd, p, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch continue;
         if (!st.isReg()) continue;
         const j = if (checked) admin.loadOwnJournal(a, p) else loadJournal(a, p);
         if (checked) admin.checkRunJournal(a, state_root, n, j);

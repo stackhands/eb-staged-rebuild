@@ -13,8 +13,9 @@ import shutil
 import subprocess
 import unittest
 
-_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultfs.c")
 from tests.support import _compile_fuse_faultfs, _fuse_ready, _skip, _wait_mount
+
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultfs.c")
 
 
 class RetireDirFsyncTests(unittest.TestCase):

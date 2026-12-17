@@ -1,6 +1,7 @@
 //! Find the module files EasyBuild wrote and decide which install directory
 //! each names.
 const std = @import("std");
+const linux = std.os.linux;
 const common = @import("zig_common");
 const main_mod = @import("main.zig");
 const admin = @import("admin.zig");
@@ -95,15 +96,13 @@ fn walkOpened(
     modules_root: []const u8,
     dir_path: []const u8,
     fd: sys.fd_t,
+    dir_buf: []align(8) u8,
     files: *std.ArrayList([]const u8),
     links: *std.ArrayList(Link),
     why: *[]const u8,
 ) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(a, fd) catch {
-        sys.close(fd);
-        return error.OutOfMemory;
-    };
+    var it = fsx.DirIter.initBorrowed(fd, dir_buf);
     defer it.deinit(a);
     while (it.next() catch {
         sys.close(fd);
@@ -118,7 +117,7 @@ fn walkOpened(
             sys.close(fd);
             return error.OutOfMemory;
         };
-        const st = fsx.statAt(fd, name, false) catch |err| {
+        const st = fsx.statAtFlags(fd, name, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| {
             sys.close(fd);
             return refuseUnclassified(a, child, err, why);
         };
@@ -143,7 +142,7 @@ fn walkOpened(
     for (subdirs.items) |name| {
         const child = try std.fs.path.join(a, &.{ dir_path, name });
         const child_fd = try openWalkDir(a, child, modules_root, why);
-        try walkOpened(a, modules_root, child, child_fd, files, links, why);
+        try walkOpened(a, modules_root, child, child_fd, dir_buf, files, links, why);
     }
 }
 
@@ -157,13 +156,14 @@ fn walkOpened(
 pub fn walkModuleTree(a: Allocator, modules_root: []const u8, why: *[]const u8) Error!struct { files: []const []const u8, links: []const Link } {
     const root = admin.abspath(a, modules_root);
     if (root.len < sys.path_max) {
-        const st = fsx.statAt(fsx.cwd, root, false) catch return refuseNotDir(a, root, why);
+        const st = fsx.statAtFlags(fsx.cwd, root, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return refuseNotDir(a, root, why);
         if (st.isLink() or !st.isDir()) return refuseNotDir(a, root, why);
     }
     const fd = try openWalkDir(a, root, root, why);
     var files: std.ArrayList([]const u8) = .empty;
     var links: std.ArrayList(Link) = .empty;
-    try walkOpened(a, root, root, fd, &files, &links, why);
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    try walkOpened(a, root, root, fd, &dir_buf, &files, &links, why);
     std.mem.sort([]const u8, files.items, {}, lessText);
     std.mem.sort(Link, links.items, {}, lessLink);
     return .{ .files = files.items, .links = links.items };

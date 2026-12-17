@@ -284,7 +284,8 @@ pub fn index(a: Allocator, tree: []const u8) Allocator.Error![]const Lib {
         const dir_path = try std.fs.path.join(a, &.{ tree, sub });
         const dir = pathwalk.openDir(dir_path, true) catch continue;
         defer sys.close(dir);
-        var it = fsx.DirIter.init(a, dir) catch continue;
+        var dir_buf: [64 * 1024]u8 align(8) = undefined;
+        var it = fsx.DirIter.initBorrowed(dir, &dir_buf);
         defer it.deinit(a);
         while (it.next() catch null) |e| {
             if (e.name.len == 0) continue;

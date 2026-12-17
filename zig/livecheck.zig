@@ -69,15 +69,16 @@ fn walk(a: Allocator, root: []const u8, top: []const u8, rows: *std.ArrayList(Py
     var stack: std.ArrayList([]const u8) = .empty;
     defer stack.deinit(a);
     try stack.append(a, top);
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
     while (stack.pop()) |dir_path| {
         const fd = try pathwalk.openDir(dir_path, false);
         defer sys.close(fd);
-        var it = try fsx.DirIter.init(a, fd);
+        var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
         defer it.deinit(a);
         var subdirs: std.ArrayList([]const u8) = .empty;
         while (try it.next()) |e| {
             const child = try std.fs.path.join(a, &.{ dir_path, e.name });
-            const st = try fsx.statAt(fsx.cwd, child, false);
+            const st = try fsx.statAtCached(fsx.cwd, child, false);
             const rel = @import("modulefile.zig").relpath(a, child, root);
             if (st.isLink()) {
                 try rows.append(a, try row(a, rel, "symlink", st, try readlink(a, child)));
@@ -112,7 +113,7 @@ pub fn snapshot(a: Allocator, path: []const u8) !Py {
         .{ .key = "symlink", .value = .{ .bool = false } },
         .{ .key = "kind", .value = Py.s(kind) },
     }) };
-    const st = try fsx.statAt(fsx.cwd, path, false);
+    const st = try fsx.statAtFlags(fsx.cwd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.meta_statx_mask);
     var rows: std.ArrayList(Py) = .empty;
     try walk(a, path, path, &rows);
     std.mem.sort(Py, rows.items, {}, lessRow);
@@ -201,10 +202,12 @@ pub fn contentsSame(a: Allocator, x: Py, y: Py) bool {
 
 /// empty_real_dir: a real directory with no entries.
 pub fn emptyRealDir(a: Allocator, path: []const u8) bool {
+    _ = a;
     if (!std.mem.eql(u8, main_mod.lstatKind(path), "dir")) return false;
     const fd = pathwalk.openDir(path, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch return false;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     return (it.next() catch return false) == null;
 }
 
@@ -262,9 +265,7 @@ test "walk crosses a deep tree under a tight descriptor limit" {
     const seed: u64 = 0x5EEDC1;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const base = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/ebsr-livewalk-{d}", .{ here, linux.getpid() });
+    const base = try @import("testscratch.zig").alloc(gpa, "ebsr-livewalk");
     defer gpa.free(base);
     try common.atomic.makedirs(base);
 

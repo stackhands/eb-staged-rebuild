@@ -262,7 +262,7 @@ fn probeUsernsSandbox(a: Allocator, env: Env) Py {
 }
 
 fn isDir(path: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
     return st.isDir();
 }
 
@@ -277,7 +277,7 @@ fn filesystem(a: Allocator, path: []const u8) Py {
     };
     var rb: [sys.path_max]u8 = undefined;
     const target = a.dupe(u8, fsx.realpath(fsx.cwd, base, &rb) catch base) catch base;
-    const target_mnt_id: u64 = if (fsx.statAt(fsx.cwd, target, true)) |st| st.mnt_id else |_| 0;
+    const target_mnt_id: u64 = if (fsx.statAtFlags(fsx.cwd, target, linux.AT.STATX_DONT_SYNC, fsx.meta_statx_mask)) |st| st.mnt_id else |_| 0;
     var d: D = .empty;
     const f = pathwalk.openFile("/proc/self/mountinfo", true) catch |err| {
         put(a, &d, "error", Py.s(osText(a, err, "/proc/self/mountinfo")));
@@ -459,7 +459,7 @@ fn importBwrapKeys(a: Allocator, env: Env, eb_path: []const u8) ?[]const Py {
 }
 
 fn isFileFollow(p: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, p, true) catch return false;
+    const st = fsx.statAtFlags(fsx.cwd, p, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
     return st.isReg();
 }
 
@@ -792,7 +792,7 @@ fn protect(a: Allocator, path_in: []const u8) ?[]const u8 {
     var rb: [sys.path_max]u8 = undefined;
     const cwd = fsx.realpath(fsx.cwd, ".", &rb) catch "/";
     const path = if (path_in.len > 0 and path_in[0] == '/') path_in else (std.fs.path.join(a, &.{ cwd, path_in }) catch path_in);
-    const st = fsx.statAt(fsx.cwd, path, false) catch return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
+    const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
     if (!st.isDir()) return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
     var zb: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&zb, path) catch return "path too long";
@@ -859,8 +859,9 @@ fn dropToCaller(a: Allocator) ?[]const u8 {
 }
 
 fn readProc(a: Allocator, path: []const u8) []const u8 {
-    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY }, 0) catch return "";
+    const fd = fsx.openReadOnlyNoAtime(fsx.cwd, path, true) catch return "";
     defer sys.close(fd);
+    defer fsx.adviseDontNeed(fd);
     return fsx.readAll(a, fd, 1 << 16) catch "";
 }
 
@@ -896,9 +897,7 @@ test "probeRenameExchange cleans up its fsx.mkdtemp scratch directory" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const base = try std.fmt.allocPrint(a, "{s}/.zig-cache/esr-probe-mkdtemp-{d}", .{ here, linux.getpid() });
+    const base = try @import("testscratch.zig").alloc(a, "esr-probe-mkdtemp");
     try makedirs(a, base);
     defer fsx.deleteTree(a, fsx.cwd, base) catch {};
 
@@ -910,7 +909,8 @@ test "probeRenameExchange cleans up its fsx.mkdtemp scratch directory" {
     try std.testing.expect(saw_ok);
     const dir = try pathwalk.openDir(base, false);
     defer sys.close(dir);
-    var it = try fsx.DirIter.init(a, dir);
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(dir, &dir_buf);
     defer it.deinit(a);
     try std.testing.expectEqual(@as(?fsx.Entry, null), try it.next());
 }
