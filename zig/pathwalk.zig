@@ -3,6 +3,7 @@
 //! still names a real directory, file, or symlink. A component that cannot
 //! be classified is an error. It is never reported as absent.
 const std = @import("std");
+const linux = std.os.linux;
 const common = @import("zig_common");
 
 const sys = common.sys;
@@ -136,12 +137,12 @@ pub fn openDir(path: []const u8, follow_last: bool) sys.Error!sys.fd_t {
 /// by components, then the file name.
 pub fn openFile(path: []const u8, follow: bool) sys.Error!struct { fd: sys.fd_t, stat: fsx.Stat } {
     if (path.len < sys.path_max) {
-        const opened = try fsx.openRegular(fsx.cwd, path, follow);
+        const opened = try fsx.openRegularNoAtime(fsx.cwd, path, follow);
         return .{ .fd = opened.fd, .stat = opened.stat };
     }
     const slash = std.mem.lastIndexOfScalar(u8, path, '/');
     if (slash == null) {
-        const opened = try fsx.openRegular(fsx.cwd, path, follow);
+        const opened = try fsx.openRegularNoAtime(fsx.cwd, path, follow);
         return .{ .fd = opened.fd, .stat = opened.stat };
     }
     const parent = if (slash.? == 0) "/" else path[0..slash.?];
@@ -149,7 +150,7 @@ pub fn openFile(path: []const u8, follow: bool) sys.Error!struct { fd: sys.fd_t,
     if (name.len == 0) return error.NotFound;
     const fd = try unwrap(openFollow(parent));
     defer sys.close(fd);
-    const opened = try fsx.openRegular(fd, name, follow);
+    const opened = try fsx.openRegularNoAtime(fd, name, follow);
     return .{ .fd = opened.fd, .stat = opened.stat };
 }
 
@@ -161,7 +162,7 @@ fn kindOf(st: fsx.Stat) Kind {
 }
 
 fn statName(dir: sys.fd_t, name: []const u8, here: []const u8) Classified {
-    const st = fsx.statAt(dir, name, false) catch |err| {
+    const st = fsx.statAtFlags(dir, name, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| {
         if (err == error.NotFound) return .{ .kind = .missing };
         return .{ .failed = .{ .here = here, .err = err } };
     };
@@ -173,7 +174,7 @@ fn blockedKind(parent: sys.fd_t, comp: []const u8, here: []const u8, err: sys.Er
         sys.close(parent);
         return .{ .kind = .missing };
     }
-    const st = fsx.statAt(parent, comp, false) catch |sterr| {
+    const st = fsx.statAtFlags(parent, comp, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |sterr| {
         sys.close(parent);
         if (sterr == error.NotFound) return .{ .kind = .missing };
         return .{ .failed = .{ .here = here, .err = sterr } };
@@ -240,7 +241,7 @@ pub fn classifyUnder(root: []const u8, rel: []const u8) Classified {
         const comp = rel[start..i];
         if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
         if (std.mem.eql(u8, comp, "..")) return .{ .failed = .{ .here = rel, .err = error.NotDir } };
-        const st = fsx.statAt(fd, comp, false) catch |err| {
+        const st = fsx.statAtFlags(fd, comp, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| {
             if (err == error.NotFound) return .{ .kind = .missing };
             return .{ .failed = .{ .here = rel, .err = err } };
         };

@@ -1121,14 +1121,15 @@ fn easybuildLock(in_software_locks: bool, child: []const u8, st: fsx.Stat) bool 
 /// Children of `fd`, classified with `statAt` on that descriptor. A failed
 /// stat refuses: the component cannot be classified.
 fn readSoftwareChildren(r: *R, fd: sys.fd_t, dir: []const u8) E![]const SoftwareChild {
-    var it = fsx.DirIter.init(r.a, fd) catch return error.OutOfMemory;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     defer it.deinit(r.a);
     var kids: std.ArrayList(SoftwareChild) = .empty;
     while (it.next() catch |err| return resourceOrOs(r, err, dir)) |e| {
         if (e.name.len == 0) continue;
         const name = r.a.dupe(u8, e.name) catch return error.OutOfMemory;
         const here = try std.fs.path.join(r.a, &.{ dir, name });
-        const st = fsx.statAt(fd, name, false) catch |err| return refuseStat(r, here, err);
+        const st = fsx.statAtFlags(fd, name, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| return refuseStat(r, here, err);
         kids.append(r.a, .{ .name = name, .st = st }) catch return error.OutOfMemory;
     }
     return kids.items;
@@ -1297,14 +1298,15 @@ fn guardGenerationChildren(r: *R) E!void {
         .fd => |opened| opened,
     };
     defer sys.close(fd);
-    var it = fsx.DirIter.init(r.a, fd) catch return error.OutOfMemory;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     defer it.deinit(r.a);
     var bad_path: []const u8 = "";
     var bad_why: []const u8 = "";
     while (it.next() catch |err| return resourceOrOs(r, err, gen)) |e| {
         if (e.name.len == 0) continue;
         const here = try std.fs.path.join(r.a, &.{ gen, e.name });
-        const st = fsx.statAt(fd, e.name, false) catch |err| return resourceOrOs(r, err, here);
+        const st = fsx.statAtFlags(fd, e.name, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| return resourceOrOs(r, err, here);
         if (st.isLink() or (!st.isDir() and !st.isReg())) {
             if (bad_path.len != 0) continue;
             bad_path = here;
@@ -1574,7 +1576,8 @@ fn installCompleteMeta(a: Allocator, path: []const u8) bool {
     if (!isKind(meta, "dir")) return false;
     const fd = pathwalk.openDir(meta, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch return false;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     while (it.next() catch null) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
         const child = std.fs.path.join(a, &.{ meta, e.name }) catch continue;
@@ -5032,7 +5035,8 @@ test "rollback --to keeps the newest run's require_exchange" {
     try std.testing.expectEqualStrings("be\n", try fileText(a, try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" })));
     const outside_fd = try pathwalk.openDir(outside, false);
     defer sys.close(outside_fd);
-    var outside_it = try fsx.DirIter.init(a, outside_fd);
+    var outside_buf: [64 * 1024]u8 align(8) = undefined;
+    var outside_it = fsx.DirIter.initBorrowed(outside_fd, &outside_buf);
     try std.testing.expect((try outside_it.next()) == null);
 }
 

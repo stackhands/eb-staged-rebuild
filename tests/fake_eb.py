@@ -192,7 +192,6 @@ def elf_library(symbols=(), versions=(), soname="libfake.so", machine=62, wide=T
     import struct
 
     order = "<" if little else ">"
-    word = "Q" if wide else "I"
     kinds = {"notype": 0, "object": 1, "func": 2, "tls": 6, "ifunc": 10}
     binds = {"local": 0, "global": 1, "weak": 2}
     visibilities = {"default": 0, "internal": 1, "hidden": 2, "protected": 3}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from pathlib import Path
 
 from eb_staged_rebuild.site_hooks import (
     enable_rpath,
@@ -60,7 +61,7 @@ class SiteHookTests(unittest.TestCase):
         self.assertTrue(build.toolchain.options["rpath"])
 
     def test_the_how_to_names_the_hook_file(self):
-        page = (Path := __import__("pathlib").Path)(__file__).resolve().parents[1] / "docs" / "orgmode" / "howto" / "add-a-site-hook.org"
+        page = Path(__file__).resolve().parents[1] / "docs" / "orgmode" / "howto" / "add-a-site-hook.org"
         text = page.read_text()
         self.assertIn("EASYBUILD_HOOKS", text)
         self.assertIn("EB_LOCAL_PREFIX", text)

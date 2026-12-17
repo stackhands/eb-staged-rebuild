@@ -93,8 +93,9 @@ pub fn source(a: Allocator, tree: []const u8, table: []const Mount) ?Source {
 }
 
 fn readFile(a: Allocator, path: []const u8) ?[]const u8 {
-    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
+    const fd = fsx.openReadOnlyNoAtime(fsx.cwd, path, true) catch return null;
     defer sys.close(fd);
+    defer fsx.adviseDontNeed(fd);
     return fsx.readAll(a, fd, 1 << 30) catch null;
 }
 
@@ -258,14 +259,14 @@ const HeldStat = struct {
 fn statNoAutomount(dir: linux.fd_t, name: []const u8) sys.Error!HeldStat {
     var zbuf: [sys.path_max:0]u8 = undefined;
     var x: linux.Statx = undefined;
-    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
     _ = try sys.call(linux.statx, .{ dir, (try sys.z(&zbuf, name)).ptr, flags, linux.STATX{ .TYPE = true, .INO = true, .MNT_ID = true }, &x });
     return heldStat(x);
 }
 
 fn fstatHeld(fd: linux.fd_t) sys.Error!HeldStat {
     var x: linux.Statx = undefined;
-    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH, linux.STATX{ .TYPE = true, .INO = true, .MNT_ID = true }, &x });
+    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH | linux.AT.STATX_DONT_SYNC, linux.STATX{ .TYPE = true, .INO = true, .MNT_ID = true }, &x });
     return heldStat(x);
 }
 
@@ -437,7 +438,8 @@ fn numbers(a: Allocator, directory: []const u8) []const u64 {
     const fd = pathwalk.openDir(directory, true) catch return &.{};
     defer sys.close(fd);
     var found: std.ArrayList(u64) = .empty;
-    var it = fsx.DirIter.init(a, fd) catch oom();
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     defer it.deinit(a);
     while (it.next() catch return &.{}) |e| {
         const digits = for (e.name) |ch| {

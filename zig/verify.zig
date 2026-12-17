@@ -85,12 +85,12 @@ fn pbasename(p: []const u8) []const u8 {
 }
 
 fn exists(p: []const u8) bool {
-    _ = fsx.statAt(fsx.cwd, p, true) catch return false;
+    _ = fsx.statAtFlags(fsx.cwd, p, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
     return true;
 }
 
 fn isDir(p: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, p, true) catch return false;
+    const st = fsx.statAtFlags(fsx.cwd, p, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
     return st.isDir();
 }
 
@@ -320,13 +320,14 @@ const Stage = struct {
     }
 
     fn tree(s: *Stage, install: []const u8, root: []const u8) void {
-        const top = fsx.statAt(fsx.cwd, root, false) catch |err| {
+        const top = fsx.statAtFlags(fsx.cwd, root, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| {
             s.add(access_check, "{s} cannot be read: {s}", .{ install, strerror(err) });
             return;
         };
         const acls = directoryAcls(s.a, root) catch &.{};
         const wants: u32 = if (acls.len > 0 or s.prepare) 0 else top.perm() & 0o044;
-        var walk: Walk = .{ .s = s, .install = install, .wants = wants };
+        var dir_buf: [64 * 1024]u8 align(8) = undefined;
+        var walk: Walk = .{ .s = s, .install = install, .wants = wants, .dir_buf = &dir_buf };
         walk.dir(root, "");
         if (walk.unreadable > 0)
             s.add(access_check, "{s}: {d} entries are less readable than the tree's top directory, the first {s}", .{ install, walk.unreadable, walk.first.? });
@@ -722,7 +723,7 @@ fn sameXattrs(x: []const Xattr, y: []const Xattr) bool {
 pub const Top = struct { info: fsx.Stat, acls: []const Xattr };
 
 pub fn topAccess(a: Allocator, path: []const u8) sys.Error!Top {
-    return .{ .info = try fsx.statAt(fsx.cwd, path, false), .acls = try directoryAcls(a, path) };
+    return .{ .info = try fsx.statAtFlags(fsx.cwd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.meta_statx_mask), .acls = try directoryAcls(a, path) };
 }
 
 const access_acl = "system.posix_acl_access";
@@ -761,6 +762,7 @@ const Walk = struct {
     wants: u32,
     unreadable: usize = 0,
     first: ?[]const u8 = null,
+    dir_buf: []align(8) u8,
 
     fn shownFor(w: *Walk, rel: []const u8) []const u8 {
         return if (rel.len > 0) w.s.a.print("{s}/{s}", .{ w.install, rel }) catch oom() else w.install;
@@ -768,7 +770,7 @@ const Walk = struct {
 
     fn dir(w: *Walk, directory: []const u8, prefix: []const u8) void {
         const a = w.s.a;
-        const names = listdir(a, directory) catch |err| {
+        const names = listdir(a, directory, w.dir_buf) catch |err| {
             w.s.add(access_check, "{s} cannot be read: {s}", .{ w.shownFor(std.mem.trimEnd(u8, prefix, "/")), strerror(err) });
             return;
         };
@@ -776,7 +778,7 @@ const Walk = struct {
             const path = pjoin(a, directory, name);
             const rel = a.print("{s}{s}", .{ prefix, name }) catch oom();
             const shown = w.shownFor(rel);
-            const st = fsx.statAt(fsx.cwd, path, false) catch |err| {
+            const st = fsx.statAtCached(fsx.cwd, path, false) catch |err| {
                 w.s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
                 continue;
             };
@@ -797,10 +799,10 @@ const Walk = struct {
     }
 };
 
-fn listdir(a: Allocator, directory: []const u8) sys.Error![]const []const u8 {
+fn listdir(a: Allocator, directory: []const u8, dir_buf: []align(8) u8) sys.Error![]const []const u8 {
     const fd = try pathwalk.openDir(directory, true);
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch oom();
+    var it = fsx.DirIter.initBorrowed(fd, dir_buf);
     var names: std.ArrayList([]const u8) = .empty;
     while (try it.next()) |e| names.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
     std.mem.sort([]const u8, names.items, {}, lessText);
