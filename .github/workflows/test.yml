@@ -10,7 +10,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  build-zig:
+    # One x86_64 release binary, shared with the host tests, integration, and docs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: true
+      - run: zig build -Drelease=true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zig-release-x86_64
+          path: zig-out/bin/eb-staged-rebuild
+          if-no-files-found: error
+
   zig:
+    needs: build-zig
     # The Zig build: its unit tests, then every test that runs the binary.
     strategy:
       fail-fast: false
@@ -28,6 +48,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+          use-cache: true
       - run: zig fmt --check build.zig build.zig.zon zig
       - name: fuse3 before the zig tests that compile faultfs
         run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config shellcheck bubblewrap
@@ -38,7 +59,16 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - run: zig build test --summary all
-      - run: zig build -Drelease=true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: zig-release-x86_64
+          path: zig-out/bin
+      - if: matrix.os == 'ubuntu-latest'
+        run: chmod +x zig-out/bin/eb-staged-rebuild
+      - name: release binary on aarch64
+        if: matrix.os != 'ubuntu-latest'
+        run: zig build -Drelease=true
       - name: promtool 3.16.0
         uses: ./.github/actions/pinned-promtool
       - name: ledger CLI
@@ -98,6 +128,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+          use-cache: true
       - name: build the static binary the wheels carry
         run: zig build -Drelease=true -Dtarget=${{ matrix.arch }}-linux-musl --prefix out
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
@@ -145,9 +176,6 @@ jobs:
         id: python
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheels-x86_64
@@ -184,6 +212,7 @@ jobs:
             tests.test_cli_run_blackbox_extra tests.test_docs_json_output_format_contract tests.test_docs_resolve_json_stdout_contract
 
   integration:
+    needs: build-zig
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -203,10 +232,11 @@ jobs:
           fi
       - name: EasyBuild 5.4.2
         run: python -m pip install easybuild-framework==5.4.2 easybuild-easyblocks==5.4.2 easybuild-easyconfigs==5.4.2
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          version: 0.17.1
-      - run: zig build -Drelease=true
+          name: zig-release-x86_64
+          path: zig-out/bin
+      - run: chmod +x zig-out/bin/eb-staged-rebuild
       - name: rebuild stagedemo with the binary
         env:
           EB_STAGED_REBUILD_INTEGRATION: "1"
@@ -216,6 +246,7 @@ jobs:
           TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" python -m unittest -v tests.test_easybuild_integration_cli
 
   docs:
+    needs: build-zig
     # The scripts behind the documented output; docs.yml builds the site.
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -228,10 +259,11 @@ jobs:
           python-version: "3.14"
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
       - run: shellcheck -S warning docs/examples/*.sh
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          version: 0.17.1
-      - run: zig build -Drelease=true
+          name: zig-release-x86_64
+          path: zig-out/bin
+      - run: chmod +x zig-out/bin/eb-staged-rebuild
       - name: the tutorial
         run: |
           export PATH="$PWD/zig-out/bin:${PATH}"

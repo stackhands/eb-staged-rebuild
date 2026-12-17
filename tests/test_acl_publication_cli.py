@@ -8,7 +8,6 @@ Skipped unless TOOL_BIN_TEST_OPS names that artifact.
 
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys

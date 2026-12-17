@@ -1,8 +1,8 @@
 """run publishes over a live module whose root names the stable install path
 through a link, and keeps that spelling.
 
-A site may write module roots through a link that resolves per node (Snellius
-writes /sw/arch/..., a link to the node's architecture tree) and hand ``run``
+A site may write module roots through a link that resolves per node
+(/sw/arch/... names that node's architecture tree) and hand ``run``
 the physical tree, which eb-staged-rebuild needs: it refuses a root under a
 link. Runs the program TOOL_BIN names.
 

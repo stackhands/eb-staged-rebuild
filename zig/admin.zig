@@ -138,7 +138,7 @@ pub fn loadOwnJournal(a: Allocator, path: []const u8) Py {
     defer sys.close(dir);
     const dir_st = fsx.fstat(dir) catch |err| refuse("journal cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, run_dir) });
     requireOwn("run directory", run_dir, dir_st);
-    const opened = fsx.openRegular(dir, std.fs.path.basename(path), false) catch |err| refuse("journal cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+    const opened = fsx.openRegularNoAtime(dir, std.fs.path.basename(path), false) catch |err| refuse("journal cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
     defer sys.close(opened.fd);
     requireOwn("journal", path, opened.stat);
     return main_mod.loadJournalFd(a, opened.fd, path);
@@ -425,7 +425,8 @@ fn isRealDir(p: []const u8) bool {
 fn entryNames(a: Allocator, dir: []const u8) []const []const u8 {
     const fd = pathwalk.openDir(dir, true) catch return &.{};
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch oom();
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     defer it.deinit(a);
     var names: std.ArrayList([]const u8) = .empty;
     while (it.next() catch null) |e| names.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
@@ -497,7 +498,8 @@ fn discardEmpty(a: Allocator, top: []const u8) void {
     var names: std.ArrayList([]const u8) = .empty;
     {
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch return;
+        var dir_buf: [64 * 1024]u8 align(8) = undefined;
+        var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
         while (it.next() catch null) |e| if ((fsx.entryType(fd, e) catch 0) == fsx.DT.DIR) names.append(a, a.dupe(u8, e.name) catch continue) catch oom();
     }
     for (names.items) |n| discardEmpty(a, std.fs.path.join(a, &.{ top, n }) catch continue);
@@ -509,7 +511,7 @@ fn rmdir(p: []const u8) void {
 }
 
 fn statDev(c: *Ctx, p: []const u8) u64 {
-    const st = fsx.statAt(fsx.cwd, p, true) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, p)});
+    const st = fsx.statAtCached(fsx.cwd, p, true) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, p)});
     return st.dev;
 }
 
@@ -1157,19 +1159,20 @@ fn openOwned(c: *Ctx, parent: sys.fd_t, name: []const u8, dev: u64) sys.fd_t {
 const empty_depth: u32 = 512;
 
 fn emptyDir(c: *Ctx, fd: sys.fd_t, dev: u64) error{TooDeep}!void {
-    return emptyDirDepth(c, fd, dev, 0);
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    return emptyDirDepth(c, fd, dev, 0, &dir_buf);
 }
 
-fn emptyDirDepth(c: *Ctx, fd: sys.fd_t, dev: u64, depth: u32) error{TooDeep}!void {
+fn emptyDirDepth(c: *Ctx, fd: sys.fd_t, dev: u64, depth: u32, dir_buf: []align(8) u8) error{TooDeep}!void {
     if (depth == empty_depth) return error.TooDeep;
     var names: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(c.a, fd) catch return;
+    var it = fsx.DirIter.initBorrowed(fd, dir_buf);
     while (it.next() catch |err| refuse("{t}", .{err})) |e| names.append(c.a, c.a.dupe(u8, e.name) catch continue) catch oom();
     for (names.items) |n| {
-        const info = fsx.statAt(fd, n, false) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
+        const info = fsx.statAtFlags(fd, n, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
         if (info.isDir()) {
             const child = openOwned(c, fd, n, dev);
-            try emptyDirDepth(c, child, dev, depth + 1);
+            try emptyDirDepth(c, child, dev, depth + 1, dir_buf);
             sys.close(child);
             sys.unlinkat(fd, n, linux.AT.REMOVEDIR) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
         } else sys.unlinkat(fd, n, 0) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
@@ -1236,7 +1239,8 @@ fn metricsBody(c: *Ctx, state_root: []const u8, journals: []const Py, now: f64) 
     };
     if (fd) |directory| {
         defer sys.close(directory);
-        var it = fsx.DirIter.init(c.a, directory) catch oom();
+        var dir_buf: [64 * 1024]u8 align(8) = undefined;
+        var it = fsx.DirIter.initBorrowed(directory, &dir_buf);
         while (it.next() catch |err| refuse("{s}", .{main_mod.osError(c.a, err, generations_dir)})) |e| {
             const path = std.fs.path.join(c.a, &.{ generations_dir, e.name }) catch oom();
             if (std.mem.eql(u8, main_mod.lstatKind(path), "dir"))
@@ -1276,9 +1280,9 @@ fn writeMetrics(c: *Ctx, path: []const u8, state_root: []const u8, journals: []c
 /// The descriptor is `O_DIRECTORY|O_NOFOLLOW`. The stamp is read in that
 /// directory and a symbolic link is not followed.
 fn stampInDirectory(c: *Ctx, dir: sys.fd_t) ?[]const u8 {
-    const info = fsx.statAt(dir, ".eb-staged-rebuild-complete", false) catch return null;
+    const info = fsx.statAtFlags(dir, ".eb-staged-rebuild-complete", linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return null;
     if (!info.isReg()) return null;
-    const f = fsx.openRegular(dir, ".eb-staged-rebuild-complete", false) catch return null;
+    const f = fsx.openRegularNoAtime(dir, ".eb-staged-rebuild-complete", false) catch return null;
     defer sys.close(f.fd);
     const raw = fsx.readAll(c.a, f.fd, 1 << 20) catch return null;
     const value = json.toPy(c.a, json.parse(c.a, raw) catch return null) catch return null;
@@ -1949,9 +1953,7 @@ test "emptyDir refuses a tree nested past its depth bound" {
     const seed: u64 = 0x5EEDC2;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const base = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/ebsr-emptydeep-{d}", .{ here, linux.getpid() });
+    const base = try @import("testscratch.zig").alloc(gpa, "ebsr-emptydeep");
     defer gpa.free(base);
     try common.atomic.makedirs(base);
 
