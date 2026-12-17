@@ -1,1 +1,0 @@
-Wire per-symbol GNU version bindings (`SHT_GNU_versym`) and incompatible `Symbol.kind` transition checks (`changed_kinds`) from `zig-common`'s `elfinfo` into `eb-staged-rebuild abi` and `forward` ABI gates, and reuse `fsprofile.ST` mount flag constants in `probe`.
