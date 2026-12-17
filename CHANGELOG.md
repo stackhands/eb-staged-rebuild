@@ -6,11 +6,11 @@
 
 ### Fixes
 
-- Wire per-symbol GNU version bindings (`SHT_GNU_versym`) and incompatible `Symbol.kind` transition checks (`changed_kinds`) from `zig-common`'s `elfinfo` into `eb-staged-rebuild abi` and `forward` ABI gates, and reuse `fsprofile.ST` mount flag constants in `probe`. ([#versioned-abi-and-fsprofile](https://github.com/stackhands/eb-staged-rebuild/pull/versioned-abi-and-fsprofile))
+- Wire per-symbol GNU version bindings (`SHT_GNU_versym`) and incompatible `Symbol.kind` transition checks (`changed_kinds`) from `zig-common`'s `elfinfo` into `eb-staged-rebuild abi` and `forward` ABI gates, and reuse `fsprofile.ST` mount flag constants in `probe`.
 
 ### Miscellaneous
 
-- Reuse one 64 KiB directory buffer, cached `statx` masks, and `O_NOATIME` reads on install walks, and build the x86_64 release binary once per CI run. ([#borrowed-dir-walks](https://github.com/stackhands/eb-staged-rebuild/pull/borrowed-dir-walks))
+- Reuse one 64 KiB directory buffer, cached `statx` masks, and `O_NOATIME` reads on install walks, and build the x86_64 release binary once per CI run.
 
 
 ## 3.5.0 (2026-12-15)

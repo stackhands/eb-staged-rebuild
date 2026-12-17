@@ -1,0 +1,1 @@
+Remove broken pull-request links from `CHANGELOG.md` so documentation linkchecks pass, rename the internal test scratch helper to `zig/scratch_test.zig`, and refresh current release numbers in `README.md` and `docs/orgmode/howto/install.org`.

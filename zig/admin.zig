@@ -1953,7 +1953,7 @@ test "emptyDir refuses a tree nested past its depth bound" {
     const seed: u64 = 0x5EEDC2;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    const base = try @import("testscratch.zig").alloc(gpa, "ebsr-emptydeep");
+    const base = try @import("scratch_test.zig").alloc(gpa, "ebsr-emptydeep");
     defer gpa.free(base);
     try common.atomic.makedirs(base);
 

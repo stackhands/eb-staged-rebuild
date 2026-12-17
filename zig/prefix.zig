@@ -313,7 +313,7 @@ test "collect crosses a deep tree under a tight descriptor limit" {
     const seed: u64 = 0x5EEDC0;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    const base = try @import("testscratch.zig").alloc(gpa, "ebsr-prefixdeep");
+    const base = try @import("scratch_test.zig").alloc(gpa, "ebsr-prefixdeep");
     defer gpa.free(base);
     try common.atomic.makedirs(base);
 
