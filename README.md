@@ -30,7 +30,7 @@ Release archives carry the bash and zsh completion scripts and the man page that
 
 Linux only. The `eb-staged-rebuild` command is one static Zig binary. The Python package `eb_staged_rebuild` is a thin layer over it: the wheel carries the binary, and `python3 -m eb_staged_rebuild` and the `eb-staged-rebuild` console script replace the Python process with it through `eb_staged_rebuild._launch`, a small C extension that calls `execv(2)`, so there is one implementation of every command. The package also holds the two Python-only parts: `eb_staged_rebuild.site_hooks`, the EasyBuild hook file ([how-to](https://stackhands.github.io/eb-staged-rebuild/howto/add-a-site-hook.html)), and `eb_staged_rebuild.ship`, the checksum list for a copied install, run as `python3 -m eb_staged_rebuild.ship` ([how-to](https://stackhands.github.io/eb-staged-rebuild/howto/check-a-copied-install.html)). Neither is a subcommand of the binary.
 
-The static binary, one file per architecture, from the [latest release](https://github.com/stackhands/eb-staged-rebuild/releases/latest) (v3.1.0):
+The static binary, one file per architecture, from the [latest release](https://github.com/stackhands/eb-staged-rebuild/releases/latest) (v3.6.1):
 
 ```bash
 v=3.6.0 arch=x86_64   # or aarch64

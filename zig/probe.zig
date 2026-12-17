@@ -897,7 +897,7 @@ test "probeRenameExchange cleans up its fsx.mkdtemp scratch directory" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const base = try @import("testscratch.zig").alloc(a, "esr-probe-mkdtemp");
+    const base = try @import("scratch_test.zig").alloc(a, "esr-probe-mkdtemp");
     try makedirs(a, base);
     defer fsx.deleteTree(a, fsx.cwd, base) catch {};
 
