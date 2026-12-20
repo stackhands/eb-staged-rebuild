@@ -13,23 +13,43 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 from . import _launch
 
+_ELF = b"\x7fELF"
+
 __version__ = "3.6.1"
 
 BINARY_NAME = "eb-staged-rebuild"
 
 
+def _is_elf(path: str) -> bool:
+    """True when path is a regular file whose first bytes are ELF magic."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        return os.read(fd, len(_ELF)) == _ELF
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def binary_path() -> str:
     """Locate the ``eb-staged-rebuild`` executable.
 
-    Returns the binary bundled inside the installed wheel when present, or the
-    first executable named ``eb-staged-rebuild`` found on ``PATH``.
+    Returns the ELF bundled inside the installed wheel when present, or the
+    first ELF named ``eb-staged-rebuild`` on an absolute ``PATH`` entry.
+    Empty ``PATH`` entries are skipped.
 
     Returns
     -------
@@ -42,11 +62,15 @@ def binary_path() -> str:
         If neither the bundled wheel binary nor a binary on ``PATH`` exists.
     """
     bundled = Path(__file__).resolve().parent / "bin" / BINARY_NAME
-    if bundled.is_file() and os.access(bundled, os.X_OK):
+    if _is_elf(str(bundled)) and os.access(bundled, os.X_OK):
         return str(bundled)
-    found = shutil.which(BINARY_NAME)
-    if found:
-        return found
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        directory = entry if os.path.isabs(entry) else os.path.abspath(entry)
+        candidate = os.path.join(directory, BINARY_NAME)
+        if _is_elf(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
     raise FileNotFoundError(
         f"no {BINARY_NAME} binary: {bundled} is missing and {BINARY_NAME} is not on PATH; "
         "install a wheel that carries it, or a release binary"
@@ -123,5 +147,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     sys.stdout.flush()
     sys.stderr.flush()
-    _launch.execv(binary, [BINARY_NAME, *args])
+    try:
+        _launch.execv(binary, [binary, *args])
+    except OSError as error:
+        sys.stderr.write(f"{BINARY_NAME}: {error}\n")
+        return 126
     return 0  # _launch.execv does not return

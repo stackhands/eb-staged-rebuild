@@ -23,9 +23,14 @@ pub const ops = impl.ops;
 
 pub const landedStop = impl.landedStop;
 pub const clearLandedStop = impl.clearLandedStop;
+pub const clearIntent = impl.clearIntent;
 pub const armLandedRenameFlush = impl.armLandedRenameFlush;
 pub const disarmLandedFault = impl.disarmLandedFault;
 const realRename = impl.realRename;
+const stock_ops: Ops = .{};
+const stock_exchange = stock_ops.exchange;
+const stock_rename = stock_ops.rename;
+const stock_sync = stock_ops.sync_dir;
 
 fn kindOf(p: []const u8) []const u8 {
     return main_mod.lstatKind(p);
@@ -75,51 +80,126 @@ fn entryText(a: Allocator, e: linux.E) []const u8 {
     return a.print("[Errno {d}] renameat2(RENAME_EXCHANGE): {s}", .{ @backingInt(e), sys.errnoText(e) orelse @tagName(e) }) catch "swap failed";
 }
 
-fn entryExchange(first: []const u8, second: []const u8) linux.E {
-    var za: [sys.path_max:0]u8 = undefined;
-    var zb: [sys.path_max:0]u8 = undefined;
-    const x = sys.z(&za, first) catch return .NAMETOOLONG;
-    const y = sys.z(&zb, second) catch return .NAMETOOLONG;
-    return ops.exchange(x, y);
+fn sameParent(live: []const u8, other: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.dirname(live) orelse "", std.fs.path.dirname(other) orelse "");
+}
+
+fn baseName(path: []const u8) []const u8 {
+    return std.fs.path.basename(path);
+}
+
+fn kindAt(pin: impl.PinnedParent, name: []const u8) []const u8 {
+    const st = common.fsx.statAt(pin.fd, name, false) catch |err| switch (err) {
+        error.NotFound => return "missing",
+        else => return "error",
+    };
+    if (st.isLink()) return "symlink";
+    if (st.isDir()) return "dir";
+    return "other";
+}
+
+fn pinPair(a: Allocator, live: []const u8, other: []const u8, why: *Why) Error!impl.PinnedParent {
+    if (!sameParent(live, other)) return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    ensurePinOps();
+    const pin = pinnedParentWrapper(live) catch |err| return entryFail(a, why, error.Refused, "cannot pin the parent of {s}: {s}", .{ live, main_mod.osError(a, err, live) });
+    const other_pin = pinnedParentWrapper(other) catch |err| {
+        sys.close(pin.fd);
+        return entryFail(a, why, error.Refused, "cannot pin the parent of {s}: {s}", .{ other, main_mod.osError(a, err, other) });
+    };
+    defer sys.close(other_pin.fd);
+    const left = common.fsx.fstat(pin.fd) catch |err| {
+        sys.close(pin.fd);
+        return entryFail(a, why, error.Refused, "cannot pin the parent of {s}: {s}", .{ live, main_mod.osError(a, err, live) });
+    };
+    const right = common.fsx.fstat(other_pin.fd) catch |err| {
+        sys.close(pin.fd);
+        return entryFail(a, why, error.Refused, "cannot pin the parent of {s}: {s}", .{ other, main_mod.osError(a, err, other) });
+    };
+    if (left.dev != right.dev or left.ino != right.ino) {
+        sys.close(pin.fd);
+        return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    }
+    return pin;
+}
+
+fn renameOnPin(pin: impl.PinnedParent, from_name: []const u8, to_name: []const u8, exchange: bool) linux.E {
+    var zf: [sys.path_max:0]u8 = undefined;
+    var zt: [sys.path_max:0]u8 = undefined;
+    const from_z = sys.z(&zf, from_name) catch return .NAMETOOLONG;
+    const to_z = sys.z(&zt, to_name) catch return .NAMETOOLONG;
+    if (exchange) return linux.errno(linux.renameat2(pin.fd, from_z.ptr, pin.fd, to_z.ptr, .{ .EXCHANGE = true }));
+    const noreplace = linux.errno(linux.renameat2(pin.fd, from_z.ptr, pin.fd, to_z.ptr, .{ .NOREPLACE = true }));
+    if (noreplace != .NOSYS and noreplace != .OPNOTSUPP) return noreplace;
+    if (!std.mem.eql(u8, kindAt(pin, to_name), "missing")) return .EXIST;
+    return linux.errno(linux.renameat(pin.fd, from_z.ptr, pin.fd, to_z.ptr));
+}
+
+fn entryExchange(pin: impl.PinnedParent, live: []const u8, other: []const u8) linux.E {
+    if (ops.exchange != stock_exchange) {
+        impl.clearLandedStop();
+        var za: [sys.path_max:0]u8 = undefined;
+        var zb: [sys.path_max:0]u8 = undefined;
+        const x = sys.z(&za, live) catch return .NAMETOOLONG;
+        const y = sys.z(&zb, other) catch return .NAMETOOLONG;
+        return ops.exchange(x, y);
+    }
+    return renameOnPin(pin, baseName(live), baseName(other), true);
 }
 
 /// One rename of the hold sequence. The destination has to be missing.
-fn entryRename(a: Allocator, from: []const u8, to: []const u8, why: *Why) Error!void {
-    if (!std.mem.eql(u8, kindOf(to), "missing"))
+/// The names are looked up on the pinned parent, not by walking `from`.
+fn entryRename(a: Allocator, pin: impl.PinnedParent, from: []const u8, to: []const u8, why: *Why) Error!void {
+    if (!std.mem.eql(u8, kindAt(pin, baseName(to)), "missing"))
         return entryFail(a, why, error.Failed, "refusing to replace an existing path: {s}", .{to});
-    impl.clearLandedStop();
-    ops.rename(from, to) catch |err| {
-        const text = main_mod.osError(a, err, from);
-        if (impl.landedStop()) return entryFail(a, why, error.NeedsIntervention, "rename landed but its close or flush failed for {s}: {s}", .{ from, text });
-        return entryFail(a, why, error.Failed, "{s}", .{text});
-    };
+    if (ops.rename != stock_rename) {
+        impl.clearLandedStop();
+        ops.rename(from, to) catch |err| {
+            const text = main_mod.osError(a, err, from);
+            if (impl.landedStop()) return entryFail(a, why, error.NeedsIntervention, "rename landed but its close or flush failed for {s}: {s}", .{ from, text });
+            return entryFail(a, why, error.Failed, "{s}", .{text});
+        };
+        return;
+    }
+    const e = renameOnPin(pin, baseName(from), baseName(to), false);
+    if (e != .SUCCESS) return entryFail(a, why, error.Failed, "cannot rename {s} to {s}: [Errno {d}] {s}", .{ from, to, @backingInt(e), sys.errnoText(e) orelse @tagName(e) });
 }
 
-fn entrySync(a: Allocator, live: []const u8, why: *Why) Error!void {
-    const parent = std.fs.path.dirname(live) orelse "/";
-    impl.clearLandedStop();
-    ops.sync_dir(parent) catch |err| {
-        const text = main_mod.osError(a, err, parent);
-        if (impl.landedStop()) return entryFail(a, why, error.NeedsIntervention, "swap landed but its close or flush failed for {s}: {s}", .{ live, text });
-        return entryFail(a, why, error.Failed, "{s}", .{text});
-    };
+/// The names have already changed. A parent flush failure is intervention,
+/// never a failure the caller may roll back.
+fn entrySync(a: Allocator, pin: impl.PinnedParent, live: []const u8, why: *Why) Error!void {
+    var failed: ?[]const u8 = null;
+    if (ops.sync_dir != stock_sync) {
+        const parent = std.fs.path.dirname(live) orelse "/";
+        ops.sync_dir(parent) catch |err| {
+            failed = main_mod.osError(a, err, parent);
+        };
+    }
+    const e = linux.errno(linux.fsync(pin.fd));
+    if (failed) |text| return entryFail(a, why, error.NeedsIntervention, "swap landed but its close or flush failed for {s}: {s}", .{ live, text });
+    if (e != .SUCCESS) return entryFail(a, why, error.NeedsIntervention, "swap landed but its close or flush failed for {s}: {s}", .{ live, entryText(a, e) });
 }
 
-fn entryRestore(a: Allocator, live: []const u8, other: []const u8, hold: []const u8, why: *Why) Error!void {
-    const lk = kindOf(live);
-    const ok = kindOf(other);
-    const hk = kindOf(hold);
+fn entryRestore(a: Allocator, pin: impl.PinnedParent, live: []const u8, other: []const u8, hold: []const u8, why: *Why) Error!void {
+    const lk = kindAt(pin, baseName(live));
+    const ok = kindAt(pin, baseName(other));
+    const hk = kindAt(pin, baseName(hold));
     if (std.mem.eql(u8, hk, "missing")) return;
     if (!isEntry(hk)) return entryFail(a, why, error.NeedsIntervention, "fallback recovery path is neither a directory nor a link: {s}", .{hold});
     if (std.mem.eql(u8, lk, "missing") and isEntry(ok)) {
-        try entryRename(a, hold, live, why);
+        try entryRename(a, pin, hold, live, why);
     } else if (isEntry(lk) and std.mem.eql(u8, ok, "missing")) {
-        try entryRename(a, live, other, why);
-        try entryRename(a, hold, live, why);
+        // `swapEntries` exchanges any pair of real directory or symlink
+        // (including dir <-> symlink during `forward convert`), so `live` and
+        // `hold` legitimately have different entry kinds after step 2.
+        try entryRename(a, pin, live, other, why);
+        entryRename(a, pin, hold, live, why) catch |err| {
+            if (err == error.NeedsIntervention) return err;
+            return entryFail(a, why, error.NeedsIntervention, "recovery moved an entry and could not finish: {s}", .{why.msg});
+        };
     } else {
         return entryFail(a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, other={s}, hold={s}", .{ lk, ok, hk });
     }
-    try entrySync(a, live, why);
+    try entrySync(a, pin, live, why);
 }
 
 /// Repair a fallback exchange of two sibling entries, each a real directory
@@ -128,18 +208,23 @@ fn entryRestore(a: Allocator, live: []const u8, other: []const u8, hold: []const
 pub fn recoverEntries(a: Allocator, live_in: []const u8, other_in: []const u8, why: *Why) Error!void {
     const live = common.fsx.absPath(a, live_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{live_in});
     const other = common.fsx.absPath(a, other_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{other_in});
+    if (!sameParent(live, other)) return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    // A name whose parent does not exist yet has no interrupted exchange.
+    const parent = std.fs.path.dirname(live) orelse return entryFail(a, why, error.Refused, "cannot pin the parent of {s}", .{live});
+    if (std.mem.eql(u8, kindOf(parent), "missing")) return;
     const hold = a.print("{s}" ++ fallback_hold_suffix, .{other}) catch return error.Failed;
-    const hk = kindOf(hold);
+    if (!sameParent(other, hold)) return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    const pin = try pinPair(a, live, other, why);
+    defer sys.close(pin.fd);
+    const hk = kindAt(pin, baseName(hold));
     if (std.mem.eql(u8, hk, "missing")) return;
-    const lk = kindOf(live);
-    const ok = kindOf(other);
+    const lk = kindAt(pin, baseName(live));
+    const ok = kindAt(pin, baseName(other));
     const plain = (std.mem.eql(u8, lk, "dir") or std.mem.eql(u8, lk, "missing")) and
         (std.mem.eql(u8, ok, "dir") or std.mem.eql(u8, ok, "missing")) and std.mem.eql(u8, hk, "dir");
     if (plain) return recoverInterrupted(a, live, other, why);
-    ensurePinOps();
-    defer ops.sync_dir(std.fs.path.dirname(live) orelse "/") catch {};
-    try entryRestore(a, live, other, hold, why);
-    if (!std.mem.eql(u8, kindOf(hold), "missing")) return entryFail(a, why, error.NeedsIntervention, "fallback recovery left its hold path behind: {s}", .{hold});
+    try entryRestore(a, pin, live, other, hold, why);
+    if (!std.mem.eql(u8, kindAt(pin, baseName(hold)), "missing")) return entryFail(a, why, error.NeedsIntervention, "fallback recovery left its hold path behind: {s}", .{hold});
 }
 
 /// Exchange two sibling entries `live_in` and `other_in`, each a real
@@ -159,32 +244,32 @@ pub fn swapEntries(a: Allocator, live_in: []const u8, other_in: []const u8, allo
     impl.clearLandedStop();
     const live = common.fsx.absPath(a, live_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{live_in});
     const other = common.fsx.absPath(a, other_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{other_in});
+    if (!sameParent(live, other)) return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    const pin = try pinPair(a, live, other, why);
+    defer sys.close(pin.fd);
     try recoverEntries(a, live, other, why);
-    if (!std.mem.eql(u8, std.fs.path.dirname(live) orelse "", std.fs.path.dirname(other) orelse ""))
-        return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
-    for ([_][2][]const u8{ .{ "live", live }, .{ "staged", other } }) |pair| {
-        const k = kindOf(pair[1]);
-        if (!isEntry(k)) return entryFail(a, why, error.Refused, "{s} swap path is {s}, not a real directory or a symbolic link: {s}", .{ pair[0], k, pair[1] });
+    for ([_][2][]const u8{ .{ "live", baseName(live) }, .{ "staged", baseName(other) } }) |pair| {
+        const k = kindAt(pin, pair[1]);
+        if (!isEntry(k)) return entryFail(a, why, error.Refused, "{s} swap path is {s}, not a real directory or a symbolic link: {s}", .{ pair[0], k, if (std.mem.eql(u8, pair[0], "live")) live else other });
     }
-    const parent = std.fs.path.dirname(live) orelse "/";
     if (allow_exchange) {
         const before = a.print("{s}.exchange.before", .{step_prefix}) catch step_prefix;
         if (faults.fails(before)) {
             why.msg = a.print("[Errno 5] injected failure at {s}", .{before}) catch "swap failed";
             return error.Failed;
         }
-        const e = entryExchange(live, other);
+        const e = entryExchange(pin, live, other);
         if (impl.landedStop()) {
             return entryFail(a, why, error.NeedsIntervention, "RENAME_EXCHANGE landed but its close or flush failed for {s}: {s}", .{ live, entryText(a, e) });
         }
         if (e == .SUCCESS) {
             const after = a.print("{s}.exchange.after", .{step_prefix}) catch step_prefix;
             if (faults.fails(after)) {
-                ops.sync_dir(parent) catch {};
+                _ = linux.fsync(pin.fd);
                 why.msg = a.print("[Errno 5] injected failure at {s}", .{after}) catch "swap failed";
                 return error.NeedsIntervention;
             }
-            try entrySync(a, live, why);
+            try entrySync(a, pin, live, why);
             return .@"renameat2-exchange";
         }
         if (e != .INVAL and e != .NOSYS and e != .OPNOTSUPP) return entryFail(a, why, error.Failed, "{s}", .{entryText(a, e)});
@@ -192,7 +277,6 @@ pub fn swapEntries(a: Allocator, live_in: []const u8, other_in: []const u8, allo
     }
     if (!allow_fallback) return entryFail(a, why, error.Failed, "RENAME_EXCHANGE is required", .{});
     const hold = a.print("{s}" ++ fallback_hold_suffix, .{other}) catch return error.Failed;
-    defer ops.sync_dir(parent) catch {};
     fallback: {
         const names = [_][]const u8{ "live-to-hold", "staged-to-live", "hold-to-staged" };
         const from = [_][]const u8{ live, other, hold };
@@ -203,17 +287,17 @@ pub fn swapEntries(a: Allocator, live_in: []const u8, other_in: []const u8, allo
                 why.msg = a.print("[Errno 5] injected failure at {s}", .{step}) catch "swap failed";
                 break :fallback;
             }
-            entryRename(a, f, t, why) catch |err| {
+            entryRename(a, pin, f, t, why) catch |err| {
                 if (err == error.NeedsIntervention) return err;
                 break :fallback;
             };
         }
-        try entrySync(a, live, why);
+        try entrySync(a, pin, live, why);
         return .@"rename-fallback";
     }
     const first = why.msg;
     var inner: Why = .{};
-    entryRestore(a, live, other, hold, &inner) catch
+    entryRestore(a, pin, live, other, hold, &inner) catch
         return entryFail(a, why, error.NeedsIntervention, "fallback swap failed and could not restore {s}: {s}", .{ live, inner.msg });
     why.msg = first;
     return error.Failed;
@@ -441,16 +525,33 @@ test "every failed fallback rename or sync restores live" {
         ops.rename = failingRename;
         ops.sync_dir = if (k == 4) failingSync else atomic.fsyncDir;
         var why: Why = .{};
-        // A flush after the three renames has landed keeps the new names.
-        // An earlier rename failure still restores the original names.
+        // The three renames land before the parent flush. A flush error
+        // after that is intervention and the new names stay: the renames
+        // held the parent, so the flush is not a failure the caller rolls
+        // back. The first rename fails before a hold exists, so the names
+        // never move. A later rename that leaves the hold occupied stops
+        // for intervention.
         if (k == 4) {
             try testing.expectError(error.NeedsIntervention, swapDirectories(a, p.live, p.staged, false, true, .{}, "swap", &why));
             ops.* = .{};
             try expectSwapped(a, p);
-        } else {
+        } else if (k == 1) {
             try testing.expectError(error.Failed, swapDirectories(a, p.live, p.staged, false, true, .{}, "swap", &why));
             ops.* = .{};
             try expectOriginal(a, p);
+        } else {
+            try testing.expectError(error.NeedsIntervention, swapDirectories(a, p.live, p.staged, false, true, .{}, "swap", &why));
+            try testing.expect(std.mem.indexOf(u8, why.msg, "cannot recover interrupted fallback swap") != null);
+            ops.* = .{};
+            const hold = try a.print("{s}" ++ fallback_hold_suffix, .{p.staged});
+            try testing.expectEqualStrings("old\n", try payload(a, hold));
+            if (k == 2) {
+                try testing.expectEqualStrings("missing", kindOf(p.live));
+                try testing.expectEqualStrings("new\n", try payload(a, p.staged));
+            } else {
+                try testing.expectEqualStrings("new\n", try payload(a, p.live));
+                try testing.expectEqualStrings("missing", kindOf(p.staged));
+            }
         }
     }
 }
@@ -524,16 +625,21 @@ test "an occupied fallback hold is not an interrupted swap" {
     const dir_hold = try a.print("{s}" ++ fallback_hold_suffix, .{parked.staged});
     try atomic.makedirs(dir_hold);
     try atomic.atomicWrite(a, try a.print("{s}/PAYLOAD", .{dir_hold}), "kept\n", .{}, &note);
-    try testing.expectEqual(Method.@"renameat2-exchange", try swapDirectories(a, parked.live, parked.staged, true, true, .{}, "swap", &why));
+    // A directory at the hold is not a spare name. Exchange does not use
+    // it, and it still blocks the swap: the hold may be an interrupted
+    // fallback the journal did not record.
+    try testing.expectError(error.NeedsIntervention, swapDirectories(a, parked.live, parked.staged, true, true, .{}, "swap", &why));
+    try testing.expect(std.mem.indexOf(u8, why.msg, "cannot recover interrupted fallback swap") != null);
     try testing.expectEqualStrings("kept\n", try payload(a, dir_hold));
-    try testing.expectEqualStrings("new\n", try payload(a, parked.live));
+    try testing.expectEqualStrings("old\n", try payload(a, parked.live));
+    try testing.expectEqualStrings("new\n", try payload(a, parked.staged));
 
     const blocked = try testPair(a, "hold-fallback");
     defer common.fsx.deleteTree(a, common.fsx.cwd, blocked.base) catch {};
     const blocked_hold = try a.print("{s}" ++ fallback_hold_suffix, .{blocked.staged});
     try linkTo(outside, blocked_hold);
-    try testing.expectError(error.Failed, swapDirectories(a, blocked.live, blocked.staged, false, true, .{}, "swap", &why));
-    try testing.expect(std.mem.startsWith(u8, why.msg, "refusing to replace an existing path: "));
+    try testing.expectError(error.NeedsIntervention, swapDirectories(a, blocked.live, blocked.staged, false, true, .{}, "swap", &why));
+    try testing.expect(std.mem.indexOf(u8, why.msg, "refusing to fall back while fallback hold exists") != null);
     try testing.expect(std.mem.indexOf(u8, why.msg, blocked_hold) != null);
     try testing.expectEqualStrings("old\n", try payload(a, blocked.live));
     try testing.expectEqualStrings("new\n", try payload(a, blocked.staged));
@@ -552,9 +658,10 @@ test "an occupied directory hold fails the fallback before any rename" {
     var note: atomic.Why = .{};
     try atomic.atomicWrite(a, try a.print("{s}/PAYLOAD", .{hold}), "kept\n", .{}, &note);
     var why: Why = .{};
-    try testing.expectError(error.Failed, swapDirectories(a, p.live, p.staged, false, true, .{}, "swap", &why));
-    try testing.expect(std.mem.startsWith(u8, why.msg, "refusing to replace an existing path: "));
-    try testing.expect(std.mem.indexOf(u8, why.msg, hold) != null);
+    try testing.expectError(error.NeedsIntervention, swapDirectories(a, p.live, p.staged, false, true, .{}, "swap", &why));
+    try testing.expect(std.mem.indexOf(u8, why.msg, "cannot recover interrupted fallback swap") != null);
+    // The recovery report names each path's kind, not the hold pathname.
+    try testing.expect(std.mem.indexOf(u8, why.msg, "live=dir, staged=dir, hold=dir") != null);
     try testing.expectEqualStrings("old\n", try payload(a, p.live));
     try testing.expectEqualStrings("new\n", try payload(a, p.staged));
     try testing.expectEqualStrings("kept\n", try payload(a, hold));

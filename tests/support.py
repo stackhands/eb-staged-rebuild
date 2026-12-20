@@ -103,8 +103,9 @@ def start_lock_holder_process(state_root: str):
     """A process that holds the state root's lock until it is terminated."""
     import multiprocessing as mp
 
-    acquired = mp.Event()
-    proc = mp.Process(target=_lock_and_sleep, args=(state_root, acquired))
+    ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else mp.get_context()
+    acquired = ctx.Event()
+    proc = ctx.Process(target=_lock_and_sleep, args=(state_root, acquired))
     proc.start()
     if acquired.wait(5):
         return proc

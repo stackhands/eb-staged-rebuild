@@ -418,11 +418,12 @@ fn sealFind(fd: sys.fd_t) ?*SealSlot {
     return null;
 }
 
-fn sealStore(s: *SealSlot, i: usize, value: []const u8) void {
-    const n = @min(value.len, s.bytes[i].len);
-    @memcpy(s.bytes[i][0..n], value[0..n]);
-    s.len[i] = n;
+fn sealStore(s: *SealSlot, i: usize, value: []const u8) bool {
+    if (value.len > s.bytes[i].len) return false;
+    @memcpy(s.bytes[i][0..value.len], value);
+    s.len[i] = value.len;
     s.has[i] = true;
+    return true;
 }
 
 fn sealViews(s: *SealSlot) void {
@@ -430,9 +431,9 @@ fn sealViews(s: *SealSlot) void {
     var buf: [160]u8 = undefined;
     const native = s.bytes[0][0..s.len[0]];
     const g = std.fmt.bufPrint(&buf, "generic:{s}", .{native}) catch return;
-    sealStore(s, 1, g);
+    if (!sealStore(s, 1, g)) return;
     const p = std.fmt.bufPrint(&buf, "posix-projection:{s}", .{native}) catch return;
-    sealStore(s, 2, p);
+    if (!sealStore(s, 2, p)) return;
 }
 
 fn sealNote(ino: u64, mark: u8) void {
@@ -485,7 +486,7 @@ fn sealSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
         }
     }
     const s = sealSlot(fd) orelse return sealErrno(.NOMEM);
-    sealStore(s, i, value);
+    if (!sealStore(s, i, value)) return sealErrno(.RANGE);
     if (i == seal_native) sealViews(s);
     sealNote(ino, 'A');
     return 0;
@@ -507,7 +508,7 @@ fn sealChmod(fd: sys.fd_t, mode: u32) usize {
     if (sealFind(fd)) |s| if (s.has[seal_native]) {
         var buf: [160]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "chmod-regenerated:{o}", .{mode & 0o777}) catch return sealErrno(.NOMEM);
-        sealStore(s, seal_native, text);
+        if (!sealStore(s, seal_native, text)) return sealErrno(.RANGE);
         sealViews(s);
     };
     if (mode & 0o200 != 0) sealNote(ino, 'W') else sealNote(ino, 'M');
@@ -784,8 +785,11 @@ test "a sealed directory journal with a missing value token is refused" {
     }
     sealReset(1, false);
     const journal = try sealJournal(a, root);
+    const st = try fsx.statAt(fsx.cwd, root, false);
     const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
-    try sys.writeAll(fd, "ebsr-seal 1\nmode 365\n0 -\n1\n2 -\n");
+    var body: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&body, "ebsr-seal 2\nmode 365\ndev {d}\nino {d}\n0 -\n1\n2 -\n", .{ st.dev, st.ino });
+    try sys.writeAll(fd, text);
     sys.close(fd);
     var why: []const u8 = "";
     try std.testing.expectError(error.Refused, rewriteTree(a, root, "/state/generations/run1", "/stable", &why));
@@ -806,8 +810,11 @@ test "a sealed directory journal with an empty value is an empty list" {
     sealReset(1, false);
     try sealAcl(root, "site-nfs4-acl");
     const journal = try sealJournal(a, root);
+    const st = try fsx.statAt(fsx.cwd, root, false);
     const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
-    try sys.writeAll(fd, "ebsr-seal 1\nmode 365\n0 -\n1 \n2 -\n");
+    var body: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&body, "ebsr-seal 2\nmode 365\ndev {d}\nino {d}\n0 -\n1 \n2 -\n", .{ st.dev, st.ino });
+    try sys.writeAll(fd, text);
     sys.close(fd);
     var why: []const u8 = "";
     try rewriteTree(a, root, "/state/generations/run1", "/stable", &why);

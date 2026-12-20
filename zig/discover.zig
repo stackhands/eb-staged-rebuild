@@ -37,15 +37,17 @@ fn readlinkAt(a: Allocator, dir: sys.fd_t, name: []const u8) []const u8 {
     return a.dupe(u8, buf[0..n]) catch "";
 }
 
-/// A directory that fits in one system call is opened by that call. Any
-/// error on that open refuses `report`. A longer directory is opened one
-/// component at a time: a symlink or a non-directory is refused, and a stat
-/// that cannot classify a component is refused.
-fn openWalkDir(a: Allocator, path: []const u8, report: []const u8, why: *[]const u8) Error!sys.fd_t {
-    if (path.len < sys.path_max) {
-        return fsx.openDir(fsx.cwd, path, false) catch return unreadableTree(a, report, why);
-    }
-    return openModulesRoot(a, path, why);
+/// Open one directory component with `O_NOFOLLOW`, `O_DIRECTORY`, and `O_CLOEXEC`.
+fn openNoFollowDir(dir: sys.fd_t, name: []const u8) Error!sys.fd_t {
+    var name_buf: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&name_buf, name) catch return error.Refused;
+    const flags: linux.O = .{
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    };
+    const rc = sys.call(linux.openat, .{ dir, z.ptr, flags, @as(linux.mode_t, 0) }) catch return error.Refused;
+    return @as(sys.fd_t, @intCast(rc));
 }
 
 fn unreadableTree(a: Allocator, root: []const u8, why: *[]const u8) Error {
@@ -108,7 +110,7 @@ fn walkOpened(
         sys.close(fd);
         return unreadableTree(a, modules_root, why);
     }) |e| {
-        if (e.name.len == 0) continue;
+        if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
         const name = a.dupe(u8, e.name) catch {
             sys.close(fd);
             return error.OutOfMemory;
@@ -138,28 +140,38 @@ fn walkOpened(
             };
         }
     }
-    sys.close(fd);
     for (subdirs.items) |name| {
-        const child = try std.fs.path.join(a, &.{ dir_path, name });
-        const child_fd = try openWalkDir(a, child, modules_root, why);
-        try walkOpened(a, modules_root, child, child_fd, dir_buf, files, links, why);
+        const child = std.fs.path.join(a, &.{ dir_path, name }) catch {
+            sys.close(fd);
+            return error.OutOfMemory;
+        };
+        const child_fd = openNoFollowDir(fd, name) catch {
+            sys.close(fd);
+            // EACCES, EIO and ENOTDIR on a directory the walk already
+            // classified are the same refusal: the module tree cannot be read.
+            return unreadableTree(a, modules_root, why);
+        };
+        walkOpened(a, modules_root, child, child_fd, dir_buf, files, links, why) catch |err| {
+            sys.close(fd);
+            return err;
+        };
     }
+    sys.close(fd);
 }
 
 /// walk_module_tree: the regular .lua and .tcl files (sorted), and every
 /// symbolic link as (relative path, link text); linked directories are not
-/// entered. A directory that fits in one system call is opened by that
-/// call, and any error on that open refuses the tree. A longer directory is
-/// opened one component at a time. Each child is classified with `statAt`
-/// on the open parent descriptor. A stat that cannot classify the child is
-/// refused.
+/// entered. The root is opened one component at a time from `/`. Each child
+/// is classified with `statAt` on the open parent descriptor, and a
+/// subdirectory is opened `O_NOFOLLOW` from that descriptor before the
+/// parent fd is closed. A stat that cannot classify the child is refused.
 pub fn walkModuleTree(a: Allocator, modules_root: []const u8, why: *[]const u8) Error!struct { files: []const []const u8, links: []const Link } {
     const root = admin.abspath(a, modules_root);
     if (root.len < sys.path_max) {
         const st = fsx.statAtFlags(fsx.cwd, root, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return refuseNotDir(a, root, why);
         if (st.isLink() or !st.isDir()) return refuseNotDir(a, root, why);
     }
-    const fd = try openWalkDir(a, root, root, why);
+    const fd = try openModulesRoot(a, root, why);
     var files: std.ArrayList([]const u8) = .empty;
     var links: std.ArrayList(Link) = .empty;
     var dir_buf: [64 * 1024]u8 align(8) = undefined;
@@ -204,6 +216,68 @@ pub fn stagedInstallPath(a: Allocator, text: []const u8, stage_software: []const
     return error.Refused;
 }
 
+fn refuseEscape(a: Allocator, staged: []const u8, why: *[]const u8) Error {
+    why.* = try a.print("staged installation escapes this run: {s}", .{staged});
+    return error.Refused;
+}
+
+fn openStageRoot(a: Allocator, stage_abs: []const u8, staged: []const u8, why: *[]const u8) Error!sys.fd_t {
+    switch (pathwalk.openProtected(stage_abs, stage_abs)) {
+        .fd => |fd| return fd,
+        .root => return refuseEscape(a, staged, why),
+        .outside => return refuseEscape(a, staged, why),
+        .blocked => |b| {
+            sys.close(b.parent);
+            return refuseEscape(a, staged, why);
+        },
+    }
+}
+
+fn stagedSuffix(stage_abs: []const u8, staged: []const u8) ?[]const u8 {
+    const stage = if (std.mem.eql(u8, stage_abs, "/")) stage_abs else std.mem.trimEnd(u8, stage_abs, "/");
+    const path = if (std.mem.eql(u8, staged, "/")) staged else std.mem.trimEnd(u8, staged, "/");
+    if (std.mem.eql(u8, stage, "/")) {
+        if (path.len == 0 or path[0] != '/') return null;
+        if (std.mem.eql(u8, path, "/")) return ".";
+        return path[1..];
+    }
+    if (std.mem.eql(u8, path, stage)) return ".";
+    if (path.len > stage.len and std.mem.startsWith(u8, path, stage) and path[stage.len] == '/') return path[stage.len + 1 ..];
+    return null;
+}
+
+fn canonicalStaysInside(a: Allocator, staged: []const u8, stage_abs: []const u8, why: *[]const u8) Error!void {
+    var staged_buf: [sys.path_max]u8 = undefined;
+    var stage_buf: [sys.path_max]u8 = undefined;
+    const staged_real = fsx.realpath(fsx.cwd, staged, &staged_buf) catch return refuseEscape(a, staged, why);
+    const stage_real = fsx.realpath(fsx.cwd, stage_abs, &stage_buf) catch return refuseEscape(a, staged, why);
+    const staged_trim = if (std.mem.eql(u8, staged_real, "/")) staged_real else std.mem.trimEnd(u8, staged_real, "/");
+    const stage_trim = if (std.mem.eql(u8, stage_real, "/")) stage_real else std.mem.trimEnd(u8, stage_real, "/");
+    if (std.mem.eql(u8, staged_trim, stage_trim)) return;
+    if (admin.isWithin(a, staged_trim, stage_trim)) return;
+    return refuseEscape(a, staged, why);
+}
+
+fn requireRealStagedDir(a: Allocator, stage_abs: []const u8, staged: []const u8, why: *[]const u8) Error!void {
+    const relative = stagedSuffix(stage_abs, staged) orelse return refuseEscape(a, staged, why);
+    var fd = try openStageRoot(a, stage_abs, staged, why);
+    defer sys.close(fd);
+    if (std.mem.eql(u8, relative, ".")) return canonicalStaysInside(a, staged, stage_abs, why);
+    var rest = relative;
+    while (rest.len > 0) {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const comp = rest[0..slash];
+        rest = if (slash == rest.len) rest[rest.len..] else rest[slash + 1 ..];
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return refuseEscape(a, staged, why);
+        const st = fsx.statAtFlags(fd, comp, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return refuseEscape(a, staged, why);
+        if (st.isLink() or !st.isDir()) return refuseEscape(a, staged, why);
+        const next = openNoFollowDir(fd, comp) catch return refuseEscape(a, staged, why);
+        sys.close(fd);
+        fd = next;
+    }
+    try canonicalStaysInside(a, staged, stage_abs, why);
+}
+
 /// swap_install_for: the staged tree, the stable live tree, and the module
 /// text pointing at the live tree.
 pub fn swapInstallFor(a: Allocator, text: []const u8, stage_software: []const u8, live_software: []const u8, why: *[]const u8) Error!Install {
@@ -216,6 +290,7 @@ pub fn swapInstallFor(a: Allocator, text: []const u8, stage_software: []const u8
         why.* = try a.print("staged installation is not a real directory: {s}", .{staged});
         return error.Refused;
     }
+    try requireRealStagedDir(a, admin.abspath(a, stage_software), staged, why);
     const new_text = modulefile.rewriteRoot(a, text, live, why) catch |err| return switch (err) {
         error.Refused => error.Refused,
         error.OutOfMemory => error.OutOfMemory,

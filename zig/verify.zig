@@ -49,9 +49,15 @@ const references_check = 1;
 const modules_check = 2;
 const access_check = 3;
 
+const max_link_depth = 40;
+const system_prefixes = [_][]const u8{ "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib" };
 /// A path ends at the first byte that is none of these.
 fn pathByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '+' or c == '-' or c == '/';
+}
+
+fn tokenByte(c: u8) bool {
+    return pathByte(c) or c == '$' or c == '{' or c == '}';
 }
 
 /// EasyBuild's temporary directories are tempfile.mkdtemp(prefix="eb-") names.
@@ -84,11 +90,6 @@ fn pbasename(p: []const u8) []const u8 {
     return p[i..];
 }
 
-fn exists(p: []const u8) bool {
-    _ = fsx.statAtFlags(fsx.cwd, p, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
-    return true;
-}
-
 fn isDir(p: []const u8) bool {
     const st = fsx.statAtFlags(fsx.cwd, p, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
     return st.isDir();
@@ -96,10 +97,267 @@ fn isDir(p: []const u8) bool {
 
 fn under(path: []const u8, roots: []const []const u8) bool {
     for (roots) |root| {
-        if (std.mem.eql(u8, root, "/") or std.mem.eql(u8, path, root)) return true;
+        // "/" and "" would match every absolute path. Callers reject those roots.
+        if (root.len < 2 or std.mem.eql(u8, root, "/")) continue;
+        if (std.mem.eql(u8, path, root)) return true;
         if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') return true;
     }
     return false;
+}
+
+/// Collapse ".", "..", and repeated slashes. Null if `path` is not absolute or escapes the root.
+fn lexicalClean(a: Allocator, path: []const u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    const buf = a.alloc([]const u8, path.len + 1) catch oom();
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (n == 0) return null;
+            n -= 1;
+            continue;
+        }
+        buf[n] = part;
+        n += 1;
+    }
+    if (n == 0) return "/";
+    return a.print("/{s}", .{std.mem.join(a, "/", buf[0..n]) catch oom()}) catch oom();
+}
+
+fn expandOrigin(a: Allocator, raw_entry: []const u8, origin: []const u8) ?[]const u8 {
+    const braced = std.mem.replaceOwned(u8, a, raw_entry, "${ORIGIN}", origin) catch oom();
+    const expanded = std.mem.replaceOwned(u8, a, braced, "$ORIGIN", origin) catch oom();
+    if (expanded.len == 0) return null;
+    const abs = if (expanded[0] == '/') expanded else if (origin.len > 0 and origin[0] == '/') pjoin(a, origin, expanded) else return null;
+    return lexicalClean(a, abs);
+}
+
+fn resolveToken(a: Allocator, token: []const u8, base: []const u8) ?[]const u8 {
+    var t = token;
+    if (std.mem.find(u8, t, "${ORIGIN}") != null)
+        t = std.mem.replaceOwned(u8, a, t, "${ORIGIN}", base) catch oom();
+    if (std.mem.find(u8, t, "$ORIGIN") != null)
+        t = std.mem.replaceOwned(u8, a, t, "$ORIGIN", base) catch oom();
+    if (t.len == 0) return null;
+    if (t[0] != '/') {
+        if (base.len == 0 or base[0] != '/') return null;
+        t = pjoin(a, base, t);
+    }
+    return lexicalClean(a, t);
+}
+
+fn ebTempPath(path: []const u8, root: []const u8) bool {
+    if (!under(path, &.{root})) return false;
+    const tail = path[root.len..];
+    const mark = "/eb-";
+    if (tail.len < mark.len + 8 or !std.mem.startsWith(u8, tail, mark)) return false;
+    const name = tail[mark.len..];
+    for (name[0..8]) |c| if (!tmpNameByte(c)) return false;
+    if (name.len > 8 and name[8] != '/' and pathByte(name[8])) return false;
+    return true;
+}
+
+fn worthResolving(token: []const u8, root: []const u8) bool {
+    if (std.mem.find(u8, token, root) != null) return true;
+    if (std.mem.find(u8, token, "..") != null) return true;
+    if (std.mem.find(u8, token, "/./") != null) return true;
+    if (std.mem.find(u8, token, "//") != null) return true;
+    if (std.mem.find(u8, token, "$ORIGIN") != null) return true;
+    if (std.mem.find(u8, token, "${ORIGIN}") != null) return true;
+    return token.len > 0 and token[0] == '.';
+}
+
+fn componentsOf(a: Allocator, path: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| if (part.len > 0) out.append(a, part) catch oom();
+    return out.items;
+}
+
+fn joinedPrefix(a: Allocator, comps: []const []const u8) []const u8 {
+    if (comps.len == 0) return "/";
+    return a.print("/{s}", .{std.mem.join(a, "/", comps) catch oom()}) catch oom();
+}
+
+fn readLinkFd(a: Allocator, dirfd: anytype, name: [*:0]const u8) ?[]const u8 {
+    var buf: [sys.path_max]u8 = undefined;
+    const n = sys.call(linux.readlinkat, .{ dirfd, name, &buf, buf.len }) catch return null;
+    if (n == 0 or n >= buf.len) return null;
+    return a.dupe(u8, buf[0..n]) catch oom();
+}
+
+const LinkHit = struct { dir: []const u8, target: []const u8, rest: []const u8 };
+const Walked = union(enum) { none, missing, blocked, link: LinkHit };
+const Resolved = union(enum) { ok: []const u8, missing, blocked };
+const Located = union(enum) { path: []const u8, absent, bad };
+
+fn firstSymlink(a: Allocator, path: []const u8) Walked {
+    const comps = componentsOf(a, path);
+    var dirfd = sys.openat(fsx.cwd, "/", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch return .blocked;
+    var i: usize = 0;
+    while (i < comps.len) : (i += 1) {
+        const comp = comps[i];
+        const st = fsx.statAtFlags(dirfd, comp, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| {
+            sys.close(dirfd);
+            if (std.mem.find(u8, strerror(err), "No such file") != null) return .missing;
+            return .blocked;
+        };
+        if (st.isLink()) {
+            const zname = a.dupeSentinel(u8, comp, 0) catch oom();
+            const target = readLinkFd(a, dirfd, zname) orelse {
+                sys.close(dirfd);
+                return .blocked;
+            };
+            const dir = joinedPrefix(a, comps[0..i]);
+            const rest = if (i + 1 >= comps.len) "" else std.mem.join(a, "/", comps[i + 1 ..]) catch oom();
+            sys.close(dirfd);
+            return .{ .link = .{ .dir = dir, .target = target, .rest = rest } };
+        }
+        if (i + 1 == comps.len) {
+            sys.close(dirfd);
+            return .none;
+        }
+        if (!st.isDir()) {
+            sys.close(dirfd);
+            return .blocked;
+        }
+        const next = sys.openat(dirfd, comp, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch {
+            sys.close(dirfd);
+            return .blocked;
+        };
+        sys.close(dirfd);
+        dirfd = next;
+    }
+    sys.close(dirfd);
+    return .none;
+}
+
+/// Canonical path with symlinks walked O_NOFOLLOW, depth-capped. Does not exec.
+fn resolveChain(a: Allocator, start: []const u8) Resolved {
+    var current = lexicalClean(a, start) orelse return .blocked;
+    var depth: usize = 0;
+    while (depth < max_link_depth) {
+        switch (firstSymlink(a, current)) {
+            .none => return .{ .ok = current },
+            .missing => return .missing,
+            .blocked => return .blocked,
+            .link => |lk| {
+                depth += 1;
+                const base = if (lk.target.len > 0 and lk.target[0] == '/') lk.target else pjoin(a, lk.dir, lk.target);
+                const joined = if (lk.rest.len == 0) base else pjoin(a, base, lk.rest);
+                current = lexicalClean(a, joined) orelse return .blocked;
+            },
+        }
+    }
+    return .blocked;
+}
+
+fn resolveLibrary(a: Allocator, candidate: []const u8) Located {
+    if (candidate.len == 0 or candidate[0] != '/') return .bad;
+    return switch (resolveChain(a, candidate)) {
+        .ok => |p| .{ .path = p },
+        .missing => .absent,
+        .blocked => .bad,
+    };
+}
+
+fn trustedSystemLoader(path: []const u8) bool {
+    if (!under(path, system_prefixes[0..])) return false;
+    const base = pbasename(path);
+    const known = std.mem.startsWith(u8, base, "ld-linux") or std.mem.startsWith(u8, base, "ld-musl");
+    if (!known) return false;
+    return std.mem.endsWith(u8, base, ".so") or std.mem.find(u8, base, ".so.") != null;
+}
+
+fn sha256Hex(data: []const u8) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(data);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn cleanRoots(a: Allocator, roots: []const []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (roots) |r| {
+        if (r.len == 0) continue;
+        const abs = if (r[0] == '/') r else admin.abspath(a, r);
+        const c = lexicalClean(a, abs) orelse continue;
+        if (c.len < 2) continue;
+        var seen = false;
+        for (out.items) |e| if (std.mem.eql(u8, e, c)) {
+            seen = true;
+            break;
+        };
+        if (!seen) out.append(a, c) catch oom();
+    }
+    return out.items;
+}
+
+fn unionRoots(a: Allocator, base: []const []const u8, extra: []const []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (base) |r| out.append(a, r) catch oom();
+    for (extra) |r| {
+        var seen = false;
+        for (out.items) |e| if (std.mem.eql(u8, e, r)) {
+            seen = true;
+            break;
+        };
+        if (!seen) out.append(a, r) catch oom();
+    }
+    return out.items;
+}
+
+fn listOfAbsolute(a: Allocator, v: ?Py) bool {
+    const x = v orelse return false;
+    if (x != .list) return false;
+    for (x.list) |item| {
+        if (item != .str or item.str.len == 0) return false;
+        const abs = if (item.str[0] == '/') item.str else admin.abspath(a, item.str);
+        const c = lexicalClean(a, abs) orelse return false;
+        if (c.len < 2) return false;
+    }
+    return true;
+}
+
+fn takeRoot(a: Allocator, raw: []const u8, bad: *std.ArrayList([]const u8), key: []const u8) []const u8 {
+    if (raw.len == 0) {
+        bad.append(a, key) catch oom();
+        return "";
+    }
+    const c = lexicalClean(a, admin.abspath(a, raw)) orelse {
+        bad.append(a, key) catch oom();
+        return "";
+    };
+    if (c.len < 2) {
+        bad.append(a, key) catch oom();
+        return "";
+    }
+    return c;
+}
+
+fn relativeSegment(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return true;
+    return false;
+}
+
+/// LMOD_CMD may live anywhere a site or a test puts it. It has to be an
+/// absolute path with no newline and no `.` or `..` segment. The file it
+/// resolves to has to be a regular executable that others cannot write.
+fn lmodExecutable(a: Allocator, env: probe.Env, name: []const u8) error{ Unsafe, Missing, Unresolved }![]const u8 {
+    if (name.len == 0 or name[0] != '/' or std.mem.indexOfScalar(u8, name, '\n') != null or std.mem.indexOfScalar(u8, name, '\r') != null or relativeSegment(name)) return error.Unsafe;
+    const abs = resolve(a, env, name) orelse return error.Missing;
+    const clean = lexicalClean(a, abs) orelse return error.Unsafe;
+    const path = switch (resolveChain(a, clean)) {
+        .ok => |p| p,
+        .missing => return error.Missing,
+        .blocked => return error.Unresolved,
+    };
+    const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.meta_statx_mask) catch return error.Missing;
+    if (st.isLink() or !st.isReg() or st.perm() & 0o111 == 0 or st.perm() & 0o002 != 0) return error.Unsafe;
+    return path;
 }
 
 /// os.strerror of the errno behind `err`.
@@ -194,48 +452,63 @@ fn readAt(a: Allocator, fd: sys.fd_t, off: u64, n: u64, size: u64) sys.Error![]c
 
 /// The dynamic-linking entries of an ELF executable or shared object, or
 /// null. Delegated to `zig_common.elf`.
-pub fn readElf(a: Allocator, fd: sys.fd_t, size: u64) ?Elf {
+pub fn readElf(a: Allocator, fd: sys.fd_t, size: u64) error{UnreadableElf}!?Elf {
     _ = size;
-    const info = common.elf.parseFd(a, fd) catch return null;
+    const info = common.elf.parseFd(a, fd) catch return error.UnreadableElf;
     if (info.kind != 2 and info.kind != 3) return null;
     if (info.dynstr_file_offset == null) return null;
-    return .{
+    const elf: Elf = .{
         .machine = info.machine,
         .interp = info.interp orelse "",
         .needed = info.needed,
         .rpath = info.rpath,
         .runpath = info.runpath,
     };
+    return elf;
 }
 
 // ---- references -------------------------------------------------------------
 
-fn findFrom(data: []const u8, start: usize, needle: []const u8) ?usize {
-    if (needle.len == 0) return if (start <= data.len) start else null;
-    if (start > data.len) return null;
-    return std.mem.findPos(u8, data, start, needle);
-}
-
 /// The first path in `data` under `root` (an EasyBuild temporary directory
 /// in it, with `eb_tmp`) that is not under `exempt`.
-fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []const u8, eb_tmp: bool) ?[]const u8 {
-    const needle = a.print("{s}{s}", .{ std.mem.trimEnd(u8, root, "/"), if (eb_tmp) "/eb-" else "" }) catch oom();
-    var start: usize = 0;
-    scan: while (true) {
-        const index = findFrom(data, start, needle) orelse return null;
-        start = index + 1;
-        if (index > 0 and pathByte(data[index - 1])) continue;
-        var end = index + needle.len;
-        if (eb_tmp) {
-            if (end + 8 > data.len) continue;
-            for (data[end .. end + 8]) |c| if (!tmpNameByte(c)) continue :scan;
-            end += 8;
-        }
-        if (end < data.len and data[end] != '/' and pathByte(data[end])) continue;
-        while (end < data.len and pathByte(data[end])) end += 1;
-        const token = data[index..end];
-        if (!under(token, exempt)) return token;
+/// A forbidden root wins over an exempt prefix that contains it.
+fn underSiteInsideRoot(path: []const u8, root: []const u8, site: []const []const u8) bool {
+    for (site) |prefix| {
+        if (prefix.len < 2 or !under(prefix, &.{root})) continue;
+        if (under(path, &.{prefix})) return true;
     }
+    return false;
+}
+
+fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []const u8, eb_tmp: bool, base: []const u8, site: []const []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, root, "/");
+    if (trimmed.len < 2) return null;
+    var i: usize = 0;
+    while (i < data.len) {
+        if (!tokenByte(data[i]) or (i > 0 and tokenByte(data[i - 1]))) {
+            i += 1;
+            continue;
+        }
+        const b = i;
+        var e = i + 1;
+        while (e < data.len and tokenByte(data[e])) e += 1;
+        i = e;
+        const token = data[b..e];
+        if (std.mem.findScalar(u8, token, '/') == null and std.mem.find(u8, token, "$ORIGIN") == null and std.mem.find(u8, token, "${ORIGIN}") == null) continue;
+        if (b > 0 and data[b - 1] == ':' and std.mem.startsWith(u8, token, "//")) continue;
+        if (!worthResolving(token, trimmed)) continue;
+        const norm = resolveToken(a, token, base) orelse continue;
+        if (eb_tmp) {
+            if (!ebTempPath(norm, trimmed)) continue;
+        } else if (!under(norm, &.{trimmed})) continue;
+        if (under(norm, exempt) and !under(norm, &.{trimmed})) continue;
+        // A site prefix that itself lives under this root (a test tree under
+        // /tmp, or a scratch prefix) is not a temporary reference. A forbidden
+        // root still wins when the exempt prefix is an ancestor of that root.
+        if (underSiteInsideRoot(norm, trimmed, site)) continue;
+        return norm;
+    }
+    return null;
 }
 
 // ---- the stage ----------------------------------------------------------------
@@ -303,8 +576,12 @@ const Stage = struct {
     }
 
     fn temporaryRoot(s: *Stage, path: []const u8) ?[]const u8 {
-        if (path.len == 0 or path[0] != '/' or under(path, s.exempt)) return null;
-        for (s.temporary) |root| if (under(path, &.{root})) return root;
+        const clean = lexicalClean(s.a, path) orelse return null;
+        // The software, modules, state and generation prefixes are the site.
+        // A path inside them is not a /tmp reference when the site lives under
+        // /tmp. A build or temporary directory outside those prefixes still is.
+        if (under(clean, s.exempt)) return null;
+        for (s.temporary) |root| if (under(clean, &.{root})) return root;
         return null;
     }
 
@@ -334,6 +611,7 @@ const Stage = struct {
     }
 
     fn file(s: *Stage, path: []const u8, rel: []const u8, shown: []const u8, st: fsx.Stat) void {
+        _ = st;
         const f = pathwalk.openFile(path, true) catch |err| {
             s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
             return;
@@ -345,90 +623,148 @@ const Stage = struct {
             return;
         };
         if (std.mem.eql(u8, head, "\x7fELF")) {
-            if (readElf(s.a, f.fd, size)) |e| s.elf(path, shown, e);
+            if (readElf(s.a, f.fd, size)) |maybe| {
+                if (maybe) |e| s.elf(path, shown, e) else s.add(elf_check, "{s}: ELF object could not be parsed", .{shown});
+            } else |_| s.add(elf_check, "{s}: ELF object could not be parsed", .{shown});
         }
-        if (std.mem.eql(u8, rel, "easybuild") or std.mem.startsWith(u8, rel, "easybuild/") or st.size > scan_limit) return;
-        // Use a per-file scratch arena so scanning large trees does not retain
-        // every file body in the long-lived verification arena.
+        if (std.mem.eql(u8, rel, "easybuild") or std.mem.startsWith(u8, rel, "easybuild/")) return;
+        if (size > scan_limit)
+            s.add(references_check, "{s}: size {d} exceeds {d} bytes; the bytes after the first {d} were not scanned", .{ shown, size, scan_limit, scan_limit });
         var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer file_arena.deinit();
         const fa = file_arena.allocator();
-        const data = fsx.readAll(fa, f.fd, scan_limit + 1) catch |err| {
+        const data = readAt(fa, f.fd, 0, @min(size, scan_limit), size) catch |err| {
             s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
             return;
         };
-        for (s.build_dirs) |root| if (find(fa, data, root, s.exempt, false)) |token|
+        const base = pdirname(path);
+        const no_site: []const []const u8 = &.{};
+        for (s.build_dirs) |root| if (find(fa, data, root, s.exempt, false, base, no_site)) |token|
             s.add(references_check, "{s}: names {s}, in the build directory {s}", .{ shown, token, root });
-        for (s.tmp_dirs) |root| if (find(fa, data, root, s.exempt, true)) |token|
+        for (s.tmp_dirs) |root| if (find(fa, data, root, s.exempt, true, base, s.exempt)) |token|
             s.add(references_check, "{s}: names {s}, an EasyBuild temporary directory", .{ shown, token });
     }
 
     fn link(s: *Stage, path: []const u8, shown: []const u8) void {
         var zb: [sys.path_max:0]u8 = undefined;
-        var buf: [sys.path_max]u8 = undefined;
-        const z = sys.z(&zb, path) catch return;
-        const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &buf, buf.len }) catch return;
-        const target = s.a.dupe(u8, buf[0..n]) catch oom();
-        if (s.temporaryRoot(target)) |root| s.add(references_check, "{s}: symbolic link to {s}, under {s}", .{ shown, target, root });
+        const z = sys.z(&zb, path) catch {
+            s.add(references_check, "{s}: symbolic link cannot be read", .{shown});
+            return;
+        };
+        const raw = readLinkFd(s.a, linux.AT.FDCWD, z.ptr) orelse {
+            s.add(references_check, "{s}: symbolic link cannot be read", .{shown});
+            return;
+        };
+        const joined = if (raw[0] == '/') raw else pjoin(s.a, pdirname(path), raw);
+        const clean = lexicalClean(s.a, joined) orelse {
+            s.add(references_check, "{s}: symbolic link to {s} escapes the filesystem root", .{ shown, raw });
+            return;
+        };
+        const canon = switch (resolveChain(s.a, clean)) {
+            .ok => |p| p,
+            .missing => clean,
+            .blocked => blk: {
+                s.add(references_check, "{s}: symbolic link to {s} cannot be resolved", .{ shown, raw });
+                break :blk clean;
+            },
+        };
+        if (s.temporaryRoot(canon)) |root|
+            s.add(references_check, "{s}: symbolic link to {s}, under {s}", .{ shown, canon, root });
     }
 
     fn elf(s: *Stage, path: []const u8, shown: []const u8, e: Elf) void {
         const a = s.a;
         s.objects += 1;
+        const origin = pdirname(path);
         const labelled = [_]struct { label: []const u8, value: ?[]const u8 }{ .{ .label = "RPATH", .value = e.rpath }, .{ .label = "RUNPATH", .value = e.runpath } };
         for (labelled) |item| {
             var it = std.mem.splitScalar(u8, item.value orelse "", ':');
             while (it.next()) |entry_path| {
-                const root = s.temporaryRoot(entry_path) orelse continue;
-                if (under(entry_path, s.build_dirs)) continue;
-                s.add(references_check, "{s}: {s} entry {s} is under {s}", .{ shown, item.label, entry_path, root });
+                if (entry_path.len == 0) continue;
+                const real = expandOrigin(a, entry_path, origin) orelse {
+                    s.add(references_check, "{s}: {s} entry {s} escapes the filesystem root", .{ shown, item.label, entry_path });
+                    continue;
+                };
+                if (s.temporaryRoot(real)) |root| {
+                    // Build directories are reported from the file bytes as
+                    // "names ..., in the build directory", not as a run-path line.
+                    if (under(real, s.build_dirs)) continue;
+                    s.add(references_check, "{s}: {s} entry {s} is under {s}", .{ shown, item.label, real, root });
+                }
             }
         }
         var loader: ?[]const u8 = null;
         if (e.interp.len > 0) {
-            const l = s.locate(e.interp);
-            if (!exists(l)) {
-                s.add(elf_check, "{s}: loader {s} not found", .{ shown, e.interp });
-                return;
+            const located = s.locate(e.interp);
+            const cleaned = lexicalClean(a, located) orelse located;
+            switch (resolveChain(a, cleaned)) {
+                .ok => |p| {
+                    // Without EESSI the loader's own search path is the
+                    // contract. With EESSI, the loader stays in the stage,
+                    // the site prefix, EESSI, or a trusted system loader.
+                    if (s.eessi != null and !under(p, s.allowed) and !trustedSystemLoader(p))
+                        s.add(elf_check, "{s}: loader {s} is outside the stage, the site prefix and EESSI", .{ shown, e.interp });
+                    loader = p;
+                },
+                .missing => {
+                    s.add(elf_check, "{s}: loader {s} not found", .{ shown, e.interp });
+                    return;
+                },
+                .blocked => {
+                    s.add(elf_check, "{s}: loader {s} cannot be resolved", .{ shown, e.interp });
+                    return;
+                },
             }
-            if (s.eessi != null and !under(admin.abspath(a, l), s.allowed))
-                s.add(elf_check, "{s}: loader {s} is outside the stage, the site prefix and EESSI", .{ shown, e.interp });
-            loader = l;
-        } else if (defaultLoader(e.machine)) |name| {
-            loader = pjoin(a, s.eessi_prefix orelse "/", name);
+        }
+        if (loader == null) {
+            if (defaultLoader(e.machine)) |name| {
+                loader = lexicalClean(a, pjoin(a, s.eessi_prefix orelse "/", name));
+            }
         }
         const system = s.systemDirs(loader);
-        const origin = pdirname(path);
         var dirs: std.ArrayList([]const u8) = .empty;
         for ([_]?[]const u8{ if (e.runpath == null) e.rpath else null, e.runpath }) |value| {
             var it = std.mem.splitScalar(u8, value orelse "", ':');
             while (it.next()) |dir_entry| {
                 if (dir_entry.len == 0) continue;
-                const braced = std.mem.replaceOwned(u8, a, dir_entry, "${ORIGIN}", origin) catch oom();
-                const expanded = std.mem.replaceOwned(u8, a, braced, "$ORIGIN", origin) catch oom();
-                dirs.append(a, s.locate(expanded)) catch oom();
+                const real = expandOrigin(a, dir_entry, origin) orelse continue;
+                const relocated = lexicalClean(a, s.locate(real)) orelse real;
+                dirs.append(a, relocated) catch oom();
             }
         }
         dirs.appendSlice(a, system) catch oom();
         var allowed: std.ArrayList([]const u8) = .empty;
         allowed.appendSlice(a, s.allowed) catch oom();
-        if (s.eessi == null) for (system) |d| allowed.append(a, admin.abspath(a, d)) catch oom();
+        if (s.eessi == null) for (system) |d| allowed.append(a, d) catch oom();
         const searched = (e.rpath != null and e.rpath.?.len > 0) or (e.runpath != null and e.runpath.?.len > 0);
         for (e.needed) |name| {
             var found: ?[]const u8 = null;
+            var blocked = false;
             if (std.mem.findScalar(u8, name, '/') != null) {
-                const candidate = s.locate(name);
-                if (exists(candidate)) found = candidate;
+                const candidate = lexicalClean(a, s.locate(name)) orelse "";
+                switch (resolveLibrary(a, candidate)) {
+                    .path => |p| found = p,
+                    .bad => blocked = true,
+                    .absent => {},
+                }
             } else for (dirs.items) |d| {
-                const candidate = pjoin(a, d, name);
-                if (exists(candidate)) {
-                    found = candidate;
-                    break;
+                switch (resolveLibrary(a, pjoin(a, d, name))) {
+                    .path => |p| {
+                        found = p;
+                        break;
+                    },
+                    .bad => {
+                        blocked = true;
+                        break;
+                    },
+                    .absent => {},
                 }
             }
-            if (found) |f| {
-                if (!under(admin.abspath(a, f), allowed.items))
-                    s.add(elf_check, "{s}: {s} resolves to {s}, outside the stage, the site prefix and EESSI", .{ shown, name, f });
+            if (found) |resolved| {
+                if (!under(resolved, allowed.items))
+                    s.add(elf_check, "{s}: {s} resolves to {s}, outside the stage, the site prefix and EESSI", .{ shown, name, resolved });
+            } else if (blocked) {
+                s.add(elf_check, "{s}: {s} could not be resolved", .{ shown, name });
             } else {
                 s.add(elf_check, "{s}: {s} not found{s}", .{ shown, name, if (searched) "" else " (no RPATH or RUNPATH)" });
             }
@@ -438,19 +774,31 @@ const Stage = struct {
     fn systemDirs(s: *Stage, loader: ?[]const u8) []const []const u8 {
         const l = loader orelse return &.{};
         if (s.loaders.get(l)) |d| return d;
-        const inside = under(admin.abspath(s.a, l), &.{s.generation});
+        const inside = under(l, &.{s.generation});
         const dirs = if (inside) beside(s.a, l) else loaderDirs(s.a, l);
         s.loaders.put(s.a, l, dirs) catch oom();
         return dirs;
     }
 
     fn moduleFile(s: *Stage, m: Py) void {
+        const rel = str(pyfmt.get(m, "rel"));
         const prepared = str(pyfmt.get(m, "prepared"));
-        const f = pathwalk.openFile(prepared, true) catch return;
+        const f = pathwalk.openFile(prepared, true) catch |err| {
+            s.add(references_check, "module file {s}: cannot be read: {s}", .{ rel, strerror(err) });
+            return;
+        };
         defer sys.close(f.fd);
-        const data = fsx.readAll(s.a, f.fd, 1 << 30) catch return;
-        for (s.temporary) |root| if (find(s.a, data, root, s.exempt, false)) |token| {
-            s.add(references_check, "module file {s}: names {s}, under {s}", .{ str(pyfmt.get(m, "rel")), token, root });
+        const data = fsx.readAll(s.a, f.fd, 1 << 30) catch |err| {
+            s.add(references_check, "module file {s}: cannot be read: {s}", .{ rel, strerror(err) });
+            return;
+        };
+        const got = sha256Hex(data);
+        const want = str(pyfmt.get(m, "new_hash"));
+        if (want.len != got.len or !std.ascii.eqlIgnoreCase(want, got[0..]))
+            s.add(references_check, "module file {s}: sha256 is {s}, journal new_hash is {s}", .{ rel, got[0..], want });
+        const base = pdirname(prepared);
+        for (s.temporary) |root| if (find(s.a, data, root, s.exempt, false, base, s.exempt)) |token| {
+            s.add(references_check, "module file {s}: names {s}, under {s}", .{ rel, token, root });
             return;
         };
     }
@@ -474,7 +822,26 @@ const Stage = struct {
             path.append(a, dir) catch oom();
         }
         var inherited = std.mem.splitScalar(u8, s.env.get("MODULEPATH") orelse "", ':');
-        while (inherited.next()) |p| if (p.len > 0) path.append(a, p) catch oom();
+        while (inherited.next()) |p| {
+            if (p.len == 0 or p[0] != '/') continue;
+            const c = lexicalClean(a, p) orelse continue;
+            if (c.len < 2 or s.temporaryRoot(c) != null) continue;
+            path.append(a, c) catch oom();
+        }
+        const exe = lmodExecutable(a, s.env, lmod) catch |err| switch (err) {
+            error.Missing => {
+                s.add(modules_check, "module file {s}: cannot run {s}: No such file or directory", .{ rel, lmod });
+                return;
+            },
+            error.Unresolved => {
+                s.add(modules_check, "module file {s}: cannot run {s}: cannot be resolved", .{ rel, lmod });
+                return;
+            },
+            error.Unsafe => {
+                s.add(modules_check, "module file {s}: LMOD_CMD {s} is not an absolute path to a non-world-writable executable", .{ rel, lmod });
+                return;
+            },
+        };
         var b = common.env.Builder.fromEnv(a, common.env.Env.fromEnvp(s.env.envp)) catch oom();
         const names = a.dupe([]const u8, b.names.items) catch oom();
         for (names) |n| {
@@ -484,10 +851,6 @@ const Stage = struct {
         b.set("LMOD_IGNORE_CACHE", "1") catch oom();
         const envp = b.envp() catch |err| {
             s.add(modules_check, "module file {s}: cannot run {s}: {s}", .{ rel, lmod, strerror(err) });
-            return;
-        };
-        const exe = resolve(a, s.env, lmod) orelse {
-            s.add(modules_check, "module file {s}: cannot run {s}: {s}", .{ rel, lmod, "No such file or directory" });
             return;
         };
         const done = proc.run(a, exe, &.{ lmod, "bash", "load", name }, envp, .{
@@ -648,8 +1011,14 @@ fn loaderDirs(a: Allocator, loader: []const u8) []const []const u8 {
         var lines = std.mem.splitScalar(u8, done.stdout, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
-            if (std.mem.endsWith(u8, line, system_suffix))
-                dirs.append(a, a.dupe(u8, std.mem.trim(u8, line[0 .. line.len - system_suffix.len], " \t")) catch oom()) catch oom();
+            if (!std.mem.endsWith(u8, line, system_suffix)) continue;
+            const dir = std.mem.trim(u8, line[0 .. line.len - system_suffix.len], " \t");
+            if (dir.len < 2 or dir[0] != '/' or relativeSegment(dir)) continue;
+            const clean = lexicalClean(a, dir) orelse continue;
+            switch (resolveChain(a, clean)) {
+                .ok => |canon| dirs.append(a, canon) catch oom(),
+                else => {},
+            }
         }
     }
     return if (dirs.items.len > 0) dirs.items else beside(a, loader);
@@ -727,10 +1096,19 @@ pub fn topAccess(a: Allocator, path: []const u8) sys.Error!Top {
 }
 
 const access_acl = "system.posix_acl_access";
+const default_acl = "system.posix_acl_default";
 
-fn accessAcl(acls: []const Xattr) ?[]const u8 {
-    for (acls) |x| if (std.mem.eql(u8, x.name, access_acl)) return x.value;
+fn xattrValue(acls: []const Xattr, name: []const u8) ?[]const u8 {
+    for (acls) |x| if (std.mem.eql(u8, x.name, name)) return x.value;
     return null;
+}
+
+fn aclChanged(live: []const Xattr, staged: []const Xattr, name: []const u8) bool {
+    const l = xattrValue(live, name);
+    const s = xattrValue(staged, name);
+    if (l == null and s == null) return false;
+    if (l == null or s == null) return true;
+    return !std.mem.eql(u8, l.?, s.?);
 }
 
 /// Why publishing the tree with the top directory `staged` in place of the
@@ -744,11 +1122,10 @@ pub fn opens(a: Allocator, staged: Top, live: Top) ?[]const u8 {
     const what: []const u8 = blk: {
         if (mine.perm() & 0o077 & ~theirs.perm() != 0) break :blk "give group or others permissions that the live tree does not";
         if (theirs.perm() & 0o2000 != 0 and mine.perm() & 0o2000 == 0) break :blk "drop the set-group-ID bit of the live tree";
+        if ((mine.perm() & 0o7000) != (theirs.perm() & 0o7000)) break :blk "change the set-user-ID, set-group-ID or sticky bit of the live tree";
         if (mine.gid != theirs.gid) break :blk "change the group of the installation";
-        if (accessAcl(live.acls)) |acl| {
-            const same = if (accessAcl(staged.acls)) |other| std.mem.eql(u8, acl, other) else false;
-            if (!same) break :blk "replace the access ACL of the live tree";
-        }
+        if (aclChanged(live.acls, staged.acls, access_acl) or aclChanged(live.acls, staged.acls, default_acl))
+            break :blk "change an access or default ACL of the live tree";
         return null;
     };
     return a.print("the staged tree has mode {o:0>4} and group {d}, the live tree mode {o:0>4} and group {d}; publishing would {s}", .{ mine.perm(), mine.gid, theirs.perm(), theirs.gid, what }) catch oom();
@@ -811,10 +1188,31 @@ fn listdir(a: Allocator, directory: []const u8, dir_buf: []align(8) u8) sys.Erro
 
 /// Check a built run's staged trees; the problems come grouped by check, in
 /// the order they were found.
-pub fn check(a: Allocator, env: probe.Env, journal: Py, trees: []const []const u8) Outcome {
+pub fn check(a: Allocator, env: probe.Env, journal: Py, trees: []const []const u8, prepare: bool) Outcome {
     const lmod: ?[]const u8 = if (env.get("LMOD_CMD")) |l| (if (l.len > 0) l else null) else null;
-    const recorded = pyfmt.get(journal, "verify_context");
-    const ctx = if (pyfmt.truthy(recorded)) recorded.? else context(a, strs(a, pyfmt.get(journal, "eb_args")), env);
+    const computed = context(a, strs(a, pyfmt.get(journal, "eb_args")), env);
+    var context_bad = false;
+    var build_dirs = cleanRoots(a, strs(a, pyfmt.get(computed, "build_dirs")));
+    var tmp_dirs = cleanRoots(a, strs(a, pyfmt.get(computed, "tmp_dirs")));
+    if (pyfmt.get(journal, "verify_context")) |recorded| if (pyfmt.truthy(recorded)) {
+        if (recorded != .dict) {
+            context_bad = true;
+        } else {
+            const bd = pyfmt.get(recorded, "build_dirs");
+            const td = pyfmt.get(recorded, "tmp_dirs");
+            if (!listOfAbsolute(a, bd) or !listOfAbsolute(a, td)) context_bad = true;
+            if (bd) |v| {
+                if (v == .list) build_dirs = unionRoots(a, build_dirs, cleanRoots(a, strs(a, bd)));
+            }
+            if (td) |v| {
+                if (v == .list) tmp_dirs = unionRoots(a, tmp_dirs, cleanRoots(a, strs(a, td)));
+            }
+            if (pyfmt.get(recorded, "eessi")) |e| if (e == .str and e.str.len > 0) {
+                const c = lexicalClean(a, admin.abspath(a, e.str)) orelse "";
+                if (c.len < 2) context_bad = true;
+            };
+        }
+    };
     const mods = blk: {
         const v = pyfmt.get(journal, "modules_plan") orelse break :blk &[_]Py{};
         break :blk if (v == .list) v.list else &[_]Py{};
@@ -830,19 +1228,34 @@ pub fn check(a: Allocator, env: probe.Env, journal: Py, trees: []const []const u
             return x.old.len > y.old.len;
         }
     }.longer);
-    const generation = admin.abspath(a, str(pyfmt.get(journal, "generation_root")));
-    const software = admin.abspath(a, str(pyfmt.get(journal, "software")));
+    var bad_roots: std.ArrayList([]const u8) = .empty;
+    var generation: []const u8 = "";
+    var software: []const u8 = "";
     var exempt: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ "generation_root", "state_root", "software", "modules" }) |key| exempt.append(a, admin.abspath(a, str(pyfmt.get(journal, key)))) catch oom();
-    const eessi = optStr(pyfmt.get(ctx, "eessi"));
+    for ([_][]const u8{ "generation_root", "state_root", "software", "modules" }) |key| {
+        const root = takeRoot(a, str(pyfmt.get(journal, key)), &bad_roots, key);
+        if (std.mem.eql(u8, key, "generation_root")) generation = root;
+        if (std.mem.eql(u8, key, "software")) software = root;
+        if (root.len > 1) exempt.append(a, root) catch oom();
+    }
+    const eessi_raw = optStr(pyfmt.get(computed, "eessi"));
+    const eessi: ?[]const u8 = if (eessi_raw) |e| blk: {
+        const c = lexicalClean(a, e) orelse break :blk null;
+        break :blk if (c.len > 1) c else null;
+    } else null;
+    if (eessi_raw != null and eessi == null) context_bad = true;
     var allowed: std.ArrayList([]const u8) = .empty;
-    allowed.appendSlice(a, &.{ generation, software }) catch oom();
+    if (generation.len > 1) allowed.append(a, generation) catch oom();
+    if (software.len > 1) allowed.append(a, software) catch oom();
     if (eessi) |e| allowed.append(a, e) catch oom();
-    const build_dirs = strs(a, pyfmt.get(ctx, "build_dirs"));
-    const tmp_dirs = strs(a, pyfmt.get(ctx, "tmp_dirs"));
     var temporary: std.ArrayList([]const u8) = .empty;
     temporary.appendSlice(a, build_dirs) catch oom();
     temporary.appendSlice(a, tmp_dirs) catch oom();
+    const eprefix_raw = optStr(pyfmt.get(computed, "eessi_prefix"));
+    const eprefix: ?[]const u8 = if (eprefix_raw) |e| blk: {
+        const c = lexicalClean(a, e) orelse break :blk null;
+        break :blk if (c.len > 1) c else null;
+    } else null;
     var s: Stage = .{
         .a = a,
         .env = env,
@@ -850,16 +1263,21 @@ pub fn check(a: Allocator, env: probe.Env, journal: Py, trees: []const []const u
         .build_dirs = build_dirs,
         .tmp_dirs = tmp_dirs,
         .eessi = eessi,
-        .eessi_prefix = optStr(pyfmt.get(ctx, "eessi_prefix")),
+        .eessi_prefix = eprefix,
         .software = software,
         .generation = generation,
         .pairs = pairs.items,
         .exempt = exempt.items,
         .allowed = allowed.items,
         .temporary = temporary.items,
-        .prepare = optStr(pyfmt.get(journal, "prepare_executable")) != null,
+        .prepare = prepare,
     };
+    for (bad_roots.items) |key| s.add(access_check, "{s} is not an absolute directory prefix", .{key});
+    if (context_bad) s.add(access_check, "verify_context build_dirs and tmp_dirs must be arrays of absolute paths and cannot replace the computed roots", .{});
+    if (mods.len != trees.len)
+        s.add(access_check, "modules_plan has {d} entries for {d} staged trees", .{ mods.len, trees.len });
     s.checkAll(mods[0..n], trees[0..n], lmod);
+    if (n < trees.len) for (trees[n..]) |root| s.tree(root, root);
     var grouped: std.ArrayList(Problem) = .empty;
     for (checks, 0..) |_, c| for (s.problems.items) |p| if (p.check == c) grouped.append(a, p) catch oom();
     return .{ .problems = grouped.items, .objects = s.objects, .lmod = lmod != null };
@@ -946,14 +1364,18 @@ test "a reference is a whole path under the root, outside the exempt trees" {
     defer arena.deinit();
     const a = arena.allocator();
     const exempt = [_][]const u8{"/b/state"};
-    try std.testing.expectEqualStrings("/b/build/x/y.c", find(a, "x=/b/build/x/y.c:z", "/b/build", &exempt, false).?);
-    try std.testing.expect(find(a, "/a/b/build/x", "/b/build", &exempt, false) == null);
-    try std.testing.expect(find(a, "/b/buildx/y", "/b/build", &exempt, false) == null);
-    try std.testing.expectEqualStrings("/b/build", find(a, "\"/b/build\"", "/b/build", &exempt, false).?);
-    try std.testing.expect(find(a, "/b/state/x", "/b", &exempt, false) == null);
-    try std.testing.expectEqualStrings("/tmp/eb-ab_12xyz/log", find(a, " /tmp/eb-ab_12xyz/log ", "/tmp", &exempt, true).?);
-    try std.testing.expect(find(a, "/tmp/eb-short", "/tmp", &exempt, true) == null);
-    try std.testing.expect(find(a, "/tmp/tmux-1000", "/tmp", &exempt, true) == null);
+    const site = [_][]const u8{"/tmp/site/software"};
+    const none: []const []const u8 = &.{};
+    try std.testing.expectEqualStrings("/b/build/x/y.c", find(a, "x=/b/build/x/y.c:z", "/b/build", &exempt, false, "", none).?);
+    try std.testing.expect(find(a, "/a/b/build/x", "/b/build", &exempt, false, "", none) == null);
+    try std.testing.expect(find(a, "/b/buildx/y", "/b/build", &exempt, false, "", none) == null);
+    try std.testing.expectEqualStrings("/b/build", find(a, "\"/b/build\"", "/b/build", &exempt, false, "", none).?);
+    try std.testing.expectEqualStrings("/b/state/x", find(a, "/b/state/x", "/b", &exempt, false, "", none).?);
+    try std.testing.expectEqualStrings("/tmp/eb-ab_12xyz/log", find(a, " /tmp/eb-ab_12xyz/log ", "/tmp", &exempt, true, "", none).?);
+    try std.testing.expect(find(a, "/tmp/eb-short", "/tmp", &exempt, true, "", none) == null);
+    try std.testing.expect(find(a, "/tmp/tmux-1000", "/tmp", &exempt, true, "", none) == null);
+    try std.testing.expect(find(a, "/tmp/site/software/demo/1", "/tmp", &exempt, false, "", &site) == null);
+    try std.testing.expectEqualStrings("/tmp/eb-ab_12xyz/log", find(a, "/tmp/eb-ab_12xyz/log", "/tmp", &exempt, true, "", &site).?);
 }
 
 test "an Lmod assignment is NAME=VALUE; on its own line" {

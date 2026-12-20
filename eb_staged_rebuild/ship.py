@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -26,9 +27,14 @@ def _row_path(root: Path, path: Path) -> str:
 
 def _inside(root: Path, path: Path):
     try:
-        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
-    except ValueError:
+        root_abs = os.path.abspath(root)
+        path_abs = os.path.abspath(path)
+        rel = os.path.relpath(path_abs, root_abs)
+    except (OSError, ValueError):
         return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return Path(rel).as_posix()
 
 
 def _walk_error(error):
@@ -92,7 +98,19 @@ def write_manifest(root, dest) -> None:
     rows = snapshot(root, skip=_inside(root, dest))
     lines = [json.dumps({"kind": "header", "version": 1}, sort_keys=True)]
     lines.extend(json.dumps(row, sort_keys=True) for row in rows)
-    dest.write_text("\n".join(lines) + "\n")
+    text = ("\n".join(lines) + "\n").encode()
+    parent = dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".manifest-", dir=parent)
+    try:
+        os.write(fd, text)
+        os.fsync(fd)
+    except OSError:
+        os.close(fd)
+        os.unlink(tmp_name)
+        raise
+    os.close(fd)
+    os.replace(tmp_name, dest)
 
 
 def verify(root, manifest):
@@ -146,7 +164,7 @@ def main(argv=None) -> int:
             sys.stdout.write(f"wrote {manifest}\n")
             return 0
         problems = verify(root, manifest)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"eb-staged-rebuild ship: {exc}\n")
         return 2
     if problems:

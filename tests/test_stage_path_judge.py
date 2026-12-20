@@ -200,12 +200,19 @@ raise SystemExit(3)
 
 class StagePathJudgeTests(unittest.TestCase):
     def _remove(self, root: str) -> None:
-        for directory, dirs, _files in os.walk(root, followlinks=False):
-            for name in dirs:
-                path = os.path.join(directory, name)
-                if not os.path.islink(path):
-                    os.chmod(path, stat.S_IRWXU)
-        shutil.rmtree(root)
+        if not os.path.exists(root):
+            return
+        try:
+            for directory, dirs, _files in os.walk(root, followlinks=False):
+                for name in dirs:
+                    path = os.path.join(directory, name)
+                    if not os.path.islink(path):
+                        os.chmod(path, stat.S_IRWXU)
+            shutil.rmtree(root)
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            self._fd_rmtree(root)
 
     def _bwrap_tree(self, script: str):
         root = tempfile.mkdtemp(prefix="stage-judge-")

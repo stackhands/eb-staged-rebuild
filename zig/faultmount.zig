@@ -16,19 +16,19 @@ pub const Mount = struct {
     pid: linux.pid_t,
 
     pub fn stop(self: *Mount) void {
-        const umount = [_][]const u8{ "/usr/bin/fusermount3", "-u", self.mnt };
-        _ = exec(self.a, &umount, baseEnv(self.a) catch return, "/dev/null") catch {};
+        detach(self.a, self.mnt);
+        umountDetach(self.mnt);
         var spins: usize = 0;
         while (spins < 2_000_000) : (spins += 1) {
-            const gone = pollExit(self.pid) catch break;
-            if (gone != null) break;
+            if (pollExit(self.pid)) |gone| {
+                if (gone != null) break;
+            } else |_| {}
         } else {
             _ = linux.kill(self.pid, linux.SIG.KILL);
             var status: i32 = 0;
-            _ = linux.waitpid(self.pid, &status, 0);
-            detach(self.a, self.mnt);
+            while (linux.errno(linux.waitpid(self.pid, &status, 0)) == .INTR) {}
         }
-        fsx.deleteTree(self.a, fsx.cwd, self.work) catch {};
+        removeWork(self.a, self.work);
     }
 };
 
@@ -41,8 +41,38 @@ pub fn mount(a: Allocator, label: []const u8, fuse_dir: []const u8) !Mount {
 
 /// As `mount`, except the first `skip` flushes of `fuse_dir` succeed and
 /// the next one returns EIO.
+fn plainLabel(label: []const u8) bool {
+    if (label.len == 0 or label.len > 32) return false;
+    for (label) |ch| {
+        const ok = (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '.' or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn umountDetach(mnt: []const u8) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, mnt) catch return;
+    _ = linux.umount2(z.ptr, linux.MNT.DETACH);
+}
+
+/// Delete `work` only when it is a real directory under `/tmp` that this
+/// process created. A symlink, a path that walks `..`, or a path outside
+/// `/tmp` is left alone.
+fn removeWork(a: Allocator, work: []const u8) void {
+    const st = fsx.statAt(fsx.cwd, work, false) catch return;
+    if (!st.isDir()) return;
+    var rb: [sys.path_max]u8 = undefined;
+    const real = fsx.realpath(fsx.cwd, work, &rb) catch return;
+    if (!std.mem.startsWith(u8, real, "/tmp/ebsr-fsync-")) return;
+    if (std.mem.indexOf(u8, real, "/../") != null) return;
+    fsx.deleteTree(a, fsx.cwd, real) catch {};
+}
+
 pub fn mountSkipping(a: Allocator, label: []const u8, fuse_dir: []const u8, skip: usize) !Mount {
-    const work = try std.fmt.allocPrint(a, "/tmp/ebsr-fsync-{d}-{s}", .{ linux.getpid(), label });
+    if (!plainLabel(label)) return error.BadLabel;
+    const work = fsx.mkdtemp(a, "/tmp", "ebsr-fsync-") catch return error.WorkDir;
+    errdefer removeWork(a, work);
     const back = try std.fs.path.join(a, &.{ work, "back" });
     const mnt_path = try std.fs.path.join(a, &.{ work, "mnt" });
     try atomic.makedirs(back);
@@ -62,18 +92,27 @@ pub fn mountSkipping(a: Allocator, label: []const u8, fuse_dir: []const u8, skip
     if (cc_rc != 0) {
         const detail = readSmall(a, cc_err);
         std.debug.print("faultfs compile failed:\n{s}\n", .{detail});
-        fsx.deleteTree(a, fsx.cwd, work) catch {};
         return error.Compile;
     }
     const fuse_err = try std.fs.path.join(a, &.{ work, "fuse.err" });
     const child = try spawnFuse(a, bin, backing, mnt, fuse_dir, skip, fuse_err);
+    var reaped = false;
+    errdefer if (!reaped) {
+        _ = linux.kill(child, linux.SIG.KILL);
+        var status: i32 = 0;
+        while (linux.errno(linux.waitpid(child, &status, 0)) == .INTR) {}
+        detach(a, mnt);
+        umountDetach(mnt);
+    };
     const info = try a.alloc(u8, 1 << 20);
     var spins: usize = 0;
     while (spins < 2_000_000) : (spins += 1) {
         if (pollExit(child)) |gone| {
             if (gone != null) {
+                reaped = true;
                 std.debug.print("faultfs exited:\n{s}\n", .{readSmall(a, fuse_err)});
-                fsx.deleteTree(a, fsx.cwd, work) catch {};
+                detach(a, mnt);
+                umountDetach(mnt);
                 return error.FuseExited;
             }
         } else |_| {}
@@ -81,12 +120,13 @@ pub fn mountSkipping(a: Allocator, label: []const u8, fuse_dir: []const u8, skip
     }
     _ = linux.kill(child, linux.SIG.KILL);
     var status: i32 = 0;
-    _ = linux.waitpid(child, &status, 0);
+    while (linux.errno(linux.waitpid(child, &status, 0)) == .INTR) {}
+    reaped = true;
     // A mount the wait missed outlives the killed daemon; detach it so it
     // does not stay in mountinfo for later runs.
     detach(a, mnt);
+    umountDetach(mnt);
     std.debug.print("faultfs did not mount:\n{s}\n", .{readSmall(a, fuse_err)});
-    fsx.deleteTree(a, fsx.cwd, work) catch {};
     return error.FuseTimeout;
 }
 
@@ -159,8 +199,12 @@ fn exec(a: Allocator, argv_in: []const []const u8, envp: [*:null]const ?[*:0]con
         linux.exit_group(127);
     }
     var status: i32 = 0;
-    const wr = linux.waitpid(@intCast(pid_rc), &status, 0);
-    if (linux.errno(wr) != .SUCCESS) return error.Wait;
+    while (true) {
+        const wr = linux.waitpid(@intCast(pid_rc), &status, 0);
+        if (linux.errno(wr) == .INTR) continue;
+        if (linux.errno(wr) != .SUCCESS) return error.Wait;
+        break;
+    }
     return exitStatus(status);
 }
 
@@ -192,7 +236,9 @@ fn pollExit(pid: linux.pid_t) !?u8 {
 
 fn exitStatus(status: i32) !u8 {
     const bits: u32 = @bitCast(status);
-    if (bits & 0x7f != 0) return error.Signaled;
+    // A signal is a completed wait. The caller still detaches the mount
+    // before it deletes the work tree.
+    if (bits & 0x7f != 0) return @intCast(128 + (bits & 0x7f));
     return @intCast((bits >> 8) & 0xff);
 }
 

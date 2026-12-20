@@ -163,8 +163,8 @@ pub fn makeRunDir(a: Allocator, state_root: []const u8, run_id: []const u8) sys.
     };
     mkdirOwn(run_dir) catch |err| switch (err) {
         error.Exists => {
-            const st = fsx.statAt(fsx.cwd, run_dir, true) catch return error.Exists;
-            if (!st.isDir()) return error.Exists;
+            const st = fsx.statAt(fsx.cwd, run_dir, false) catch return error.Exists;
+            if (st.isLink() or !st.isDir()) return error.Exists;
         },
         else => return err,
     };
@@ -219,8 +219,9 @@ fn recordedField(journal: Py, field: []const u8) []const u8 {
 pub fn abspath(a: Allocator, p: []const u8) []const u8 {
     return fsx.absPath(a, p) catch |err| switch (err) {
         error.OutOfMemory => oom(),
-        // A removed working directory leaves a relative path normalized as written.
-        else => fsx.normPath(a, p) catch oom(),
+        // A removed working directory is not a path this command may use.
+        // A relative fallback would keep `..` and escape a prefix check.
+        else => refuse("cannot resolve {s}", .{p}),
     };
 }
 
@@ -230,7 +231,7 @@ pub fn isWithin(a: Allocator, child: []const u8, parent: []const u8) bool {
     const c = abspath(a, child);
     const p = abspath(a, parent);
     if (std.mem.eql(u8, c, p)) return true;
-    const prefix = a.print("{s}/", .{std.mem.trimEnd(u8, p, "/")}) catch return false;
+    const prefix = a.print("{s}/", .{std.mem.trimEnd(u8, p, "/")}) catch oom();
     return std.mem.startsWith(u8, c, prefix);
 }
 
@@ -521,12 +522,15 @@ pub fn sameFilesystem(c: *Ctx, first: []const u8, second: []const u8) bool {
 }
 
 /// Rename `source` onto `destination` once the file's bytes are durable.
+/// The open does not follow a final symlink and does not block on a fifo.
+/// `renameat2(RENAME_NOREPLACE)` refuses a destination that appeared after
+/// the missing check.
 fn move(c: *Ctx, source: []const u8, destination: []const u8, step: []const u8) void {
     const f = c.faults();
     const fsync_step = c.a.print("{s}.fsync", .{step}) catch step;
     if (f.fails(fsync_step)) refuse("[Errno 5] injected failure at {s}", .{fsync_step});
     {
-        const fd = sys.openat(fsx.cwd, source, .{}, 0) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, source)});
+        const fd = sys.openat(fsx.cwd, source, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, source)});
         defer sys.close(fd);
         sys.fsync(fd) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, source)});
     }
@@ -535,10 +539,24 @@ fn move(c: *Ctx, source: []const u8, destination: []const u8, step: []const u8) 
 
 fn rename(c: *Ctx, source: []const u8, destination: []const u8, step: []const u8) void {
     if (c.faults().fails(step)) refuse("[Errno 5] injected failure at {s}", .{step});
-    sys.renameat(fsx.cwd, source, fsx.cwd, destination) catch |err| switch (err) {
-        error.CrossDevice => refuse("{s} and {s} are on different filesystems", .{ source, destination }),
-        else => refuse("{s}", .{main_mod.osError(c.a, err, source)}),
-    };
+    var zs: [sys.path_max:0]u8 = undefined;
+    var zd: [sys.path_max:0]u8 = undefined;
+    const from_z = sys.z(&zs, source) catch refuse("{s}", .{main_mod.osError(c.a, error.NameTooLong, source)});
+    const to_z = sys.z(&zd, destination) catch refuse("{s}", .{main_mod.osError(c.a, error.NameTooLong, destination)});
+    const noreplace = linux.errno(linux.renameat2(fsx.cwd, from_z.ptr, fsx.cwd, to_z.ptr, .{ .NOREPLACE = true }));
+    switch (noreplace) {
+        .SUCCESS => {},
+        .EXIST => refuse("{s} exists again; refusing to overwrite it", .{destination}),
+        .XDEV => refuse("{s} and {s} are on different filesystems", .{ source, destination }),
+        .NOSYS, .OPNOTSUPP => {
+            if (!std.mem.eql(u8, main_mod.lstatKind(destination), "missing")) refuse("{s} exists again; refusing to overwrite it", .{destination});
+            sys.renameat(fsx.cwd, source, fsx.cwd, destination) catch |err| switch (err) {
+                error.CrossDevice => refuse("{s} and {s} are on different filesystems", .{ source, destination }),
+                else => refuse("{s}", .{main_mod.osError(c.a, err, source)}),
+            };
+        },
+        else => refuse("{s}", .{main_mod.errnoPath(c.a, noreplace, source)}),
+    }
     atomic.fsyncDir(dirname(destination)) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, dirname(destination))});
     atomic.fsyncDir(dirname(source)) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, dirname(source))});
 }
@@ -580,6 +598,89 @@ fn retireRecordsOrRefuse(
         error.OutOfMemory => oom(),
         else => refuse("out of memory", .{}),
     };
+}
+
+const RetireFound = struct { run_id: []const u8, journal: Py, path: []const u8 };
+
+fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFound {
+    for (main_mod.listJournals(c.a, state_root)) |j| {
+        if (!eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
+        const st = pyfmt.get(j, "state");
+        if (!eqlStr(st, "retiring") and !eqlStr(st, "retired")) continue;
+        const recorded = abspath(c.a, str(pyfmt.get(j, "module_path")) orelse "");
+        if (!std.mem.eql(u8, recorded, module)) continue;
+        const rid = str(pyfmt.get(j, "run_id")) orelse continue;
+        if (!plainRunId(rid)) continue;
+        return .{ .run_id = rid, .journal = j, .path = journalPath(c.a, state_root, rid) };
+    }
+    return null;
+}
+
+/// A retire that already has a journal only finishes that journal. A
+/// `retired` run flushes a pending outbox, then refuses: the module is
+/// already retired. A `retiring` run without a ledger policy is an
+/// interrupted retire and refuses until rolled back; a ledgered `retiring`
+/// run retries its started outbox and continues the renames when live.
+fn finishRetire(c: *Ctx, state_root: []const u8, found: RetireFound) u8 {
+    const a = c.a;
+    var journal = found.journal;
+    const policy = retirePublisher(c, journal);
+    const module = str(pyfmt.get(journal, "module_path")) orelse refuse("journal has no module_path", .{});
+    const destination = str(pyfmt.get(journal, "retired_path")) orelse refuse("journal has no retired_path", .{});
+    if (eqlStr(pyfmt.get(journal, "state"), "retired")) {
+        if (policy) |pol| {
+            const recs = retireRecordsOrRefuse(c, pol, journal, "finished", null);
+            const left = retireDeliver(c, state_root, found.run_id, pol, recs, "outbox.finished");
+            if (left.len > 0) {
+                log("{s}", .{publish.pendingMessage(a, left, "run retire again")});
+                return publish.pending_exit;
+            }
+        }
+        refuse("{s} is already retired ({s})", .{ module, found.run_id });
+    }
+    if (policy) |pol| {
+        const started_recs = retireRecordsOrRefuse(c, pol, journal, "started", null);
+        const left = retireDeliver(c, state_root, found.run_id, pol, started_recs, "outbox.started");
+        if (left.len > 0 and pyfmt.truthy(pyfmt.get(pol, "required"))) {
+            const m = a.print("the module file was not retired: {s}", .{publish.pendingMessage(a, left, "run retire again")}) catch oom();
+            log("{s}", .{m});
+            return publish.pending_exit;
+        }
+    } else {
+        refuse("{s} is already retired ({s})", .{ module, found.run_id });
+    }
+    if (std.mem.eql(u8, main_mod.lstatKind(module), "file")) {
+        const links_v = pyfmt.get(journal, "links_plan");
+        const links = a.dupe(Py, if (links_v != null and links_v.? == .list) links_v.?.list else &.{}) catch oom();
+        for (links, 1..) |*link, number| {
+            const live = str(pyfmt.get(link.*, "live_path")) orelse refuse("journal link has no live_path", .{});
+            const kept = str(pyfmt.get(link.*, "retired_path")) orelse refuse("journal link has no retired_path", .{});
+            if (std.mem.eql(u8, main_mod.lstatKind(live), "symlink")) {
+                rename(c, live, kept, a.print("retire.link:{d}", .{number}) catch oom());
+                link.* = dictSet(a, link.*, "status", Py.s("retired"));
+            }
+        }
+        journal = dictSet(a, journal, "links_plan", .{ .list = links });
+        move(c, module, destination, "retire");
+    } else if (!std.mem.eql(u8, main_mod.lstatKind(destination), "file")) {
+        refuse("neither {s} nor {s} holds the module file of {s}", .{ module, destination, found.run_id });
+    }
+    const t = nowSeconds();
+    journal = dictSet(a, journal, "state", Py.s("retired"));
+    journal = dictSet(a, journal, "retired_at", .{ .float = t });
+    journal = dictSet(a, journal, "updated_at", .{ .float = t });
+    journal = dictSet(a, journal, "message", Py.s("module file retired"));
+    _ = saveJournal(c, found.path, journal, "journal.retired");
+    if (policy) |pol| {
+        const recs = retireRecordsOrRefuse(c, pol, journal, "finished", null);
+        const left = retireDeliver(c, state_root, found.run_id, pol, recs, "outbox.finished");
+        if (left.len > 0) {
+            log("{s}", .{publish.pendingMessage(a, left, "run retire again")});
+            return publish.pending_exit;
+        }
+    }
+    log("retired {s} -> {s}", .{ module, destination });
+    return 0;
 }
 
 /// retire: move a module file aside under a retire journal, and leave its
@@ -632,6 +733,7 @@ pub fn retire(
     }
     const l = lock(c, state_root, lock_timeout);
     defer release(l);
+    if (retireResume(c, state_root, abspath(a, module_file))) |found| return finishRetire(c, state_root, found);
     const p = plan(c, state_root, module_file);
     const used = checkUsageLog(c, p.software_dir, usage_log, eb_keep_logs);
     if (used.in_use) {
@@ -656,18 +758,27 @@ pub fn retire(
     }
     const run_id = a.print("retire-{s}", .{name}) catch name;
     const top = std.fs.path.join(a, &.{ retired_root, name }) catch oom();
-    const destination = std.fs.path.join(a, &.{ top, std.mem.trimStart(u8, p.module, "/") }) catch "";
+    const destination = std.fs.path.join(a, &.{ top, std.mem.trimStart(u8, p.module, "/") }) catch oom();
+    if (!isWithin(a, destination, top)) refuse("retire destination escapes {s}: {s}", .{ top, destination });
     const live_links = linksTo(a, p.module);
     const links = a.alloc(Py, live_links.len) catch oom();
     for (live_links, links) |live, *link| {
         var entry: Py = .{ .dict = &.{} };
         entry = dictSet(a, entry, "live_path", Py.s(live));
         entry = dictSet(a, entry, "target", Py.s(readLink(c, live)));
-        entry = dictSet(a, entry, "retired_path", Py.s(std.fs.path.join(a, &.{ top, std.mem.trimStart(u8, live, "/") }) catch oom()));
+        const retired_link = std.fs.path.join(a, &.{ top, std.mem.trimStart(u8, live, "/") }) catch oom();
+        if (!isWithin(a, retired_link, top)) refuse("retire destination escapes {s}: {s}", .{ top, retired_link });
+        entry = dictSet(a, entry, "retired_path", Py.s(retired_link));
         link.* = dictSet(a, entry, "status", Py.s("pending"));
     }
-    atomic.makedirs(dirname(destination)) catch |err| refuse("{s}", .{main_mod.osError(a, err, dirname(destination))});
-    if (!sameFilesystem(c, dirname(p.module), dirname(destination))) {
+    const module_dir = dirname(p.module);
+    const cross = !sameFilesystem(c, module_dir, state_root);
+    atomic.makedirs(dirname(destination)) catch |err| {
+        discardEmpty(a, top);
+        if (cross) refuse("{s} and the state root are on different filesystems; retire needs one atomic rename, so put --state-root on the same filesystem as the module tree", .{p.module});
+        refuse("{s}", .{main_mod.osError(a, err, dirname(destination))});
+    };
+    if (cross or !sameFilesystem(c, module_dir, dirname(destination))) {
         discardEmpty(a, top);
         refuse("{s} and the state root are on different filesystems; retire needs one atomic rename, so put --state-root on the same filesystem as the module tree", .{p.module});
     }
@@ -702,8 +813,9 @@ pub fn retire(
         .{ .key = "message", .value = Py.s("") },
     };
     for (fields) |f| journal = dictSet(a, journal, f.key, f.value);
-    // The save below reports a directory that cannot be made.
-    makeRunDir(a, state_root, run_id) catch {};
+    // The save below reports a directory that cannot be made. A symlink
+    // already at the run directory is a refusal, not a directory to reuse.
+    makeRunDir(a, state_root, run_id) catch |err| refuse("{s}", .{main_mod.osError(a, err, run_id)});
     if (policy) |pol| {
         journal = dictSet(a, journal, "ledger_config", pyfmt.get(pol, "path") orelse Py.s(ledger_config.?));
         journal = dictSet(a, journal, "ledger_policy", pol);
@@ -742,7 +854,7 @@ pub fn retire(
         if (left.len > 0) {
             log(
                 "retired {s} -> {s}; software directory {s} left in place; {s}",
-                .{ p.module, destination, p.software_dir, publish.pendingMessage(a, left, "run rollback again") },
+                .{ p.module, destination, p.software_dir, publish.pendingMessage(a, left, "run retire again") },
             );
             return publish.pending_exit;
         }
@@ -891,6 +1003,10 @@ fn rollbackOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) 
             }
         }
     }
+    if (policy != null and eqlStr(pyfmt.get(journal, "state"), "retired") and finished_retire_id == null) {
+        log("run {s} stays retired; run retire again to finish its ledger record", .{run_id});
+        return 0;
+    }
     const module = str(pyfmt.get(journal, "module_path")) orelse refuse("journal has no module_path", .{});
     const retired = str(pyfmt.get(journal, "retired_path")) orelse refuse("journal has no retired_path", .{});
     const want = str(pyfmt.get(journal, "module_hash")) orelse "";
@@ -976,6 +1092,16 @@ fn liveRoots(c: *Ctx, journals: []const Py) []const []const u8 {
     for (journals) |j| {
         if (eqlStr(pyfmt.get(j, "kind"), "retire")) {
             if (!eqlStr(pyfmt.get(j, "state"), "retired")) {
+                if (str(pyfmt.get(j, "software_dir"))) |dir| {
+                    if (dir.len > 0) {
+                        const abs = abspath(c.a, dir);
+                        roots.append(c.a, abs) catch oom();
+                        var rb: [sys.path_max]u8 = undefined;
+                        if (fsx.realpath(fsx.cwd, abs, &rb)) |real| {
+                            roots.append(c.a, c.a.dupe(u8, real) catch oom()) catch oom();
+                        } else |_| {}
+                    }
+                }
                 if (moduleRoot(c, str(pyfmt.get(j, "module_path")) orelse "")) |r| {
                     roots.append(c.a, r) catch oom();
                     roots.append(c.a, resolved(c, r)) catch oom();
@@ -1104,7 +1230,7 @@ fn safeRetiredPath(c: *Ctx, m: Py) []const u8 {
     const retired = abspath(c.a, retired_raw);
     if (live.len == 0 or retired.len == 0) refuse("journal has no live/retired software path", .{});
     if (std.mem.eql(u8, live, retired) or !std.mem.eql(u8, dirname(live), dirname(retired))) refuse("refusing retired path that is not a live sibling: {s}", .{retired});
-    const prefix = c.a.print(".{s}.", .{std.fs.path.basename(live)}) catch "";
+    const prefix = c.a.print(".{s}.", .{std.fs.path.basename(live)}) catch oom();
     if (!std.mem.startsWith(u8, std.fs.path.basename(retired), prefix)) refuse("refusing unexpected retired path name: {s}", .{retired});
     return retired;
 }
@@ -1120,6 +1246,7 @@ pub fn removeTree(c: *Ctx, path_in: []const u8, boundary_in: []const u8) void {
     defer sys.close(parent);
     const dev = (fsx.fstat(parent) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, path)})).dev;
     const name = std.fs.path.basename(path);
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) refuse("cleanup path is outside its generation boundary: {s}", .{path});
     const fd = openOwned(c, parent, name, dev);
     emptyDir(c, fd, (fsx.fstat(fd) catch refuse("cleanup directory changed: {s}", .{name})).dev) catch refuse(
         "cleanup refuses a directory nested too deep: {s}",
@@ -1138,7 +1265,11 @@ fn openOwned(c: *Ctx, parent: sys.fd_t, name: []const u8, dev: u64) sys.fd_t {
     const fd = fsx.openDir(parent, name, false) catch |err| switch (err) {
         error.AccessDenied => blk: {
             var zb: [sys.path_max:0]u8 = undefined;
-            _ = linux.fchmodat(parent, (sys.z(&zb, name) catch refuse("bad name", .{})).ptr, @intCast(info.perm() | 0o700));
+            const zname = sys.z(&zb, name) catch refuse("bad name", .{});
+            const rc = linux.fchmodat2(parent, zname.ptr, @intCast(info.perm() | 0o700), linux.AT.SYMLINK_NOFOLLOW);
+            if (linux.errno(rc) != .SUCCESS) refuse("cannot change the mode of {s} without following a symlink", .{name});
+            const again = fsx.statAt(parent, name, false) catch refuse("cleanup directory changed: {s}", .{name});
+            if (again.dev != info.dev or again.ino != info.ino) refuse("cleanup directory changed: {s}", .{name});
             break :blk fsx.openDir(parent, name, false) catch |e2| refuse("{s}", .{main_mod.osError(c.a, e2, name)});
         },
         else => refuse("{s}", .{main_mod.osError(c.a, err, name)}),
@@ -1167,13 +1298,25 @@ fn emptyDirDepth(c: *Ctx, fd: sys.fd_t, dev: u64, depth: u32, dir_buf: []align(8
     if (depth == empty_depth) return error.TooDeep;
     var names: std.ArrayList([]const u8) = .empty;
     var it = fsx.DirIter.initBorrowed(fd, dir_buf);
-    while (it.next() catch |err| refuse("{t}", .{err})) |e| names.append(c.a, c.a.dupe(u8, e.name) catch continue) catch oom();
+    while (it.next() catch |err| refuse("{t}", .{err})) |e| {
+        if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+        names.append(c.a, c.a.dupe(u8, e.name) catch oom()) catch oom();
+    }
     for (names.items) |n| {
+        if (std.mem.eql(u8, n, ".") or std.mem.eql(u8, n, "..")) continue;
         const info = fsx.statAtFlags(fd, n, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
+        if (info.isLink()) {
+            sys.unlinkat(fd, n, 0) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
+            continue;
+        }
         if (info.isDir()) {
             const child = openOwned(c, fd, n, dev);
+            errdefer sys.close(child);
             try emptyDirDepth(c, child, dev, depth + 1, dir_buf);
+            const opened = fsx.fstat(child) catch refuse("cleanup directory changed: {s}", .{n});
+            const named = fsx.statAt(fd, n, false) catch refuse("cleanup directory changed: {s}", .{n});
             sys.close(child);
+            if (opened.dev != named.dev or opened.ino != named.ino) refuse("cleanup directory changed: {s}", .{n});
             sys.unlinkat(fd, n, linux.AT.REMOVEDIR) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
         } else sys.unlinkat(fd, n, 0) catch |err| refuse("{s}", .{main_mod.osError(c.a, err, n)});
     }
@@ -1312,6 +1455,51 @@ fn rollbackUnfinished(c: *Ctx, j: Py) bool {
     return false;
 }
 
+fn runIdCharset(id: []const u8) bool {
+    if (!plainRunId(id)) return false;
+    for (id) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn sameInode(left: []const u8, right: []const u8) bool {
+    const a = fsx.statAt(fsx.cwd, left, true) catch return false;
+    const b = fsx.statAt(fsx.cwd, right, true) catch return false;
+    return a.dev == b.dev and a.ino == b.ino;
+}
+
+/// Directory names of the journals `listJournals` returns, in that order.
+fn journalDirNames(a: Allocator, state_root: []const u8) []const []const u8 {
+    const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
+    const fd = pathwalk.openDir(runs, false) catch |err| switch (err) {
+        error.NotFound => return &.{},
+        else => refuse("{s}", .{main_mod.osError(a, err, runs)}),
+    };
+    defer sys.close(fd);
+    var found: std.ArrayList([]const u8) = .empty;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
+    while (it.next() catch |err| refuse("{s}", .{main_mod.osError(a, err, runs)})) |e| {
+        if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+        const st = fsx.statAt(fd, e.name, false) catch continue;
+        if (st.isLink() or !st.isDir()) continue;
+        const child = sys.openat(fd, e.name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch continue;
+        defer sys.close(child);
+        const opened = fsx.openRegularNoAtime(child, "journal.json", false) catch continue;
+        sys.close(opened.fd);
+        if (!opened.stat.isReg()) continue;
+        found.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
+    }
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return json.pyTextLess(x, y);
+        }
+    }.lt);
+    return found.items;
+}
+
 /// gc: remove each hidden tree whose grace period is over and, with
 /// `include_failed`, the staged tree of a failed run that published
 /// nothing; with `dry_run`, only list them. `grace_hours` applies to every
@@ -1342,6 +1530,7 @@ pub fn gc(
     check_in_use: bool,
 ) u8 {
     const a = c.a;
+    if (!std.math.isFinite(grace_hours) or grace_hours < 0) refuse("grace period must be a finite number of hours that is at least 0", .{});
     if (dry_run and metrics_file != null) refuse("--metrics-file cannot be used with --dry-run", .{});
     const now = c.now_fn();
     const l = lock(c, state_root_in, lock_timeout);
@@ -1359,7 +1548,11 @@ pub fn gc(
         if (eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
         const tree_grace = (if (run_grace) runGrace(j, grace_hours) else grace_hours) * seconds_per_hour;
         const plan_v = pyfmt.get(j, "modules_plan");
-        var p: Planned = .{ .journal = ji, .mods = a.dupe(Py, if (pyfmt.truthy(plan_v)) plan_v.?.list else &.{}) catch oom(), .actions = .empty, .removals = .empty, .generation = null };
+        const mods = if (plan_v) |pv| switch (pv) {
+            .list => |ls| ls,
+            else => refuse("modules_plan must be a list", .{}),
+        } else &.{};
+        var p: Planned = .{ .journal = ji, .mods = a.dupe(Py, mods) catch oom(), .actions = .empty, .removals = .empty, .generation = null };
         // A failed build records no plan; the run's own clock decides.
         const unfinished = eqlStr(pyfmt.get(j, "state"), "complete") and rollbackUnfinished(c, j);
         var settled = p.mods.len > 0 or blk: {
@@ -1377,17 +1570,24 @@ pub fn gc(
             if (eqlStr(pyfmt.get(m, "retired_kind"), "generation")) {
                 const live_path = abspath(a, str(pyfmt.get(m, "live_software")) orelse "");
                 const now_target: []const u8 = if (std.mem.eql(u8, main_mod.lstatKind(live_path), "symlink")) readLink(c, live_path) else "";
-                const now_abs = if (std.fs.path.isAbsolute(now_target)) now_target else std.fs.path.join(a, &.{ dirname(live_path), now_target }) catch oom();
+                const now_joined = if (std.fs.path.isAbsolute(now_target)) now_target else std.fs.path.join(a, &.{ dirname(live_path), now_target }) catch oom();
+                const now_abs = abspath(a, now_joined);
                 const st_run = str(pyfmt.get(j, "state"));
                 const rolled = st_run != null and std.mem.eql(u8, st_run.?, "rolled_back");
                 var cand: []const u8 = retired;
                 if (!rolled) {
                     const old_raw = str(pyfmt.get(m, "old_link_target")) orelse "";
-                    cand = if (std.fs.path.isAbsolute(old_raw)) old_raw else std.fs.path.join(a, &.{ dirname(live_path), old_raw }) catch oom();
-                    const prefix = a.print(".{s}.", .{std.fs.path.basename(live_path)}) catch "";
-                    if (!std.mem.eql(u8, dirname(cand), dirname(live_path)) or !std.mem.startsWith(u8, std.fs.path.basename(cand), prefix)) continue;
+                    const joined = if (std.fs.path.isAbsolute(old_raw)) old_raw else std.fs.path.join(a, &.{ dirname(live_path), old_raw }) catch oom();
+                    cand = abspath(a, joined);
+                    const prefix = a.print(".{s}.", .{std.fs.path.basename(live_path)}) catch oom();
+                    const parent_ok = sameInode(dirname(cand), dirname(live_path));
+                    if (!parent_ok or !std.mem.startsWith(u8, std.fs.path.basename(cand), prefix)) {
+                        p.actions.append(a, .{ .path = cand, .action = "keep", .reason = "old_link_target rejected" }) catch oom();
+                        settled = false;
+                        continue;
+                    }
                 }
-                if (std.mem.eql(u8, abspath(a, now_abs), abspath(a, cand))) {
+                if (sameInode(now_abs, cand)) {
                     p.actions.append(a, .{ .path = cand, .action = "keep", .reason = "the live link names it" }) catch oom();
                     settled = false;
                     continue;
@@ -1491,6 +1691,13 @@ pub fn gc(
     };
     var next: usize = 0;
     var actions: std.ArrayList(Action) = .empty;
+    const dir_names = journalDirNames(a, state_root);
+    if (dir_names.len != journals.len) refuse("journal list changed while it was read", .{});
+    for (journals, dir_names) |j, dir_name| {
+        if (eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
+        const rid = str(pyfmt.get(j, "run_id")) orelse "";
+        if (!runIdCharset(dir_name) or !std.mem.eql(u8, rid, dir_name)) refuse("journal run id does not match its directory", .{});
+    }
     for (planned.items) |*p| {
         var j = journals[p.journal];
         var changed = false;
@@ -1533,8 +1740,8 @@ pub fn gc(
             if (changed) j = dictSet(a, j, "modules_plan", .{ .list = p.mods });
             const message = if (changed and generation_removed) "retired tree and generation removed" else if (changed) "retired tree removed" else "generation removed";
             j = dictSet(a, j, "message", Py.s(message));
-            const rid = str(pyfmt.get(j, "run_id")) orelse "";
-            j = saveJournal(c, journalPath(a, state_root, rid), j, "journal.gc");
+            const dir_name = dir_names[p.journal];
+            j = saveJournal(c, journalPath(a, state_root, dir_name), j, "journal.gc");
             journals = blk: {
                 const copy = a.dupe(Py, journals) catch break :blk journals;
                 copy[p.journal] = j;
@@ -2023,7 +2230,7 @@ test "a failed directory flush after a generation directory is removed is report
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var fused = try faultmount.mount(a, "generation", "/generations");
+    var fused = try faultmount.mountSkipping(a, "generation", "/generations", 1);
     defer fused.stop();
     const boundary = try std.fs.path.join(a, &.{ fused.mnt, "generations" });
     const path = try std.fs.path.join(a, &.{ boundary, "r1" });

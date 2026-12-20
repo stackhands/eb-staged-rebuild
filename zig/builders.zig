@@ -20,9 +20,62 @@ fn requestStop(sig: linux.SIG) callconv(.c) void {
     _ = interrupted.cmpxchgStrong(0, @backingInt(sig), .seq_cst, .seq_cst);
 }
 
-fn sleepMs(ms: u64) void {
-    var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
-    _ = linux.nanosleep(&ts, null);
+/// Sleep, keeping the remainder across EINTR. Returns when a stop signal
+/// has been stored, so a hung start can still be killed.
+fn sleepMs(ms: u64) bool {
+    var req: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+    while (true) {
+        if (interrupted.load(.seq_cst) != 0) return true;
+        var rem: linux.timespec = undefined;
+        const rc = linux.nanosleep(&req, &rem);
+        if (linux.errno(rc) != .INTR) return interrupted.load(.seq_cst) != 0;
+        if (interrupted.load(.seq_cst) != 0) return true;
+        req = rem;
+    }
+}
+
+/// `PR_SET_PDEATHSIG` and, when this process was reparented to init before
+/// the signal was armed, exit 2 so an orphaned builder cannot outlive its parent.
+fn armDeathSig() void {
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @intCast(@backingInt(linux.SIG.KILL)), 0, 0, 0);
+    if (linux.getppid() == 1) linux.exit_group(2);
+}
+
+/// Close every inherited descriptor except `keep`. Any close_range error,
+/// including EINTR and ENOMEM, falls back to /proc/self/fd and then to the
+/// nofile limit, not only ENOSYS.
+fn closeInherited(keep: linux.fd_t) void {
+    const lo_ok = if (keep > 3)
+        linux.errno(linux.close_range(3, @intCast(keep - 1), .{ .UNSHARE = false, .CLOEXEC = false })) == .SUCCESS
+    else
+        true;
+    const hi_ok = linux.errno(linux.close_range(keep + 1, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false })) == .SUCCESS;
+    if (lo_ok and hi_ok) return;
+    const dir_rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_rc) == .SUCCESS) {
+        const dir: linux.fd_t = @intCast(dir_rc);
+        var dents: [4096]u8 align(8) = undefined;
+        while (true) {
+            const n = linux.getdents64(dir, &dents, dents.len);
+            if (linux.errno(n) == .INTR) continue;
+            if (linux.errno(n) != .SUCCESS or n == 0) break;
+            var pos: usize = 0;
+            while (pos < n) {
+                const rec = fsx.direntAt(&dents, pos, n) catch break;
+                pos = rec.next;
+                const fd = std.fmt.parseInt(linux.fd_t, rec.name, 10) catch continue;
+                if (fd >= 3 and fd != keep and fd != dir) _ = linux.close(fd);
+            }
+        }
+        _ = linux.close(dir);
+    }
+    var lim: linux.rlimit = .{ .cur = 1024, .max = 1024 };
+    _ = linux.prlimit(0, .NOFILE, null, &lim);
+    const top: linux.fd_t = @intCast(@min(lim.cur, 1 << 20));
+    var fd_i: linux.fd_t = 3;
+    while (fd_i < top) : (fd_i += 1) {
+        if (fd_i != keep) _ = linux.close(fd_i);
+    }
 }
 
 fn nowMs() i64 {
@@ -37,8 +90,9 @@ fn nowMs() i64 {
 fn killGroup(pgid: linux.pid_t) void {
     while (true) {
         _ = linux.kill(-pgid, .KILL);
+        _ = linux.kill(pgid, .KILL);
         if (!common.proc.groupAlive(pgid)) break;
-        sleepMs(10);
+        _ = sleepMs(10);
     }
 }
 
@@ -124,6 +178,7 @@ pub fn runCommand(a: Allocator, exe: []const u8, argv: []const []const u8, envp:
         return error.CannotStart;
     }
     if (fork_rc == 0) {
+        armDeathSig();
         _ = linux.setsid();
         const empty = linux.sigemptyset();
         var dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = empty, .flags = 0 };
@@ -134,16 +189,8 @@ pub fn runCommand(a: Allocator, exe: []const u8, argv: []const []const u8, envp:
         }
         _ = linux.sigprocmask(linux.SIG.SETMASK, &empty, null);
         // Close every inherited descriptor but the report pipe, which
-        // execve closes. Fall back to a direct loop if close_range is ENOSYS.
-        const w: linux.fd_t = report[1];
-        const cr_lo = if (w > 3) linux.errno(linux.close_range(3, w - 1, .{ .UNSHARE = false, .CLOEXEC = false })) else linux.E.SUCCESS;
-        const cr_hi = linux.errno(linux.close_range(w + 1, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false }));
-        if (cr_lo == .NOSYS or cr_hi == .NOSYS) {
-            var fd_i: linux.fd_t = 3;
-            while (fd_i < 1024) : (fd_i += 1) {
-                if (fd_i != w) _ = linux.close(fd_i);
-            }
-        }
+        // execve closes. A failed close_range scans the rest.
+        closeInherited(report[1]);
         applyEasybuildUmask(.{ .envp = envp });
         const exec_rc = linux.execve(zexe.ptr, zargv.ptr, envp);
         const code: u32 = @backingInt(linux.errno(exec_rc));
@@ -156,6 +203,15 @@ pub fn runCommand(a: Allocator, exe: []const u8, argv: []const []const u8, envp:
     const got = while (true) {
         const rc = linux.read(report[0], std.mem.asBytes(&code), @sizeOf(u32));
         if (linux.errno(rc) != .INTR) break rc;
+        const sig = interrupted.load(.seq_cst);
+        if (sig != 0) {
+            _ = linux.kill(-pid, .KILL);
+            _ = linux.kill(pid, .KILL);
+            var status: i32 = 0;
+            while (linux.errno(linux.wait4(pid, &status, 0, null)) == .INTR) {}
+            _ = linux.close(report[0]);
+            return @intCast(128 + sig);
+        }
     };
     _ = linux.close(report[0]);
     if (linux.errno(got) == .SUCCESS and got == @sizeOf(u32)) {
@@ -166,13 +222,15 @@ pub fn runCommand(a: Allocator, exe: []const u8, argv: []const []const u8, envp:
     }
     while (interrupted.load(.seq_cst) == 0) {
         if (exited(pid)) break;
-        sleepMs(20);
+        if (sleepMs(20)) break;
     }
     const sig = interrupted.load(.seq_cst);
     if (sig != 0) {
         _ = linux.kill(-pid, .TERM);
         const deadline = nowMs() + 2000;
-        while (nowMs() < deadline and common.proc.groupAlive(pid)) sleepMs(20);
+        while (nowMs() < deadline and common.proc.groupAlive(pid)) {
+            if (sleepMs(20)) break;
+        }
     }
     killGroup(pid);
     var status: i32 = 0;
