@@ -69,6 +69,8 @@ const Plan = struct {
     module: []const u8,
     live: []const u8,
     tree: []const u8,
+    /// `--to` spelling replaced in the module file. `tree` is that directory with symlinks removed.
+    written: []const u8 = "",
     module_rel: []const u8,
     live_module: []const u8,
     text: []const u8,
@@ -112,10 +114,85 @@ pub fn cpuTarget(path: []const u8) ?[]const u8 {
 }
 
 /// Whether `target` lies under one of the trusted roots: a base root given
-/// by --base-root, or a hidden generation beside the live path.
+/// by --base-root, or a hidden generation beside the live path. A symlink is
+/// not a root: both sides are resolved and the link text must already be the
+/// real directory.
 fn trusted(a: Allocator, o: Options, live: []const u8, target: []const u8) bool {
-    for (o.base_roots) |root| if (admin.isWithin(a, target, admin.abspath(a, root))) return true;
+    const want = admin.abspath(a, target);
+    const canon = resolveExisting(a, want) orelse return false;
+    if (!std.mem.eql(u8, canon, want)) return false;
+    if (!std.mem.eql(u8, kindOf(canon), "dir")) return false;
+    for (o.base_roots) |root| {
+        const root_canon = resolveExisting(a, admin.abspath(a, root)) orelse continue;
+        if (pathWithin(root_canon, canon)) return true;
+    }
     return isGeneration(live, target);
+}
+
+fn trimSlash(path: []const u8) []const u8 {
+    if (path.len > 1 and path[path.len - 1] == '/') return path[0 .. path.len - 1];
+    return path;
+}
+
+/// `child` is strictly inside `parent`. Both must already be absolute.
+fn pathWithin(parent: []const u8, child: []const u8) bool {
+    const p = trimSlash(parent);
+    const c = trimSlash(child);
+    if (p.len == 0 or std.mem.eql(u8, p, "/")) return false;
+    if (c.len <= p.len) return false;
+    return std.mem.startsWith(u8, c, p) and c[p.len] == '/';
+}
+
+fn hasDotComponent(path: []const u8) bool {
+    var i: usize = 0;
+    while (i < path.len) {
+        while (i < path.len and path[i] == '/') : (i += 1) {}
+        if (i >= path.len) break;
+        const start = i;
+        while (i < path.len and path[i] != '/') : (i += 1) {}
+        const part = path[start..i];
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
+fn firstSymlink(path: []const u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    var i: usize = 1;
+    while (i <= path.len) {
+        const end = std.mem.findPos(u8, path, i, "/") orelse path.len;
+        if (end > i and std.mem.eql(u8, kindOf(path[0..end]), "symlink")) return path[0..end];
+        if (end == path.len) break;
+        i = end + 1;
+    }
+    return null;
+}
+
+/// Absolute path with symlink components replaced. Null when the path is
+/// missing, loops, or still contains `.` / `..` after normalization.
+fn resolveExisting(a: Allocator, path: []const u8) ?[]const u8 {
+    var current = admin.abspath(a, path);
+    var hops: usize = 0;
+    while (hops < 40) : (hops += 1) {
+        if (hasDotComponent(current)) return null;
+        if (std.mem.eql(u8, kindOf(current), "missing")) return null;
+        const prefix = firstSymlink(current) orelse return current;
+        const link = readLink(a, prefix) orelse return null;
+        if (link.len == 0 or std.mem.findScalar(u8, link, 0) != null) return null;
+        const rest = current[prefix.len..];
+        const parent = std.fs.path.dirname(prefix) orelse "/";
+        const linked = if (link[0] == '/')
+            admin.abspath(a, link)
+        else
+            admin.abspath(a, std.fs.path.join(a, &.{ parent, link }) catch oom());
+        if (rest.len == 0) {
+            current = linked;
+            continue;
+        }
+        const tail = if (rest[0] == '/') rest[1..] else rest;
+        current = if (tail.len == 0) linked else admin.abspath(a, std.fs.path.join(a, &.{ linked, tail }) catch oom());
+    }
+    return null;
 }
 
 /// Whether `target` is a hidden generation of `live`: a sibling named
@@ -126,10 +203,18 @@ fn isGeneration(live: []const u8, target: []const u8) bool {
     if (!std.mem.eql(u8, dir, tdir)) return false;
     const lbase = std.fs.path.basename(live);
     const tbase = std.fs.path.basename(target);
-    return tbase.len > lbase.len + 2 and
+    if (!(tbase.len > lbase.len + 2 and
         tbase[0] == '.' and
         std.mem.eql(u8, tbase[1 .. 1 + lbase.len], lbase) and
-        tbase[1 + lbase.len] == '.';
+        tbase[1 + lbase.len] == '.')) return false;
+    // `.1.0.<run>` is version 1.0, not version 1 with a run id that starts `0.`.
+    const run_id = tbase[lbase.len + 2 ..];
+    if (std.mem.indexOfScalar(u8, run_id, '.')) |dot| {
+        if (dot == 0) return false;
+        for (run_id[0..dot]) |ch| if (ch < '0' or ch > '9') return true;
+        return false;
+    }
+    return true;
 }
 
 test "isGeneration requires matching parent and non-empty run id" {
@@ -153,6 +238,8 @@ test "cpuTarget reads the arch parts between software/linux and the next softwar
 
 test "isGeneration names the hidden siblings of the live path" {
     try std.testing.expect(isGeneration("/s/demo/1", "/s/demo/.1.fix"));
+    try std.testing.expect(!isGeneration("/s/demo/1", "/s/demo/.1.0.forward-20251219T010405Z"));
+    try std.testing.expect(isGeneration("/s/demo/1.0", "/s/demo/.1.0.forward-20251219T010405Z"));
     try std.testing.expect(!isGeneration("/s/demo/1", "/s/demo/.2.fix"));
     try std.testing.expect(!isGeneration("/s/demo/1", "/s/other/.1.fix"));
     try std.testing.expect(!isGeneration("/s/demo/1", "/s/demo/1"));
@@ -216,6 +303,9 @@ fn readLink(a: Allocator, path: []const u8) ?[]const u8 {
 }
 
 fn makeLink(c: *admin.Ctx, target: []const u8, path: []const u8) void {
+    const resolved = resolveExisting(c.a, target) orelse refuse("cannot resolve the link target {s}", .{target});
+    if (!std.mem.eql(u8, resolved, target) or !std.mem.eql(u8, kindOf(resolved), "dir"))
+        refuse("refusing to link {s} to {s}: it is not the real directory that was checked", .{ path, target });
     var zt: [sys.path_max:0]u8 = undefined;
     var zp: [sys.path_max:0]u8 = undefined;
     const t = sys.z(&zt, target) catch refuse("link target is too long: {s}", .{target});
@@ -245,11 +335,39 @@ fn isPathChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '+' or ch == '~' or ch == '-' or ch == '/';
 }
 
+fn identByte(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '+' or ch == '~' or ch == '-';
+}
+
+/// Absolute path whose components are only `[A-Za-z0-9._+~-]`, with no `.` or `..`.
+fn absoluteClean(path: []const u8) bool {
+    if (path.len < 2 or path[0] != '/') return false;
+    var i: usize = 0;
+    while (i < path.len) {
+        if (path[i] != '/') return false;
+        i += 1;
+        if (i >= path.len) return false;
+        const start = i;
+        while (i < path.len and path[i] != '/') : (i += 1) {}
+        const part = path[start..i];
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |ch| if (!identByte(ch)) return false;
+    }
+    return true;
+}
+
+fn assertSafeComponent(part: []const u8, what: []const u8) void {
+    if (part.len == 0) refuse("{s} is empty", .{what});
+    for (part) |ch| if (!identByte(ch))
+        refuse("{s} must use only [A-Za-z0-9._+~-]: {s}", .{ what, part });
+}
+
 /// `source` with each occurrence of the path `from` replaced by `to`. An
 /// occurrence counts when it is a whole path or a directory above one: the
 /// character before it is not part of a path name, and the one after it is
 /// the end, a slash or not part of a path name. `count` receives how many.
 fn redirect(a: Allocator, source: []const u8, from: []const u8, to: []const u8, count: *usize) []const u8 {
+    if (!absoluteClean(to)) refuse("refusing to embed a module path that is not a safe absolute path: {s}", .{to});
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     count.* = 0;
@@ -374,32 +492,47 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
         refuse("--module, --to and --module-file must be UTF-8 text", .{});
     const parts = splitModule(o.module) orelse
         refuse("--module must be NAME/VERSION, two names with one slash between them: '{s}'", .{o.module});
+    assertSafeComponent(parts.name, "module name");
+    assertSafeComponent(parts.version, "module version");
     const software = admin.abspath(a, o.software);
+    if (!absoluteClean(software))
+        refuse("software path must be an absolute path of [A-Za-z0-9._+~-] components: {s}", .{software});
     const modules = admin.abspath(a, o.modules);
     if (!std.mem.eql(u8, kindOf(software), "dir")) refuse("software path is not a real directory: {s} ({s})", .{ software, kindOf(software) });
     if (!std.mem.eql(u8, kindOf(modules), "dir")) refuse("modules path is not a real directory: {s} ({s})", .{ modules, kindOf(modules) });
     const live = admin.abspath(a, std.fs.path.join(a, &.{ software, parts.name, parts.version }) catch oom());
-    const tree = admin.abspath(a, o.to);
-
-    const tree_stat = fsx.statAt(fsx.cwd, tree, true) catch refuse("the provider tree {s} does not exist", .{tree});
-    if (!tree_stat.isDir()) refuse("the provider tree {s} is not a directory", .{tree});
+    const written = admin.abspath(a, o.to);
+    const tree = resolveExisting(a, written) orelse refuse("the provider tree {s} does not exist or is not a real directory", .{written});
+    if (!std.mem.eql(u8, kindOf(tree), "dir")) refuse("the provider tree {s} is not a directory ({s})", .{ tree, kindOf(tree) });
     const tail = a.print("/{s}", .{o.module}) catch oom();
     if (!std.mem.endsWith(u8, tree, tail))
-        refuse("the provider tree {s} does not end in {s}; a forwarder leads to the same NAME/VERSION directory of another stack", .{ tree, o.module });
+        refuse("the provider tree {s} resolves to {s}, which does not end in {s}; a forwarder leads to the same NAME/VERSION directory of another stack", .{ written, tree, o.module });
     if (std.mem.eql(u8, tree, live) or admin.isWithin(a, tree, live))
         refuse("the provider tree {s} is the live path {s} or inside it", .{ tree, live });
 
-    const file_kind = kindOf(o.module_file);
-    if (!std.mem.eql(u8, file_kind, "file")) refuse("{s} is not a regular file ({s})", .{ o.module_file, file_kind });
-    const source = readAll(c, o.module_file);
+    const module_abs = admin.abspath(a, o.module_file);
+    const module_real = resolveExisting(a, module_abs) orelse refuse("{s} is not a regular file", .{o.module_file});
+    if (!std.mem.eql(u8, kindOf(module_real), "file")) refuse("{s} is not a regular file ({s})", .{ o.module_file, kindOf(module_real) });
+    if (!o.allow_foreign) {
+        var tree_rooted = false;
+        var file_rooted = false;
+        for (o.base_roots) |root| {
+            const root_canon = resolveExisting(a, admin.abspath(a, root)) orelse continue;
+            if (pathWithin(root_canon, tree)) tree_rooted = true;
+            if (pathWithin(root_canon, module_real)) file_rooted = true;
+        }
+        if (tree_rooted and !file_rooted)
+            refuse("module file {s} is outside the trusted root of {s}", .{ module_real, tree });
+    }
+    const source = readAll(c, module_real);
     if (!std.unicode.utf8ValidateSlice(source)) refuse("{s} is not UTF-8 text", .{o.module_file});
     var count: usize = 0;
-    const redirected = redirect(a, source, tree, live, &count);
-    if (count == 0) refuse("{s} does not contain {s}, so its root cannot be redirected to {s}", .{ o.module_file, tree, live });
+    const redirected = redirect(a, source, written, live, &count);
+    if (count == 0) refuse("{s} does not contain {s}, so its root cannot be redirected to {s}", .{ o.module_file, written, live });
     const new_root = modulefile.parseRoot(redirected) orelse
         refuse("{s} has no root assignment after the redirect, so the module file would not name {s}", .{ o.module_file, live });
-    if (!std.mem.eql(u8, admin.abspath(a, new_root.path), live))
-        refuse("the root assignment of {s} is {s}, not {s}; the module file cannot be redirected to {s}", .{ o.module_file, new_root.path, tree, live });
+    if (!absoluteClean(new_root.path) or !std.mem.eql(u8, new_root.path, live))
+        refuse("the root assignment of {s} is {s}, not the absolute path {s}", .{ o.module_file, new_root.path, live });
 
     const ext: []const u8 = if (std.mem.endsWith(u8, o.module_file, ".lua")) ".lua" else "";
     const module_rel = a.print("all/{s}/{s}{s}", .{ parts.name, parts.version, ext }) catch oom();
@@ -517,6 +650,7 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
         .module = o.module,
         .live = live,
         .tree = tree,
+        .written = written,
         .module_rel = module_rel,
         .live_module = live_module,
         .text = redirected,
@@ -623,6 +757,7 @@ fn newJournal(c: *admin.Ctx, o: Options, p: Plan, state_root: []const u8, run_id
         .{ .key = "old_kind", .value = Py.s(p.old_kind) },
         .{ .key = "old_target", .value = Py.opt(p.old_target) },
         .{ .key = "new_target", .value = Py.s(p.tree) },
+        .{ .key = "redirect_from", .value = Py.s(if (p.written.len != 0) p.written else p.tree) },
         .{ .key = "allowed_missing_sonames", .value = stringList(a, p.allowed) },
         .{ .key = "end_condition", .value = Py.s(o.end_condition) },
         .{ .key = "base_module_sha256", .value = Py.s(p.base_sha) },
@@ -677,6 +812,9 @@ fn linksTo(a: Allocator, path: []const u8, target: []const u8) bool {
 /// names. The link text is not enough: on a parallel file system the lookup
 /// can lag the text by a few milliseconds, so the check retries for 2 s.
 fn reaches(a: Allocator, live: []const u8, target: []const u8) void {
+    const resolved = resolveExisting(a, target) orelse refuse("the provider tree {s} does not exist", .{target});
+    if (!std.mem.eql(u8, resolved, target) or !std.mem.eql(u8, kindOf(resolved), "dir"))
+        refuse("the provider tree {s} is not the real directory that was checked", .{target});
     const want = fsx.statAt(fsx.cwd, target, true) catch |err| refuse("{s}", .{main_mod.osError(a, err, target)});
     var tries: usize = 0;
     while (tries < 40) : (tries += 1) {
@@ -740,10 +878,30 @@ fn preparedText(c: *admin.Ctx, j: Py) []const u8 {
     if (std.mem.eql(u8, kindOf(prepared), "file")) return readAll(c, prepared);
     const source = text(pyfmt.get(j, "module_file"));
     if (!std.mem.eql(u8, kindOf(source), "file")) refuse("{s} is not a regular file; the forward cannot be continued", .{source});
+    const raw = readAll(c, source);
+    const recorded = text(pyfmt.get(j, "base_module_sha256"));
+    if (recorded.len != 0 and !std.mem.eql(u8, sha256Hex(c.a, raw), recorded))
+        refuse("{s} changed after it was inspected", .{source});
+    const from = text(pyfmt.get(j, "redirect_from"));
+    const needle = if (from.len != 0) from else text(pyfmt.get(j, "new_target"));
+    const live = text(pyfmt.get(m, "live_software"));
     var count: usize = 0;
-    const out = redirect(c.a, readAll(c, source), text(pyfmt.get(j, "new_target")), text(pyfmt.get(m, "live_software")), &count);
-    if (count == 0) refuse("{s} no longer contains {s}", .{ source, text(pyfmt.get(j, "new_target")) });
+    const out = redirect(c.a, raw, needle, live, &count);
+    if (count == 0) refuse("{s} no longer contains {s}", .{ source, needle });
+    const new_root = modulefile.parseRoot(out) orelse
+        refuse("{s} has no root assignment after the redirect, so the module file would not name {s}", .{ source, live });
+    if (!absoluteClean(new_root.path) or !std.mem.eql(u8, new_root.path, live))
+        refuse("the root assignment of {s} is {s}, not the absolute path {s}", .{ source, new_root.path, live });
     return out;
+}
+
+/// Linux `renameat2` flags: refuse if the destination exists, or swap the two names.
+fn renameAtFlags(from: []const u8, to: []const u8, flags: linux.RENAME) linux.E {
+    var zf: [sys.path_max:0]u8 = undefined;
+    var zt: [sys.path_max:0]u8 = undefined;
+    const sf = sys.z(&zf, from) catch refuse("path is too long: {s}", .{from});
+    const st = sys.z(&zt, to) catch refuse("path is too long: {s}", .{to});
+    return linux.errno(linux.renameat2(linux.AT.FDCWD, sf.ptr, linux.AT.FDCWD, st.ptr, flags));
 }
 
 /// Put the forwarder at the stable path. Safe to run again after a stop at
@@ -763,6 +921,9 @@ fn install(c: *admin.Ctx, j_in: Py, path: []const u8) Py {
     swap.recoverEntries(a, live, hidden, &why) catch swapFailure(why);
     var method: []const u8 = "none";
     if (!installed(a, j)) {
+        const resolved = resolveExisting(a, tree) orelse refuse("the provider tree {s} does not exist", .{tree});
+        if (!std.mem.eql(u8, resolved, tree) or !std.mem.eql(u8, kindOf(tree), "dir"))
+            refuse("the provider tree {s} is not the real directory that was checked", .{tree});
         const parent = std.fs.path.dirname(live) orelse "/";
         atomic.makedirs(parent) catch |err| refuse("{s}", .{main_mod.osError(a, err, parent)});
         const hk = kindOf(hidden);
@@ -777,13 +938,26 @@ fn install(c: *admin.Ctx, j_in: Py, path: []const u8) Py {
             method = @tagName(how);
         } else if (std.mem.eql(u8, old_kind, "link")) {
             hit(c, "forward.rename");
-            sys.renameat(fsx.cwd, hidden, fsx.cwd, live) catch |err| refuse("{s}", .{main_mod.osError(a, err, hidden)});
+            const old_target = text(pyfmt.get(j, "old_target"));
+            if (!linksTo(a, live, old_target))
+                refuse("{s} is no longer a link to {s}; roll back the later change first", .{ live, old_target });
+            const err = renameAtFlags(hidden, live, .{ .EXCHANGE = true });
+            if (err != .SUCCESS) refuse("{s}", .{main_mod.errnoPath(a, err, live)});
             flushParent(c, live);
-            method = "rename-over";
+            if (!linksTo(a, live, tree) or !linksTo(a, hidden, old_target)) {
+                const back = renameAtFlags(hidden, live, .{ .EXCHANGE = true });
+                if (back != .SUCCESS) refuse("the link {s} changed and could not be restored", .{live});
+                refuse("{s} is no longer a link to {s}", .{ live, old_target });
+            }
+            // The exchange leaves the previous link at the hidden name. The
+            // journal records that target; the directory keeps only the stable path.
+            unlink(c, hidden);
+            method = "renameat2-exchange";
         } else {
             hit(c, "forward.rename");
-            if (!std.mem.eql(u8, kindOf(live), "missing")) refuse("{s} appeared before the forward could create it", .{live});
-            sys.renameat(fsx.cwd, hidden, fsx.cwd, live) catch |err| refuse("{s}", .{main_mod.osError(a, err, hidden)});
+            const err = renameAtFlags(hidden, live, .{ .NOREPLACE = true });
+            if (err == .EXIST) refuse("{s} appeared before the forward could create it", .{live});
+            if (err != .SUCCESS) refuse("{s}", .{main_mod.errnoPath(a, err, live)});
             flushParent(c, live);
             method = "rename";
         }
@@ -796,6 +970,42 @@ fn install(c: *admin.Ctx, j_in: Py, path: []const u8) Py {
     j = setEntry(a, j, "published_at", .{ .float = admin.nowSeconds() });
     log("swapped {s} ({s})", .{ rel, method });
     return save(c, path, j, "journal.forward.swap");
+}
+
+fn commitModule(c: *admin.Ctx, live_module: []const u8, bytes: []const u8, prepared: []const u8, existed: bool, old_hash: []const u8, tmp: []const u8) void {
+    const a = c.a;
+    const parent = std.fs.path.dirname(live_module) orelse "/";
+    atomic.makedirs(parent) catch |err| refuse("{s}", .{main_mod.osError(a, err, parent)});
+    const tk = kindOf(tmp);
+    if (std.mem.eql(u8, tk, "file") or std.mem.eql(u8, tk, "symlink")) unlink(c, tmp) else if (!std.mem.eql(u8, tk, "missing")) refuse("{s} is in the way of the module update", .{tmp});
+    writeFileAt(c, tmp, bytes, "forward.module", prepared);
+    if (!existed) {
+        const err = renameAtFlags(tmp, live_module, .{ .NOREPLACE = true });
+        if (err != .SUCCESS) {
+            if (!std.mem.eql(u8, kindOf(tmp), "missing")) unlink(c, tmp);
+            if (err == .EXIST) refuse("{s} appeared before it could be written", .{live_module});
+            refuse("{s}", .{main_mod.errnoPath(a, err, live_module)});
+        }
+        flushParent(c, live_module);
+        return;
+    }
+    if (!std.mem.eql(u8, kindOf(live_module), "file") or !std.mem.eql(u8, sha256Hex(a, readAll(c, live_module)), old_hash)) {
+        unlink(c, tmp);
+        refuse("{s} is not the previous module file", .{live_module});
+    }
+    const err = renameAtFlags(tmp, live_module, .{ .EXCHANGE = true });
+    if (err != .SUCCESS) {
+        if (!std.mem.eql(u8, kindOf(tmp), "missing")) unlink(c, tmp);
+        refuse("{s}", .{main_mod.errnoPath(a, err, live_module)});
+    }
+    if (!std.mem.eql(u8, sha256Hex(a, readAll(c, tmp)), old_hash)) {
+        const back = renameAtFlags(tmp, live_module, .{ .EXCHANGE = true });
+        if (back != .SUCCESS) refuse("the module file {s} changed and the previous file could not be restored", .{live_module});
+        unlink(c, tmp);
+        refuse("{s} changed before it could be replaced", .{live_module});
+    }
+    unlink(c, tmp);
+    flushParent(c, live_module);
 }
 
 /// Replace the module file with the prepared text.
@@ -811,15 +1021,8 @@ fn publishModule(c: *admin.Ctx, j_in: Py, path: []const u8) Py {
     const k = kindOf(live_module);
     const current_is_new = std.mem.eql(u8, k, "file") and std.mem.eql(u8, sha256Hex(a, readAll(c, live_module)), text(pyfmt.get(m, "new_hash")));
     if (!current_is_new) {
-        if (pyfmt.truthy(pyfmt.get(m, "existed"))) {
-            if (!std.mem.eql(u8, k, "file") or !std.mem.eql(u8, sha256Hex(a, readAll(c, live_module)), text(pyfmt.get(m, "old_hash"))))
-                refuse("{s} is not the previous module file", .{live_module});
-        } else if (!std.mem.eql(u8, k, "missing")) {
-            refuse("{s} appeared before it could be written", .{live_module});
-        }
-        const parent = std.fs.path.dirname(live_module) orelse "/";
-        atomic.makedirs(parent) catch |err| refuse("{s}", .{main_mod.osError(a, err, parent)});
-        writeFileAt(c, live_module, bytes, "forward.module", prepared);
+        const tmp = a.print("{s}.{s}.tmp", .{ live_module, text(pyfmt.get(j, "run_id")) }) catch oom();
+        commitModule(c, live_module, bytes, prepared, pyfmt.truthy(pyfmt.get(m, "existed")), text(pyfmt.get(m, "old_hash")), tmp);
     }
     j = setEntry(a, j, "status", Py.s("published"));
     log("published module {s}", .{live_module});
@@ -1197,7 +1400,10 @@ fn printRpathFilter(c: *admin.Ctx, state_root: []const u8) u8 {
     parts.append(a, "/usr.*") catch oom();
     for (standing(c, state_root)) |s_| {
         if (s_.base_target.len == 0) continue;
-        const pattern = a.print("{s}/.*", .{regexEscape(a, admin.abspath(a, s_.base_target))}) catch oom();
+        const abs = admin.abspath(a, s_.base_target);
+        if (std.mem.indexOfScalar(u8, abs, ',') != null or std.mem.indexOfScalar(u8, abs, '\n') != null or std.mem.indexOfScalar(u8, abs, '\r') != null)
+            refuse("the base tree {s} cannot be put in EASYBUILD_RPATH_FILTER: its path contains a comma or a newline", .{abs});
+        const pattern = a.print("{s}/.*", .{regexEscape(a, abs)}) catch oom();
         var dup = false;
         for (parts.items) |q| dup = dup or std.mem.eql(u8, q, pattern);
         if (!dup) parts.append(a, pattern) catch oom();
@@ -1651,8 +1857,12 @@ fn undo(c: *admin.Ctx, j: Py) void {
                 refuse("forward {s} cannot be rolled back: the directory it replaced, {s}, is gone", .{ run_id, hidden });
             const how = swap.swapEntries(a, live, hidden, allowExchange(j), true, c.faults(), "forward.rollback.swap", &why) catch swapFailure(why);
             log("restored the directory {s} ({s})", .{ live, @tagName(how) });
+        } else if (std.mem.eql(u8, kindOf(live), "dir") and (std.mem.eql(u8, kindOf(hidden), "missing") or linksTo(a, hidden, tree))) {
+            // The directory is already back: the retired slot is gone, or it is the staging link to the provider.
         } else if (!std.mem.eql(u8, kindOf(live), "dir")) {
             refuse("{s} is {s}, not the link to {s} that forward {s} made; roll back the later change first", .{ live, kindOf(live), tree, run_id });
+        } else {
+            refuse("forward {s} cannot be rolled back: {s} is a directory but not the link to {s}, and the replaced directory is still at {s} ({s})", .{ run_id, live, tree, hidden, kindOf(hidden) });
         }
         if (linksTo(a, hidden, tree)) {
             hit(c, "forward.rollback.unlink");

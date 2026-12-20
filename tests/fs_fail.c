@@ -160,8 +160,15 @@ static int class_of(long nr, unsigned long arg) {
     if (nr == N_UNLINK || nr == SYS_unlinkat) return OP_UNLINK;
     if (nr == SYS_flock) return OP_FLOCK;
     if (nr == N_RENAME || nr == N_RENAMEAT || nr == SYS_renameat2) return OP_RENAME;
-    /* F_SETLK and F_SETLKW. The record lock is the other half of the gate. */
-    if (nr == SYS_fcntl && (arg == F_SETLK || arg == F_SETLKW)) return OP_FCNTL;
+    /* POSIX record locks and open-file-description locks. The release is
+       the second of these on .lock.posix; the first is the acquire. */
+#ifndef F_OFD_SETLK
+#define F_OFD_SETLK 37
+#endif
+#ifndef F_OFD_SETLKW
+#define F_OFD_SETLKW 38
+#endif
+    if (nr == SYS_fcntl && (arg == F_SETLK || arg == F_SETLKW || arg == F_OFD_SETLK || arg == F_OFD_SETLKW)) return OP_FCNTL;
     return 0;
 }
 

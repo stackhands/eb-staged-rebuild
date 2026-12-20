@@ -175,7 +175,7 @@ fn buildCommand(a: Allocator, env: probe.Env, spec: Spec, probes: Py, generation
     if (!std.mem.eql(u8, spec.backend, "userns")) return join(a, inner.items);
     const report = pyfmt.get(probes, "userns_sandbox");
     const unshare = blk: {
-        if (report) |r| if (pyfmt.get(r, "path")) |p| if (p == .str and p.str.len > 0) break :blk p.str;
+        if (report) |r| if (pyfmt.get(r, "path")) |p| if (p == .str and p.str.len > 0 and p.str[0] == '/') break :blk p.str;
         break :blk which(a, env, "unshare") orelse "unshare";
     };
     cmd.appendSlice(a, &.{ unshare, "--user", "--map-root-user", "--mount", "--fork", "--kill-child", selfExe(a), probe.sandbox_command, "--read-only", spec.software, "--read-only", spec.modules, "--" }) catch oom();

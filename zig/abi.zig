@@ -193,9 +193,13 @@ pub fn restrict(a: Allocator, report: Report, consumers: []const Consumer) Alloc
             .resized_unreferenced = loose.items,
             .changed_kinds = kinds.items,
             .missing_versions = f.missing_versions,
+            .identity_changed = f.identity_changed,
+            .missing_needed = f.missing_needed,
+            .runpath_changed = f.runpath_changed,
+            .unreadable = f.unreadable,
         };
     }
-    return .{ .findings = out, .notes = report.notes, .scoped = true };
+    return .{ .findings = out, .notes = report.notes, .also = report.also, .scoped = true };
 }
 
 // ---- comparison -----------------------------------------------------------
@@ -216,20 +220,35 @@ pub const Finding = struct {
     /// With consumers: the resized data symbols that none of them copies.
     /// They do not make a finding.
     resized_unreferenced: []const Resized = &.{},
+    /// ELF class, encoding, machine, or flags differ.
+    identity_changed: bool = false,
+    /// DT_NEEDED names the new object adds that the new tree does not provide.
+    missing_needed: []const []const u8 = &.{},
+    /// DT_RPATH or DT_RUNPATH differs from the loader-chosen old file.
+    runpath_changed: bool = false,
+    /// Indexed by SONAME, but the interface or dynamic segment was not read.
+    unreadable: bool = false,
 
     pub fn clean(self: Finding) bool {
         return self.missing_symbols.len == 0 and
             self.resized_objects.len == 0 and
             self.changed_kinds.len == 0 and
-            self.missing_versions.len == 0;
+            self.missing_versions.len == 0 and
+            !self.identity_changed and
+            self.missing_needed.len == 0 and
+            !self.runpath_changed and
+            !self.unreadable;
     }
 };
 
 pub const Report = struct {
     /// One entry for each SONAME present in both trees and readable in both.
     findings: []const Finding = &.{},
-    /// One line for each library that was not compared, and why.
+    /// One line for each library that was not compared, and why. A note is
+    /// reported and does not by itself make the trees incompatible.
     notes: []const []const u8 = &.{},
+    /// Extra providers that were compared. They do not by themselves fail `clean`.
+    also: []const []const u8 = &.{},
     /// Whether `restrict` narrowed the findings to a set of consumers.
     scoped: bool = false,
 
@@ -314,32 +333,37 @@ pub fn compare(a: Allocator, old_tree: []const u8, new_tree: []const u8) Allocat
     const new = try index(a, new_tree);
     var findings: std.ArrayList(Finding) = .empty;
     var notes: std.ArrayList([]const u8) = .empty;
+    var also: std.ArrayList([]const u8) = .empty;
     for (old) |o| {
-        var other: ?Lib = null;
+        var before_ok: ?Interface = null;
+        var before_failed = false;
+        var matches: usize = 0;
         for (new) |cand| {
-            if (std.mem.eql(u8, cand.soname, o.soname)) {
-                other = cand;
-                break;
+            if (!std.mem.eql(u8, cand.soname, o.soname)) continue;
+            matches += 1;
+            if (matches > 1)
+                try also.append(a, try a.print("{s}: also provided by {s}", .{ o.soname, cand.path }));
+            if (!before_failed and before_ok == null) {
+                switch (try readInterface(a, o.path)) {
+                    .ok => |x| before_ok = x,
+                    .skip => |why| {
+                        before_failed = true;
+                        try notes.append(a, try a.print("{s}: not compared, {s}: {s}", .{ o.soname, o.path, why }));
+                    },
+                }
             }
+            if (before_failed or before_ok == null) continue;
+            const after = switch (try readInterface(a, cand.path)) {
+                .ok => |x| x,
+                .skip => |why| {
+                    try notes.append(a, try a.print("{s}: not compared, {s}: {s}", .{ o.soname, cand.path, why }));
+                    continue;
+                },
+            };
+            try findings.append(a, try diff(a, o.soname, before_ok.?, after));
         }
-        const n = other orelse continue;
-        const before = switch (try readInterface(a, o.path)) {
-            .ok => |x| x,
-            .skip => |why| {
-                try notes.append(a, try a.print("{s}: not compared, {s}: {s}", .{ o.soname, o.path, why }));
-                continue;
-            },
-        };
-        const after = switch (try readInterface(a, n.path)) {
-            .ok => |x| x,
-            .skip => |why| {
-                try notes.append(a, try a.print("{s}: not compared, {s}: {s}", .{ n.soname, n.path, why }));
-                continue;
-            },
-        };
-        try findings.append(a, try diff(a, o.soname, before, after));
     }
-    return .{ .findings = findings.items, .notes = notes.items };
+    return .{ .findings = findings.items, .notes = notes.items, .also = also.items };
 }
 
 /// The SONAMEs `old_tree` provides that `new_tree` does not, as the switch
@@ -391,7 +415,16 @@ pub fn lines(a: Allocator, report: Report, old_tree: []const u8, new_tree: []con
             try out.append(a, try a.print("{s} in {s} lacks {d} symbol version definition(s) that {s} has: {s}", .{
                 f.soname, new_tree, f.missing_versions.len, old_tree, try joined(a, f.missing_versions),
             }));
+        if (f.identity_changed)
+            try out.append(a, try a.print("{s} in {s} changes ELF class, byte order, machine, or flags relative to {s}", .{ f.soname, new_tree, old_tree }));
+        if (f.missing_needed.len > 0)
+            try out.append(a, try a.print("{s} in {s} adds DT_NEEDED entr(ies) that {s} does not provide: {s}", .{
+                f.soname, new_tree, new_tree, try joined(a, f.missing_needed),
+            }));
+        if (f.runpath_changed)
+            try out.append(a, try a.print("{s} in {s} changes DT_RPATH or DT_RUNPATH relative to {s}", .{ f.soname, new_tree, old_tree }));
     }
+    for (report.also) |n| try out.append(a, n);
     return out.items;
 }
 

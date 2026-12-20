@@ -695,8 +695,9 @@ if not os.path.islink(parent):
         self.assertEqual(self._payload(live), "old\n", detail)
         self.assertEqual(self._payload(secret), "SECRET\n", detail)
         self.assertFalse(os.path.lexists(retired), detail)
-        self.assertTrue(os.path.isfile(staged), detail)
-        self.assertEqual(self._payload(staged), "new\n", detail)
+        # Hardening refuses the symlinked state/generations before eb even
+        # creates a directory under outside.
+        self.assertFalse(os.path.exists(staged), detail)
         self.assertTrue(os.path.islink(generations), detail)
         self.assertEqual(os.listdir(os.path.join(software, "demo")), ["1"], detail)
 

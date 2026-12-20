@@ -232,6 +232,33 @@ fn pathChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '+' or c == '-';
 }
 
+fn safeInstallPath(path: []const u8) bool {
+    if (path.len < 2 or path[0] != '/') return false;
+    var i: usize = 0;
+    while (i < path.len) {
+        if (path[i] != '/') return false;
+        i += 1;
+        if (i >= path.len) return false;
+        const start = i;
+        while (i < path.len and path[i] != '/') : (i += 1) {}
+        const part = path[start..i];
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |c| if (!pathChar(c)) return false;
+    }
+    return true;
+}
+
+fn assignmentCount(s: []const u8) usize {
+    var n: usize = 0;
+    var start: usize = 0;
+    while (start <= s.len) {
+        if (luaAt(s, start) != null or tclAt(s, start) != null) n += 1;
+        const nl = std.mem.findScalarPos(u8, s, start, '\n') orelse break;
+        start = nl + 1;
+    }
+    return n;
+}
+
 /// replace_path: every occurrence of `old` not followed by a path character
 /// becomes `new`; occurrences of `new` already there are kept.
 pub fn replacePath(a: Allocator, text: []const u8, old: []const u8, new: []const u8, why: *[]const u8) RewriteError![]const u8 {
@@ -271,6 +298,14 @@ pub fn replacePath(a: Allocator, text: []const u8, old: []const u8, new: []const
 
 /// rewrite_root: point the module file at `new_root` (absolute, normalized).
 pub fn rewriteRoot(a: Allocator, text: []const u8, new_root: []const u8, why: *[]const u8) RewriteError![]const u8 {
+    if (!safeInstallPath(new_root)) {
+        why.* = "refusing to write a root that is not an absolute path of [A-Za-z0-9._+-] components";
+        return error.Refused;
+    }
+    if (assignmentCount(text) != 1) {
+        why.* = "module file must contain exactly one root assignment";
+        return error.Refused;
+    }
     const r = parseRoot(text) orelse {
         why.* = "module file has no root assignment";
         return error.Refused;

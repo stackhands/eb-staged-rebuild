@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     // and the EasyBuild hook file the Python package also carries.
     b.installFile("share/completions/eb-staged-rebuild.bash", "share/completions/eb-staged-rebuild.bash");
     b.installFile("share/completions/_eb-staged-rebuild", "share/completions/_eb-staged-rebuild");
-    b.installFile("share/man/eb-staged-rebuild.1", "share/man/eb-staged-rebuild.1");
+    b.installFile("share/man/eb-staged-rebuild.1", "share/man/man1/eb-staged-rebuild.1");
     b.installFile("eb_staged_rebuild/site_hooks.py", "share/eb-staged-rebuild/site_hooks.py");
 
     // The Zig autodoc site, into <prefix>/docs (pixi task autodoc). A compile

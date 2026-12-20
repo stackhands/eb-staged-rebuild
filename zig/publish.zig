@@ -236,6 +236,27 @@ pub fn publicationRecords(a: Allocator, config: Py, journal: Py, stage: []const 
         var new = pyfmt.get(m, "new_hash") orelse .null;
         var old = pyfmt.get(m, "old_hash") orelse .null;
         if (corrects != null) std.mem.swap(Py, &new, &old);
+        if (corrects == null) {
+            const prepared = s(pyfmt.get(m, "prepared"));
+            if (prepared.len > 0) {
+                const body = readNoFollow(a, prepared, 1 << 30) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        why.* = try a.print("cannot hash prepared module file {s}", .{prepared});
+                        return error.Refused;
+                    },
+                };
+                var file_digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(body, &file_digest, .{});
+                const file_hex = std.fmt.bytesToHex(file_digest, .lower);
+                const got = try a.dupe(u8, &file_hex);
+                if (new == .str and new.str.len > 0 and !std.ascii.eqlIgnoreCase(new.str, got)) {
+                    why.* = try a.print("prepared module file {s} sha256 {s} does not match journal new_hash", .{ rel, got });
+                    return error.Refused;
+                }
+                new = Py.s(got);
+            }
+        }
         const name = if (corrects != null) try a.print("rollback-{s}", .{stage}) else stage;
         const live = s(pyfmt.get(m, "live_software"));
         var build: std.ArrayList(Py.Entry) = .empty;
@@ -451,25 +472,207 @@ fn outboxPath(a: Allocator, run_dir: []const u8) []const u8 {
     return std.fs.path.join(a, &.{ run_dir, "outbox.json" }) catch "";
 }
 
-/// load: the run's outbox, or an empty one when there is none yet; an
-/// outbox that cannot be read, or whose schema is not 1, needs
-/// intervention.
-pub fn load(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!Py {
+const flock_ex: usize = 2;
+const flock_un: usize = 8;
+const OpenFail = error{ NotFound, SymLink, Io, OutOfMemory };
+
+fn flockCall(fd: i32, op: usize) error{Io}!void {
+    while (true) {
+        const rc = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, fd))), op);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.Io,
+        }
+    }
+}
+
+fn holdOutbox(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!i32 {
+    const z = try a.dupeSentinel(u8, run_dir, 0);
+    const rc = linux.openat(linux.AT.FDCWD, z.ptr, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        why.* = try a.print("outbox lock cannot be taken: {s}", .{run_dir});
+        return error.NeedsIntervention;
+    }
+    const fd: i32 = @intCast(rc);
+    flockCall(fd, flock_ex) catch {
+        sys.close(fd);
+        why.* = try a.print("outbox lock cannot be taken: {s}", .{run_dir});
+        return error.NeedsIntervention;
+    };
+    return fd;
+}
+
+fn releaseOutbox(fd: i32) void {
+    flockCall(fd, flock_un) catch {};
+    sys.close(fd);
+}
+
+fn openNoFollow(a: Allocator, path: []const u8) OpenFail!i32 {
+    const base = std.fs.path.basename(path);
+    if (base.len == 0) return error.Io;
+    const parent_path = std.fs.path.dirname(path);
+    var dirfd: i32 = linux.AT.FDCWD;
+    var close_dir = false;
+    errdefer if (close_dir) sys.close(dirfd);
+    if (parent_path) |dir| if (dir.len != 0) {
+        const dz = try a.dupeSentinel(u8, dir, 0);
+        const rc = linux.openat(linux.AT.FDCWD, dz.ptr, .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .CLOEXEC = true,
+        }, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                dirfd = @intCast(rc);
+                close_dir = true;
+            },
+            .NOENT => return error.NotFound,
+            .LOOP => return error.SymLink,
+            else => return error.Io,
+        }
+    };
+    const bz = try a.dupeSentinel(u8, base, 0);
+    const rc = linux.openat(dirfd, bz.ptr, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    const fd: i32 = switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .NOENT => return error.NotFound,
+        .LOOP => return error.SymLink,
+        else => return error.Io,
+    };
+    if (close_dir) sys.close(dirfd);
+    close_dir = false;
+    return fd;
+}
+
+fn readNoFollow(a: Allocator, path: []const u8, limit: usize) OpenFail![]u8 {
+    const fd = try openNoFollow(a, path);
+    defer sys.close(fd);
+    return fsx.readAll(a, fd, limit) catch return error.Io;
+}
+
+fn readJsonFile(a: Allocator, path: []const u8, limit: usize) error{ NotFound, SymLink, Io, OutOfMemory, BadJson }!Py {
+    const raw = try readNoFollow(a, path, limit);
+    const parsed = json.parse(a, raw) catch return error.BadJson;
+    return json.toPy(a, parsed) catch return error.BadJson;
+}
+
+fn readLogObject(a: Allocator, log_path: []const u8, index: u64) error{ NotFound, SymLink, Io, OutOfMemory, BadJson }!Py {
+    const raw = try readNoFollow(a, log_path, 1 << 30);
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    var n: u64 = 0;
+    while (it.next()) |line| : (n += 1) {
+        if (n != index) continue;
+        if (line.len == 0) return error.BadJson;
+        const parsed = json.parse(a, line) catch return error.BadJson;
+        return json.toPy(a, parsed) catch return error.BadJson;
+    }
+    return error.NotFound;
+}
+
+fn sameRecord(a: Allocator, x: Py, y: Py) error{OutOfMemory}!bool {
+    const dx = json.dumps(a, x, 0, true) catch return error.OutOfMemory;
+    const dy = json.dumps(a, y, 0, true) catch return error.OutOfMemory;
+    return std.mem.eql(u8, dx, dy);
+}
+
+fn dictWithout(a: Allocator, obj: Py, keys: []const []const u8) Py {
+    if (obj != .dict) return obj;
+    var out: std.ArrayList(Py.Entry) = .empty;
+    for (obj.dict) |e| {
+        var drop = false;
+        for (keys) |k| if (std.mem.eql(u8, e.key, k)) {
+            drop = true;
+        };
+        if (!drop) out.append(a, e) catch oom();
+    }
+    return .{ .dict = out.items };
+}
+
+fn sha256HexText(data: []const u8) [64]u8 {
+    var dig: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &dig, .{});
+    return std.fmt.bytesToHex(dig, .lower);
+}
+
+/// The log leaf is the sealed record (the event plus the ledger's index, id,
+/// and a ts the record did not carry) or the rfc9162 sidecar put-entry whose
+/// `blob` is the sha256 of that record. It is not required to be the raw
+/// event bytes.
+fn logNamesRecord(a: Allocator, logged: Py, rec: Py, index: u64, receipt_id: []const u8) error{OutOfMemory}!bool {
+    if (logged != .dict or rec != .dict) return false;
+    if (pyfmt.get(logged, "op")) |op| if (op == .str and std.mem.eql(u8, op.str, "put")) {
+        const blob = pyfmt.get(logged, "blob") orelse return false;
+        if (blob != .str or !isHex64(blob.str)) return false;
+        const canonical = try dumpsInline(a, rec, true);
+        const bare = sha256HexText(canonical);
+        if (std.mem.eql(u8, blob.str, &bare)) return true;
+        const with_nl = try a.print("{s}\n", .{canonical});
+        const lined = sha256HexText(with_nl);
+        return std.mem.eql(u8, blob.str, &lined);
+    };
+    if (pyfmt.get(logged, "index")) |ix| {
+        if (ix != .int or ix.int < 0 or @as(u64, @intCast(ix.int)) != index) return false;
+    }
+    if (receipt_id.len != 0) {
+        const id = pyfmt.get(logged, "id") orelse return false;
+        if (id != .str or !std.mem.eql(u8, id.str, receipt_id)) return false;
+    }
+    var keys: std.ArrayList([]const u8) = .empty;
+    try keys.appendSlice(a, &.{ "index", "id", "sig" });
+    if (pyfmt.get(rec, "ts") == null) try keys.append(a, "ts");
+    return sameRecord(a, dictWithout(a, logged, keys.items), rec);
+}
+
+const OutboxPin = struct {
+    data: Py,
+    present: bool,
+    digest: [32]u8,
+};
+
+fn emptyOutbox(a: Allocator) Error!Py {
+    return .{ .dict = try a.dupe(Py.Entry, &.{ .{ .key = "schema", .value = .{ .int = 1 } }, .{ .key = "events", .value = .{ .list = &.{} } } }) };
+}
+
+fn loadPinned(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!OutboxPin {
     const path = outboxPath(a, run_dir);
-    if (fsx.statAt(fsx.cwd, path, false)) |_| {} else |err| switch (err) {
-        error.NotFound => return .{ .dict = try a.dupe(Py.Entry, &.{ .{ .key = "schema", .value = .{ .int = 1 } }, .{ .key = "events", .value = .{ .list = &.{} } } }) },
-        else => {
-            why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+    const opened = openNoFollow(a, path) catch |err| switch (err) {
+        error.NotFound => return .{
+            .data = try emptyOutbox(a),
+            .present = false,
+            .digest = std.mem.zeroes([32]u8),
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SymLink => {
+            why.* = try a.print("outbox cannot be read: {s}: symlink", .{path});
             return error.NeedsIntervention;
         },
-    }
-    const f = pathwalk.openFile(path, true) catch |err| {
+        else => {
+            why.* = try a.print("outbox cannot be read: {s}", .{path});
+            return error.NeedsIntervention;
+        },
+    };
+    defer sys.close(opened);
+    const st = fsx.fstat(opened) catch |err| {
         why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
         return error.NeedsIntervention;
     };
-    defer sys.close(f.fd);
-    const raw = fsx.readAll(a, f.fd, 256 << 20) catch {
-        why.* = try a.print("outbox cannot be read: {s}", .{path});
+    if (st.isDir()) {
+        why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.errnoPath(a, .ISDIR, path) });
+        return error.NeedsIntervention;
+    }
+    const raw = fsx.readAll(a, opened, 256 << 20) catch |err| {
+        why.* = try a.print("outbox cannot be read: {s}: {s}", .{ path, main_mod.osError(a, err, path) });
         return error.NeedsIntervention;
     };
     const data = json.toPy(a, json.parse(a, raw) catch {
@@ -486,16 +689,144 @@ pub fn load(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!Py {
         why.* = try a.print("outbox schema {s} is not 1", .{b.items});
         return error.NeedsIntervention;
     }
-    return data;
+    if (pyfmt.get(data, "events")) |events| if (events != .list) {
+        why.* = "outbox events is not a list";
+        return error.NeedsIntervention;
+    };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    return .{ .data = data, .present = true, .digest = digest };
 }
 
-fn save(a: Allocator, run_dir: []const u8, data: Py, faults: atomic.Faults, step: []const u8, why: *[]const u8) Error!void {
-    const raw = try a.print("{s}\n", .{try json.dumps(a, data, 2, true)});
-    var w: atomic.Why = .{};
-    atomic.atomicWrite(a, outboxPath(a, run_dir), raw, .{ .faults = faults, .step = step }, &w) catch |err| {
-        why.* = if (err == error.Refused) w.msg else main_mod.osError(a, err, outboxPath(a, run_dir));
-        return error.Refused;
+/// load: the run's outbox, or an empty one when there is none yet; an
+/// outbox that cannot be read, is a symlink, or whose schema is not 1,
+/// needs intervention.
+pub fn load(a: Allocator, run_dir: []const u8, why: *[]const u8) Error!Py {
+    return (try loadPinned(a, run_dir, why)).data;
+}
+
+fn installNew(a: Allocator, path: []const u8, bytes: []const u8) OpenFail!void {
+    const base = std.fs.path.basename(path);
+    const parent = std.fs.path.dirname(path) orelse return error.Io;
+    if (base.len == 0 or parent.len == 0) return error.Io;
+    const parent_z = try a.dupeSentinel(u8, parent, 0);
+    const prc = linux.openat(linux.AT.FDCWD, parent_z.ptr, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    }, 0);
+    if (linux.errno(prc) != .SUCCESS) return error.Io;
+    const dirfd: i32 = @intCast(prc);
+    defer sys.close(dirfd);
+    const base_z = try a.dupeSentinel(u8, base, 0);
+    const probe = linux.openat(dirfd, base_z.ptr, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+    }, 0);
+    switch (linux.errno(probe)) {
+        .NOENT => {},
+        .SUCCESS => {
+            sys.close(@intCast(probe));
+            return error.Io;
+        },
+        .LOOP => return error.SymLink,
+        else => return error.Io,
+    }
+    const temp: [*:0]const u8 = "outbox.json.tmp";
+    _ = linux.unlinkat(dirfd, temp, 0);
+    const trc = linux.openat(dirfd, temp, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    const tfd: i32 = switch (linux.errno(trc)) {
+        .SUCCESS => @intCast(trc),
+        .LOOP => return error.SymLink,
+        else => return error.Io,
     };
+    var renamed = false;
+    defer if (!renamed) {
+        _ = linux.unlinkat(dirfd, temp, 0);
+    };
+    defer sys.close(tfd);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = linux.write(tfd, bytes[off..].ptr, bytes.len - off);
+        switch (linux.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) return error.Io;
+                off += n;
+            },
+            .INTR => continue,
+            else => return error.Io,
+        }
+    }
+    while (true) {
+        switch (linux.errno(linux.fsync(tfd))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.Io,
+        }
+    }
+    switch (linux.errno(linux.renameat(dirfd, temp, dirfd, base_z.ptr))) {
+        .SUCCESS => renamed = true,
+        .LOOP => return error.SymLink,
+        else => return error.Io,
+    }
+    while (true) {
+        switch (linux.errno(linux.fsync(dirfd))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.Io,
+        }
+    }
+}
+
+fn commitOutbox(a: Allocator, run_dir: []const u8, pin: *OutboxPin, data: Py, faults: atomic.Faults, step: []const u8, why: *[]const u8) Error!void {
+    const again = try loadPinned(a, run_dir, why);
+    if (again.present != pin.present or !std.mem.eql(u8, &again.digest, &pin.digest)) {
+        why.* = "outbox changed before it could be saved";
+        return error.Refused;
+    }
+    const raw = try a.print("{s}\n", .{try json.dumps(a, data, 2, true)});
+    const path = outboxPath(a, run_dir);
+    if (!pin.present) {
+        installNew(a, path, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SymLink => {
+                why.* = try a.print("outbox cannot be created: {s}: symlink", .{path});
+                return error.Refused;
+            },
+            else => {
+                why.* = try a.print("outbox cannot be created: {s}", .{path});
+                return error.Refused;
+            },
+        };
+    } else {
+        if (openNoFollow(a, path)) |fd| {
+            sys.close(fd);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SymLink => {
+                why.* = try a.print("outbox cannot be replaced: {s}: symlink", .{path});
+                return error.Refused;
+            },
+            else => {
+                why.* = try a.print("outbox cannot be replaced: {s}", .{path});
+                return error.Refused;
+            },
+        }
+        var w: atomic.Why = .{};
+        atomic.atomicWrite(a, path, raw, .{ .faults = faults, .step = step }, &w) catch |err| {
+            why.* = if (err == error.Refused) w.msg else main_mod.osError(a, err, path);
+            return error.Refused;
+        };
+    }
+    pin.* = try loadPinned(a, run_dir, why);
 }
 
 /// pending: the events of an outbox not yet acknowledged, in order.
@@ -507,18 +838,43 @@ pub fn pendingEvents(a: Allocator, data: Py) []const Py {
 }
 
 /// enqueue: add each record whose event id the outbox does not hold yet,
-/// as pending, and save the outbox when one was added.
+/// as pending, and save the outbox when one was added. The same id with
+/// different record bytes is refused.
 pub fn enqueue(a: Allocator, run_dir: []const u8, records: []const Py, faults: atomic.Faults, step: []const u8, why: *[]const u8) Error!void {
-    const data = try load(a, run_dir, why);
+    const lock_fd = try holdOutbox(a, run_dir, why);
+    defer releaseOutbox(lock_fd);
+    var pin = try loadPinned(a, run_dir, why);
+    const listed = pyfmt.get(pin.data, "events") orelse Py{ .list = &.{} };
+    if (listed != .list) {
+        why.* = "outbox events is not a list";
+        return error.NeedsIntervention;
+    }
     var events: std.ArrayList(Py) = .empty;
-    try events.appendSlice(a, (pyfmt.get(data, "events") orelse Py{ .list = &.{} }).list);
+    try events.appendSlice(a, listed.list);
     var added = false;
     for (records) |rec| {
-        const id = s(pyfmt.get(pyfmt.get(rec, "build").?, "event_id"));
-        var known = false;
-        for (events.items) |e| if (std.mem.eql(u8, s(pyfmt.get(e, "event_id")), id)) {
-            known = true;
+        const build = pyfmt.get(rec, "build") orelse {
+            why.* = "publication record has no build";
+            return error.Refused;
         };
+        const id = s(pyfmt.get(build, "event_id"));
+        if (id.len == 0) {
+            why.* = "publication record has no event_id";
+            return error.Refused;
+        }
+        var known = false;
+        for (events.items) |e| {
+            if (!std.mem.eql(u8, s(pyfmt.get(e, "event_id")), id)) continue;
+            const have = pyfmt.get(e, "record") orelse {
+                why.* = try a.print("outbox event {s} has no record", .{id});
+                return error.Refused;
+            };
+            if (!try sameRecord(a, dictWithout(a, have, &.{"ts"}), dictWithout(a, rec, &.{"ts"}))) {
+                why.* = try a.print("outbox event {s} does not match the publication record", .{id});
+                return error.Refused;
+            }
+            known = true;
+        }
         if (known) continue;
         try events.append(a, .{ .dict = try a.dupe(Py.Entry, &.{
             .{ .key = "seq", .value = .{ .int = @intCast(events.items.len) } },
@@ -531,21 +887,47 @@ pub fn enqueue(a: Allocator, run_dir: []const u8, records: []const Py, faults: a
         }) });
         added = true;
     }
-    if (added) try save(a, run_dir, dictSet(a, data, "events", .{ .list = events.items }), faults, step, why);
+    if (added) try commitOutbox(a, run_dir, &pin, dictSet(a, pin.data, "events", .{ .list = events.items }), faults, step, why);
 }
 
-/// deliver: in order, stopping at the first event without a receipt.
-/// Returns the events still pending.
+/// deliver: in order, stopping at the first event that cannot be acknowledged.
+/// Returns the events still pending. An acknowledged event with a null
+/// receipt stays pending; a receipt whose log line is not the record is refused.
 pub fn deliver(a: Allocator, env_envp: common.proc.Envp, run_dir: []const u8, config: Py, faults: atomic.Faults, why: *[]const u8) Error![]const Py {
-    var data = try load(a, run_dir, why);
-    const events = try a.dupe(Py, (pyfmt.get(data, "events") orelse Py{ .list = &.{} }).list);
+    const lock_fd = try holdOutbox(a, run_dir, why);
+    defer releaseOutbox(lock_fd);
+    var pin = try loadPinned(a, run_dir, why);
+    var data = pin.data;
+    const listed = pyfmt.get(data, "events") orelse Py{ .list = &.{} };
+    if (listed != .list) {
+        why.* = "outbox events is not a list";
+        return error.NeedsIntervention;
+    }
+    const events = try a.dupe(Py, listed.list);
     for (events, 0..) |ev_in, i| {
         var ev = ev_in;
-        if (std.mem.eql(u8, s(pyfmt.get(ev, "status")), "acknowledged")) continue;
+        if (std.mem.eql(u8, s(pyfmt.get(ev, "status")), "acknowledged")) {
+            const receipt = pyfmt.get(ev, "receipt");
+            if (receipt == null or receipt.? == .null) {
+                ev = dictSet(a, ev, "status", Py.s("pending"));
+            } else {
+                try requireAck(a, config, ev, why);
+                continue;
+            }
+        }
         const id = s(pyfmt.get(ev, "event_id"));
-        const seq: i64 = (pyfmt.get(ev, "seq") orelse Py{ .int = 0 }).int;
+        const record = pyfmt.get(ev, "record") orelse {
+            why.* = try a.print("outbox event {s} has no record", .{id});
+            return error.Refused;
+        };
+        const seq_v = pyfmt.get(ev, "seq") orelse Py{ .int = 0 };
+        if (seq_v != .int or seq_v.int < 0) {
+            why.* = try a.print("outbox event {s} seq is not a non-negative integer", .{id});
+            return error.Refused;
+        }
+        const seq = seq_v.int;
         const record_path = try std.fs.path.join(a, &.{ run_dir, "events", try a.print("{d:0>4}.json", .{@as(u64, @intCast(seq))}) });
-        const body = try a.print("{s}\n", .{try dumpsInline(a, pyfmt.get(ev, "record").?, true)});
+        const body = try a.print("{s}\n", .{try dumpsInline(a, record, true)});
         const same = blk: {
             const f = pathwalk.openFile(record_path, true) catch break :blk false;
             defer sys.close(f.fd);
@@ -560,14 +942,15 @@ pub fn deliver(a: Allocator, env_envp: common.proc.Envp, run_dir: []const u8, co
             };
         }
         faults.reach(try a.print("ledger.append:{s}", .{id}));
-        const attempts = (pyfmt.get(ev, "attempts") orelse Py{ .int = 0 }).int + 1;
+        const prev_attempts = pyfmt.get(ev, "attempts") orelse Py{ .int = 0 };
+        const attempts: i64 = (if (prev_attempts == .int) prev_attempts.int else 0) + 1;
         ev = dictSet(a, ev, "attempts", .{ .int = attempts });
         const receipt = append(a, env_envp, config, record_path) catch |err| switch (err) {
             error.Publisher => {
                 ev = dictSet(a, ev, "error", Py.s(last_publisher_error));
                 events[i] = ev;
                 data = dictSet(a, data, "events", .{ .list = events });
-                try save(a, run_dir, data, faults, try a.print("outbox.failed:{s}", .{id}), why);
+                try commitOutbox(a, run_dir, &pin, data, faults, try a.print("outbox.failed:{s}", .{id}), why);
                 return pendingEvents(a, data);
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -578,9 +961,50 @@ pub fn deliver(a: Allocator, env_envp: common.proc.Envp, run_dir: []const u8, co
         ev = dictSet(a, ev, "receipt", receipt);
         events[i] = ev;
         data = dictSet(a, data, "events", .{ .list = events });
-        try save(a, run_dir, data, faults, try a.print("outbox.acked:{s}", .{id}), why);
+        try commitOutbox(a, run_dir, &pin, data, faults, try a.print("outbox.acked:{s}", .{id}), why);
     }
     return &.{};
+}
+
+fn requireAck(a: Allocator, config: Py, ev: Py, why: *[]const u8) Error!void {
+    const id = s(pyfmt.get(ev, "event_id"));
+    const receipt = pyfmt.get(ev, "receipt") orelse {
+        why.* = try a.print("outbox event {s} acknowledgement has no receipt", .{id});
+        return error.Refused;
+    };
+    if (receipt != .dict) {
+        why.* = try a.print("outbox event {s} acknowledgement has no receipt", .{id});
+        return error.Refused;
+    }
+    const index_v = pyfmt.get(receipt, "index") orelse {
+        why.* = try a.print("outbox event {s} receipt has no index", .{id});
+        return error.Refused;
+    };
+    if (index_v != .int or index_v.int < 0) {
+        why.* = try a.print("outbox event {s} receipt index is not a ledger line", .{id});
+        return error.Refused;
+    }
+    const record = pyfmt.get(ev, "record") orelse {
+        why.* = try a.print("outbox event {s} has no record", .{id});
+        return error.Refused;
+    };
+    const log_path = s(pyfmt.get(config, "log"));
+    const logged = readLogObject(a, log_path, @intCast(index_v.int)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SymLink => {
+            why.* = try a.print("outbox event {s} ledger is a symlink", .{id});
+            return error.Refused;
+        },
+        else => {
+            why.* = try a.print("outbox event {s} acknowledgement does not match the ledger", .{id});
+            return error.Refused;
+        },
+    };
+    const receipt_id = s(pyfmt.get(receipt, "id"));
+    if (!try logNamesRecord(a, logged, record, @intCast(index_v.int), receipt_id)) {
+        why.* = try a.print("outbox event {s} acknowledgement does not match the ledger", .{id});
+        return error.Refused;
+    }
 }
 
 // ---- eb-stack ledger append --------------------------------------------------
@@ -669,30 +1093,6 @@ fn parseSummary(line: []const u8) ?struct { replayed: bool, index: u64, id: []co
     return .{ .replayed = replayed, .index = index, .id = id, .size = size, .root = root };
 }
 
-fn readJson(a: Allocator, path: []const u8) ?Py {
-    const f = pathwalk.openFile(path, true) catch return null;
-    defer sys.close(f.fd);
-    const raw = fsx.readAll(a, f.fd, 64 << 20) catch return null;
-    return json.toPy(a, json.parse(a, raw) catch return null) catch null;
-}
-
-fn loggedEvent(a: Allocator, log_path: []const u8, index: u64) error{ Publisher, OutOfMemory }!?[]const u8 {
-    const f = pathwalk.openFile(log_path, true) catch |err| return publisherError(a, "cannot read ledger {s}: {s}", .{ log_path, main_mod.osError(a, err, log_path) });
-    defer sys.close(f.fd);
-    const raw = fsx.readAll(a, f.fd, 1 << 30) catch return publisherError(a, "cannot read ledger {s}: read error", .{log_path});
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    var n: u64 = 0;
-    while (it.next()) |line| : (n += 1) {
-        if (n != index) continue;
-        const v = json.toPy(a, json.parse(a, line) catch return publisherError(a, "cannot read ledger {s}: line {d} is not JSON", .{ log_path, index })) catch return publisherError(a, "cannot read ledger {s}: line {d} is not JSON", .{ log_path, index });
-        const b = pyfmt.get(v, "build") orelse return null;
-        if (b != .dict) return null;
-        const e = pyfmt.get(b, "event_id") orelse return null;
-        return if (e == .str) e.str else null;
-    }
-    return null;
-}
-
 fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const u8) error{ Publisher, OutOfMemory }!Py {
     const ebs = s(pyfmt.get(config, "eb_stack"));
     const head = s(pyfmt.get(config, "head"));
@@ -707,7 +1107,21 @@ fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const
         try common.pytext.reprStr(&rp, a, lastChars(out, 500));
         return publisherError(a, "eb-stack ledger append printed no receipt: {s}", .{rp.items});
     };
-    const head_v = readJson(a, head) orelse return publisherError(a, "cannot read head {s}: not valid JSON", .{head});
+    const rec = readJsonFile(a, record_path, 64 << 20) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SymLink => return publisherError(a, "cannot read {s}: symlink", .{record_path}),
+        else => return publisherError(a, "cannot read {s}", .{record_path}),
+    };
+    const logged = readLogObject(a, log_path, m.index) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SymLink => return publisherError(a, "cannot read ledger {s}: symlink", .{log_path}),
+        else => return publisherError(a, "ledger record {d} is not the appended record", .{m.index}),
+    };
+    const head_v = readJsonFile(a, head, 64 << 20) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SymLink => return publisherError(a, "cannot read head {s}: symlink", .{head}),
+        else => return publisherError(a, "cannot read head {s}: not valid JSON", .{head}),
+    };
     const hs = pyfmt.get(head_v, "size");
     const hr = pyfmt.get(head_v, "root");
     const size_ok = hs != null and hs.? == .int and hs.?.int == @as(i64, @intCast(m.size));
@@ -719,18 +1133,16 @@ fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const
         try pyfmt.str(&br, a, hr);
         return publisherError(a, "head {s} is size {s} root {s}, not the reported size {d} root {s} covering record {d}", .{ head, bs.items, br.items, m.size, m.root, m.index });
     }
-    const rec = readJson(a, record_path) orelse return publisherError(a, "cannot read {s}", .{record_path});
-    const event_id = s(pyfmt.get(pyfmt.get(rec, "build") orelse Py{ .dict = &.{} }, "event_id"));
-    const logged = try loggedEvent(a, log_path, m.index);
-    if (logged == null or !std.mem.eql(u8, logged.?, event_id)) return publisherError(a, "ledger record {d} is not event {s}", .{ m.index, event_id });
+    if (!try logNamesRecord(a, logged, rec, m.index, m.id)) return publisherError(a, "ledger record {d} is not the appended record", .{m.index});
     const pk = pyfmt.get(config, "public_key");
-    const verified = pk != null and pyfmt.truthy(pk);
-    if (verified) {
+    var verified = false;
+    if (pk != null and pyfmt.truthy(pk)) {
         var pkb: std.ArrayList(u8) = .empty;
         try pyfmt.str(&pkb, a, pk);
         const vargv = [_][]const u8{ ebs, "ledger", "verify", "--log", log_path, "--public-key", pkb.items, "--record", try a.print("{d}", .{m.index}), "--head", head };
         const v = try bounded(a, envp, &vargv, config);
         if (v.code != 0) return publisherError(a, "eb-stack ledger verify exited {d}: {s}", .{ v.code, lastChars(std.mem.trim(u8, v.stderr, " \t\n\r"), 500) });
+        verified = true;
     }
     return .{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "index", .value = .{ .int = @intCast(m.index) } },
@@ -807,4 +1219,43 @@ test "loadConfig reports EINVAL for non-regular paths" {
         try std.testing.expectEqualStrings(expected, why);
     }
     try std.testing.expectEqual(error.SymLink, mapConfigOpenError(error.SymLink));
+}
+
+test "enqueue accepts same event across timestamps and refuses tampered record" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try fsx.mkdtemp(a, "/tmp", "publish-enqueue-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+
+    const build_entry = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "event_id", .value = Py.s("eb-staged-rebuild/scope/run1/all/demo/1.lua/started") },
+    }) };
+    const rec1 = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "ts", .value = Py.s("2026-12-19T00:00:01Z") },
+        .{ .key = "stage", .value = Py.s("started") },
+        .{ .key = "build", .value = build_entry },
+    }) };
+    const rec2_new_ts = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "ts", .value = Py.s("2026-12-19T00:00:09Z") },
+        .{ .key = "stage", .value = Py.s("started") },
+        .{ .key = "build", .value = build_entry },
+    }) };
+    const rec3_tampered = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "ts", .value = Py.s("2026-12-19T00:00:09Z") },
+        .{ .key = "stage", .value = Py.s("finished") },
+        .{ .key = "build", .value = build_entry },
+    }) };
+
+    var why: []const u8 = "";
+    try enqueue(a, root, &.{rec1}, .{}, "outbox.started", &why);
+    try enqueue(a, root, &.{rec2_new_ts}, .{}, "outbox.started", &why);
+    const loaded = try load(a, root, &why);
+    const events = pyfmt.get(loaded, "events").?.list;
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("2026-12-19T00:00:01Z", s(pyfmt.get(pyfmt.get(events[0], "record").?, "ts")));
+
+    try std.testing.expectError(error.Refused, enqueue(a, root, &.{rec3_tampered}, .{}, "outbox.started", &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "does not match the publication record") != null);
 }

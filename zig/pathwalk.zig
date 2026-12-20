@@ -45,9 +45,10 @@ fn followComponent(parent: []const u8, protected: []const u8) bool {
     const prot = std.mem.trimEnd(u8, protected, "/");
     if (prot.len <= 1) return false;
     const above = if (parent.len == 0) "/" else parent;
-    if (!(prot.len > above.len and std.mem.startsWith(u8, prot, above) and (above.len == 1 or prot[above.len] == '/')))
+    const rooted = std.mem.eql(u8, above, "/");
+    if (!(prot.len > above.len and std.mem.startsWith(u8, prot, above) and (rooted or prot[above.len] == '/')))
         return false;
-    const rest = if (above.len == 1 and above[0] == '/') prot[1..] else prot[above.len + 1 ..];
+    const rest = if (rooted) prot[1..] else prot[above.len + 1 ..];
     return std.mem.indexOfScalar(u8, rest, '/') != null;
 }
 
@@ -94,7 +95,8 @@ fn walk(path: []const u8, mode: Walk) OpenStop {
 /// opened before the parent is closed, so two descriptors are open across
 /// that call. `..` is `outside`.
 pub fn openProtected(path: []const u8, protected: []const u8) OpenStop {
-    if (path.len == 0 or std.mem.eql(u8, path, "/")) {
+    if (path.len == 0) return .{ .root = error.NotFound };
+    if (std.mem.eql(u8, path, "/")) {
         return .{ .fd = startDir(true) catch |err| return .{ .root = err } };
     }
     return walk(path, .{ .protected = protected });

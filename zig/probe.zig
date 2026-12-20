@@ -81,11 +81,27 @@ fn whichProbe(a: Allocator, env: Env, name: []const u8) ?[]const u8 {
     if (path.len == 0) return null;
     var it = std.mem.splitScalar(u8, path, ':');
     while (it.next()) |dir_raw| {
-        const cand = std.fs.path.join(a, &.{ if (dir_raw.len == 0) "" else dir_raw, name }) catch return null;
-        if (!executableRegular(cand)) {
+        // An empty PATH entry is the working directory. shutil.which reports
+        // the relative name it found; the file is still checked as the
+        // absolute path that name names from here.
+        const cand = if (dir_raw.len == 0) a.dupe(u8, name) catch return null else std.fs.path.join(a, &.{ dir_raw, name }) catch return null;
+        const abs = if (cand.len > 0 and cand[0] == '/') cand else blk: {
+            var rb: [sys.path_max]u8 = undefined;
+            const cwd = fsx.realpath(fsx.cwd, ".", &rb) catch {
+                a.free(cand);
+                continue;
+            };
+            break :blk std.fs.path.join(a, &.{ cwd, cand }) catch {
+                a.free(cand);
+                continue;
+            };
+        };
+        if (abs.len == 0 or abs[0] != '/' or !executableRegular(abs)) {
+            if (abs.ptr != cand.ptr) a.free(abs);
             a.free(cand);
             continue;
         }
+        if (abs.ptr != cand.ptr) a.free(abs);
         return cand;
     }
     return null;
@@ -150,7 +166,7 @@ fn orNone(s: []const u8) Py {
     return if (s.len > 0) Py.s(s) else .null;
 }
 
-fn probeBwrap(a: Allocator, env: Env) Py {
+pub fn probeBwrap(a: Allocator, env: Env) Py {
     var d: D = .empty;
     const path = whichProbe(a, env, "bwrap") orelse {
         put(a, &d, "installed", .{ .bool = false });
@@ -233,7 +249,7 @@ pub fn selfExe(a: Allocator) []const u8 {
     return a.dupe(u8, buf[0..n]) catch "/proc/self/exe";
 }
 
-fn probeUsernsSandbox(a: Allocator, env: Env) Py {
+pub fn probeUsernsSandbox(a: Allocator, env: Env) Py {
     var d: D = .empty;
     const path = whichProbe(a, env, "unshare");
     put(a, &d, "installed", .{ .bool = path != null });
@@ -329,16 +345,34 @@ fn makedirs(a: Allocator, p: []const u8) !void {
 }
 
 pub fn probeRenameExchange(a: Allocator, directory: []const u8) !Py {
-    try makedirs(a, directory);
-    const fs = filesystem(a, directory);
+    // A file where the probed path is reports the same EEXIST mkdir would.
+    // A directory that cannot be opened (mode 000) reports that error on
+    // this path. The scratch for renameat2 is created in the parent, so a
+    // mode 0555 version directory is not written into and an absent path
+    // does not create the live prefix.
+    if (directory.len > 0) {
+        if (fsx.statAtFlags(fsx.cwd, directory, linux.AT.SYMLINK_NOFOLLOW | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask)) |st| {
+            if (!st.isDir()) return error.Exists;
+            if (pathwalk.openDir(directory, false)) |fd| {
+                sys.close(fd);
+            } else |err| return err;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            else => return err,
+        }
+    }
+    const exchange_dir = std.fs.path.dirname(directory) orelse directory;
+    // Mount facts may come from a parent when this path is absent, but the
+    // reported path stays the directory the caller named.
+    const fs = filesystem(a, if (directory.len > 0 and isDir(directory)) directory else exchange_dir);
     var d: D = .empty;
     for (fs.dict) |e| put(a, &d, e.key, e.value);
     put(a, &d, "ok", .{ .bool = false });
     put(a, &d, "errno", .null);
     put(a, &d, "error", .null);
     put(a, &d, "flag", .{ .int = rename_exchange });
-    const parent = try fsx.mkdtemp(a, directory, ".rename-exchange-");
-    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const parent = try fsx.mkdtemp(a, exchange_dir, ".rename-exchange-");
+    errdefer fsx.deleteTree(a, fsx.cwd, parent) catch {};
     const left = try std.fs.path.join(a, &.{ parent, "left" });
     const right = try std.fs.path.join(a, &.{ parent, "right" });
     attempt: {
@@ -375,6 +409,7 @@ pub fn probeRenameExchange(a: Allocator, directory: []const u8) !Py {
             put(a, &d, "error", Py.s(strerror(e)));
         }
     }
+    try fsx.deleteTree(a, fsx.cwd, parent);
     return .{ .dict = d.items };
 }
 
@@ -789,9 +824,14 @@ fn remountSubtreeReadonly(a: Allocator, target: []const u8) ?[]const u8 {
 /// `/proc/self/mountinfo` recursive remounting on older kernels or locked userns.
 /// Null on success, else the reason.
 fn protect(a: Allocator, path_in: []const u8) ?[]const u8 {
-    var rb: [sys.path_max]u8 = undefined;
-    const cwd = fsx.realpath(fsx.cwd, ".", &rb) catch "/";
-    const path = if (path_in.len > 0 and path_in[0] == '/') path_in else (std.fs.path.join(a, &.{ cwd, path_in }) catch path_in);
+    if (path_in.len == 0) return "read-only sandbox path is empty";
+    const path: []const u8 = if (path_in[0] == '/') path_in else blk: {
+        var rb: [sys.path_max]u8 = undefined;
+        const cwd = fsx.realpath(fsx.cwd, ".", &rb) catch
+            return "read-only sandbox path is relative and the working directory cannot be resolved";
+        break :blk std.fs.path.join(a, &.{ cwd, path_in }) catch
+            return "read-only sandbox path is too long";
+    };
     const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
     if (!st.isDir()) return a.print("read-only sandbox path is not a real directory: {s}", .{path}) catch "bad path";
     var zb: [sys.path_max:0]u8 = undefined;

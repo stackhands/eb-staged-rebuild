@@ -11,11 +11,18 @@ import os
 
 
 def outside_prefix(prefix: str, installdir: str) -> bool:
-    """True when installdir is not prefix and not inside it."""
+    """True when installdir is not prefix and not inside it.
+
+    An empty prefix or install path leaves the check off. A path that cannot
+    be resolved is outside. Symlinks are resolved before the comparison.
+    """
     if not prefix or not installdir:
         return False
-    prefix = os.path.normpath(prefix)
-    installdir = os.path.normpath(installdir)
+    try:
+        prefix = os.path.realpath(prefix)
+        installdir = os.path.realpath(installdir)
+    except (OSError, RuntimeError):
+        return True
     if prefix == installdir:
         return False
     try:

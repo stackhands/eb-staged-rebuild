@@ -2,11 +2,14 @@
 //! /proc in the order inuse.py finds it: the mounts of this mount
 //! namespace, then each process by pid, with the mounts of its namespace
 //! when no earlier process shared them, its executable, working directory,
-//! root directory, open files and mapped files. The scan normally reads
-//! links and text in /proc, and it stats each tree once. When readlink
-//! returns ENAMETOOLONG, it opens that link with O_PATH and calls fstat.
-//! A directory is walked through parent directories opened with O_PATH.
-//! A file is found by listing directories inside the tree. No found file
+//! root directory, open files and mapped files. The scan reads links and
+//! text in /proc and stats each tree once. Every cwd, executable, root and
+//! open file is also fstat'd, and a mapped file contributes its device and
+//! inode, so a bind mount or hard link is still in use when the path text
+//! is not. ENAMETOOLONG opens the link with O_PATH. A directory is walked
+//! through parent directories opened with O_PATH. A file is found by listing
+//! directories inside the tree. A read that fails, other than a process or
+//! path that is gone, keeps the tree. No found file
 //! is opened for reading or writing. statx on a listed name passes
 //! AT_SYMLINK_NOFOLLOW and AT_NO_AUTOMOUNT, so that stat follows no link
 //! and triggers no automount.
@@ -73,10 +76,18 @@ pub fn mounts(a: Allocator, table: []const u8) []const Mount {
     return found.items;
 }
 
+const deleted_suffix = " (deleted)";
+
+fn stripDeleted(path: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, path, deleted_suffix)) return path[0 .. path.len - deleted_suffix.len];
+    return path;
+}
+
 fn within(path: []const u8, top: []const u8) bool {
-    if (std.mem.eql(u8, path, top)) return true;
+    const p = stripDeleted(path);
+    if (std.mem.eql(u8, p, top)) return true;
     const t = std.mem.trimEnd(u8, top, "/");
-    return path.len > t.len and std.mem.startsWith(u8, path, t) and path[t.len] == '/';
+    return p.len > t.len and std.mem.startsWith(u8, p, t) and p[t.len] == '/';
 }
 
 /// The device of the mount that holds `tree`, and the tree's path on that
@@ -92,29 +103,50 @@ pub fn source(a: Allocator, tree: []const u8, table: []const Mount) ?Source {
     return .{ .device = h.device, .path = if (path.len == 0) "/" else path };
 }
 
-fn readFile(a: Allocator, path: []const u8) ?[]const u8 {
-    const fd = fsx.openReadOnlyNoAtime(fsx.cwd, path, true) catch return null;
+const Read = struct {
+    text: ?[]const u8 = null,
+    missing: bool = false,
+    failed: bool = false,
+};
+
+fn readFile(a: Allocator, path: []const u8) Read {
+    const fd = fsx.openReadOnlyNoAtime(fsx.cwd, path, true) catch |err| {
+        oomIf(err);
+        return .{ .missing = unseen(err), .failed = !unseen(err) };
+    };
     defer sys.close(fd);
     defer fsx.adviseDontNeed(fd);
-    return fsx.readAll(a, fd, 1 << 30) catch null;
+    const text = fsx.readAll(a, fd, 1 << 30) catch |err| {
+        oomIf(err);
+        return .{ .missing = unseen(err), .failed = !unseen(err) };
+    };
+    return .{ .text = text };
 }
 
 const Linked = struct { path: []const u8, filled: bool };
 
-fn readlink(a: Allocator, path: []const u8, limit: usize) error{NameTooLong}!?Linked {
+const LinkRead = struct {
+    got: ?Linked = null,
+    missing: bool = false,
+    too_long: bool = false,
+    failed: bool = false,
+};
+
+fn readlink(a: Allocator, path: []const u8, limit: usize) LinkRead {
     var zb: [sys.path_max:0]u8 = undefined;
     var storage: [sys.path_max]u8 = undefined;
     const buf = storage[0..@min(limit, storage.len)];
-    const z = sys.z(&zb, path) catch return null;
-    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, buf.ptr, buf.len }) catch |err| switch (err) {
-        error.NameTooLong => return error.NameTooLong,
-        else => return null,
+    const z = sys.z(&zb, path) catch return .{ .failed = true };
+    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, buf.ptr, buf.len }) catch |err| {
+        if (err == error.NameTooLong) return .{ .too_long = true };
+        oomIf(err);
+        return .{ .missing = unseen(err), .failed = !unseen(err) };
     };
     // A full buffer is a truncated path. The bytes are a prefix of the
     // target, so a tree check can still match them. The kernel returns
     // NameTooLong, and no bytes, when the path or the path plus
     // " (deleted)" does not fit in one page.
-    return .{ .path = a.dupe(u8, buf[0..n]) catch oom(), .filled = n == buf.len };
+    return .{ .got = .{ .path = a.dupe(u8, buf[0..n]) catch oom(), .filled = n == buf.len } };
 }
 
 const Id = struct { dev: u64, ino: u64 };
@@ -131,6 +163,31 @@ fn overlongErrno() ?linux.E {
 
 fn missing(err: sys.Error) bool {
     return err == error.NotFound or err == error.NoProcess;
+}
+
+fn gone(err: anyerror) bool {
+    return err == error.NotFound or err == error.NoProcess;
+}
+
+/// A process or path this scan cannot see. EACCES is another user's
+/// /proc entry, EINVAL is a kernel thread with no mount namespace. Neither
+/// is a use of the tree. ENAMETOOLONG is not this: the caller handles it.
+fn unseen(err: anyerror) bool {
+    return gone(err) or err == error.AccessDenied or err == error.InvalidArgument;
+}
+
+fn oomIf(err: anyerror) void {
+    if (err == error.OutOfMemory) oom();
+}
+
+const Ident = struct { id: ?Id = null, failed: bool = false };
+
+fn identify(path: []const u8) Ident {
+    const st = fsx.statAt(fsx.cwd, path, true) catch |err| {
+        oomIf(err);
+        return .{ .failed = !gone(err) };
+    };
+    return .{ .id = .{ .dev = st.dev, .ino = st.ino } };
 }
 
 fn linkDevice(link: []const u8) sys.Error!u64 {
@@ -185,7 +242,8 @@ fn insideDir(id: Id, dir_fd: linux.fd_t) sys.Error!bool {
 /// listing `root`. The listing is a readable descriptor: getdents rejects
 /// O_PATH. Symbolic links are not followed. With `AT_NO_AUTOMOUNT`, statx
 /// on an automount point returns the autofs node and triggers no mount.
-/// A directory on another device is not entered. A malformed record is an error.
+/// A directory on another device is not entered. File identity is the
+/// statx inode, not d_ino. A malformed record is an error.
 fn holding(root: []const u8, dev: u64, ino: u64) sys.Error!?linux.fd_t {
     const start = try sys.openat(fsx.cwd, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
     return holdingAt(start, dev, ino, 0);
@@ -246,6 +304,8 @@ fn resetDirentFault() void {
 const HeldStat = struct {
     dev: u64,
     ino: u64,
+    nlink: u32 = 0,
+    nlink_known: bool = false,
     mnt_id: u64 = 0,
     mount_root: bool = false,
     directory: bool,
@@ -266,7 +326,7 @@ fn statNoAutomount(dir: linux.fd_t, name: []const u8) sys.Error!HeldStat {
 
 fn fstatHeld(fd: linux.fd_t) sys.Error!HeldStat {
     var x: linux.Statx = undefined;
-    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH | linux.AT.STATX_DONT_SYNC, linux.STATX{ .TYPE = true, .INO = true, .MNT_ID = true }, &x });
+    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH | linux.AT.STATX_DONT_SYNC, linux.STATX{ .TYPE = true, .INO = true, .NLINK = true, .MNT_ID = true }, &x });
     return heldStat(x);
 }
 
@@ -278,6 +338,8 @@ fn heldStat(x: linux.Statx) sys.Error!HeldStat {
     return .{
         .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
         .ino = x.ino,
+        .nlink = if (x.mask.NLINK) x.nlink else 0,
+        .nlink_known = x.mask.NLINK,
         .mnt_id = if (x.mask.MNT_ID) x.mnt_id else 0,
         .mount_root = x.attributes_mask.MOUNT_ROOT and x.attributes.MOUNT_ROOT,
         .directory = mode & fsx.S.IFMT == fsx.S.IFDIR,
@@ -286,10 +348,11 @@ fn heldStat(x: linux.Statx) sys.Error!HeldStat {
 }
 
 fn sameMountHeld(st: HeldStat, dev: u64, root_mnt_id: u64) bool {
-    if (st.dev != dev) return false;
-    if (st.mount_root) return false;
-    if (root_mnt_id != 0 and st.mnt_id != 0 and st.mnt_id != root_mnt_id) return false;
-    return true;
+    // Same device is enough. A bind of this device mounted inside the tree
+    // still holds the inode. The depth cap returns NameTooLong, which keeps
+    // the tree, so a cycle cannot walk forever.
+    _ = root_mnt_id;
+    return st.dev == dev;
 }
 
 /// One open directory in the iterative listing. The buffer is this level's
@@ -362,26 +425,17 @@ fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux
         levels.items[index].off = rec.next;
         const name = rec.name;
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (rec.ino == ino) {
-            if (statNoAutomount(dir_fd, name)) |st| {
-                if (st.dev == dev and st.ino == ino and !st.directory) {
-                    const top = levels.pop() orelse unreachable;
-                    walk_allocator.free(top.buf);
-                    releaseLevels(&levels);
-                    return top.dir;
-                }
-            } else |err| if (!missing(err)) {
-                releaseLevels(&levels);
-                return err;
-            }
-        }
-        const kind = rec.type;
-        if (kind != linux.DT.DIR and kind != linux.DT.UNKNOWN) continue;
         const st = statNoAutomount(dir_fd, name) catch |err| {
             if (missing(err)) continue;
             releaseLevels(&levels);
             return err;
         };
+        if (st.dev == dev and st.ino == ino and !st.directory) {
+            const top = levels.pop() orelse unreachable;
+            walk_allocator.free(top.buf);
+            releaseLevels(&levels);
+            return top.dir;
+        }
         if (!st.directory or st.link or !sameMountHeld(st, dev, root_mnt_id)) continue;
         const child = sys.openat(dir_fd, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
             if (missing(err)) continue;
@@ -413,11 +467,11 @@ fn holdingAt(dir: linux.fd_t, dev: u64, ino: u64, depth: usize) sys.Error!?linux
 /// is the tree `id` names.
 fn inside(id: Id, root: []const u8, link: []const u8) sys.Error!bool {
     const fd = try sys.openat(fsx.cwd, link, .{ .PATH = true }, 0);
-    const st = fsx.fstat(fd) catch |err| {
+    const st = fstatHeld(fd) catch |err| {
         sys.close(fd);
         return err;
     };
-    if (st.isDir()) return insideDir(id, fd);
+    if (st.directory) return insideDir(id, fd);
     if (sys.openat(fd, "..", .{ .PATH = true, .DIRECTORY = true }, 0)) |parent| {
         sys.close(fd);
         return insideDir(id, parent);
@@ -427,29 +481,48 @@ fn inside(id: Id, root: []const u8, link: []const u8) sys.Error!bool {
     }
     const dev = st.dev;
     const ino = st.ino;
+    const unlinked = st.nlink_known and st.nlink == 0;
     sys.close(fd);
     if (dev != id.dev) return false;
-    const parent = (try holding(root, dev, ino)) orelse return false;
+    const parent = (try holding(root, dev, ino)) orelse {
+        if (unlinked) return error.Unexpected;
+        return false;
+    };
     return insideDir(id, parent);
 }
 
 /// The numeric names in `directory`, ascending.
-fn numbers(a: Allocator, directory: []const u8) []const u64 {
-    const fd = pathwalk.openDir(directory, true) catch return &.{};
+const Listing = struct {
+    values: []const u64 = &.{},
+    missing: bool = false,
+    failed: bool = false,
+};
+
+fn numbers(a: Allocator, directory: []const u8) Listing {
+    const fd = pathwalk.openDir(directory, true) catch |err| {
+        oomIf(err);
+        return .{ .missing = unseen(err), .failed = !unseen(err) };
+    };
     defer sys.close(fd);
     var found: std.ArrayList(u64) = .empty;
     var dir_buf: [64 * 1024]u8 align(8) = undefined;
     var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
     defer it.deinit(a);
-    while (it.next() catch return &.{}) |e| {
-        const digits = for (e.name) |ch| {
+    while (true) {
+        const nxt = it.next() catch |err| {
+            oomIf(err);
+            std.mem.sort(u64, found.items, {}, std.sort.asc(u64));
+            return .{ .values = found.items, .missing = unseen(err), .failed = !unseen(err) };
+        };
+        const ent = nxt orelse break;
+        const digits = for (ent.name) |ch| {
             if (!std.ascii.isDigit(ch)) break false;
-        } else e.name.len > 0;
+        } else ent.name.len > 0;
         if (!digits) continue;
-        found.append(a, std.fmt.parseInt(u64, e.name, 10) catch continue) catch oom();
+        found.append(a, std.fmt.parseInt(u64, ent.name, 10) catch continue) catch oom();
     }
     std.mem.sort(u64, found.items, {}, std.sort.asc(u64));
-    return found.items;
+    return .{ .values = found.items };
 }
 
 /// The pathname of a /proc/PID/maps line: what follows its first five
@@ -465,12 +538,166 @@ fn mapped(line: []const u8) ?[]const u8 {
     return if (i == line.len) null else line[i..];
 }
 
+fn parseMapDev(token: []const u8) ?u64 {
+    const colon = std.mem.findScalar(u8, token, ':') orelse return null;
+    if (colon == 0 or colon + 1 >= token.len) return null;
+    const major = std.fmt.parseInt(u32, token[0..colon], 16) catch return null;
+    const minor = std.fmt.parseInt(u32, token[colon + 1 ..], 16) catch return null;
+    // Same packing as heldStat, not mountinfo's decimal "8:1" text.
+    return (@as(u64, major) << 32) | minor;
+}
+
+fn mapDevIno(line: []const u8) ?Id {
+    var i: usize = 0;
+    var dev: ?u64 = null;
+    var ino: ?u64 = null;
+    var n: usize = 0;
+    while (n < 5) : (n += 1) {
+        while (i < line.len and std.ascii.isWhitespace(line[i])) i += 1;
+        if (i == line.len) return null;
+        const start = i;
+        while (i < line.len and !std.ascii.isWhitespace(line[i])) i += 1;
+        const field = line[start..i];
+        if (n == 3) dev = parseMapDev(field);
+        if (n == 4) ino = std.fmt.parseInt(u64, field, 10) catch null;
+    }
+    return .{ .dev = dev orelse return null, .ino = ino orelse return null };
+}
+
+fn markAll(found: []?[]const u8, a: Allocator, text: []const u8) void {
+    for (found) |*slot| {
+        if (slot.* == null) slot.* = a.dupe(u8, text) catch oom();
+    }
+}
+
+/// Inodes reachable by walking `root` without crossing a mount. A bind alias
+/// or hard link of a file that lives in the tree has one of these inodes.
+/// Bind mounts inside the tree are not entered here; `holding` does that
+/// when the path bytes never arrived.
+fn indexTree(map: *std.AutoHashMapUnmanaged(u64, void), a: Allocator, root: []const u8, dev: u64) sys.Error!void {
+    const start = try sys.openat(fsx.cwd, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    const root_st = fstatHeld(start) catch |err| {
+        sys.close(start);
+        return err;
+    };
+    if (root_st.dev != dev) {
+        sys.close(start);
+        return error.Unexpected;
+    }
+    map.put(a, root_st.ino, {}) catch oom();
+    const root_mnt_id = root_st.mnt_id;
+    var levels: std.ArrayList(WalkLevel) = .empty;
+    defer levels.deinit(walk_allocator);
+    pushLevel(&levels, start);
+    while (levels.items.len != 0) {
+        const index = levels.items.len - 1;
+        if (levels.items[index].off == levels.items[index].filled) {
+            const n = sys.call(linux.getdents64, .{ levels.items[index].dir, levels.items[index].buf.ptr, @as(c_uint, @intCast(levels.items[index].buf.len)) }) catch |err| {
+                releaseLevels(&levels);
+                return err;
+            };
+            if (n == 0) {
+                sys.close(levels.items[index].dir);
+                walk_allocator.free(levels.items[index].buf);
+                _ = levels.pop();
+                continue;
+            }
+            levels.items[index].filled = n;
+            levels.items[index].off = 0;
+        }
+        const dir_fd = levels.items[index].dir;
+        const rec = direntAt(levels.items[index].buf, levels.items[index].off, levels.items[index].filled) catch |err| {
+            releaseLevels(&levels);
+            return err;
+        };
+        levels.items[index].off = rec.next;
+        const name = rec.name;
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const st = statNoAutomount(dir_fd, name) catch |err| {
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (st.dev == dev and !st.mount_root) map.put(a, st.ino, {}) catch oom();
+        if (st.mount_root or st.dev != dev or !st.directory or st.link) continue;
+        if (root_mnt_id != 0 and st.mnt_id != 0 and st.mnt_id != root_mnt_id) continue;
+        if (levels.items.len >= sys.path_max) {
+            releaseLevels(&levels);
+            return error.NameTooLong;
+        }
+        const child = sys.openat(dir_fd, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| {
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        const child_st = fstatHeld(child) catch |err| {
+            sys.close(child);
+            if (missing(err)) continue;
+            releaseLevels(&levels);
+            return err;
+        };
+        if (child_st.dev != dev or child_st.mount_root or (root_mnt_id != 0 and child_st.mnt_id != 0 and child_st.mnt_id != root_mnt_id)) {
+            sys.close(child);
+            continue;
+        }
+        pushLevel(&levels, child);
+    }
+}
+
+const InodeIndex = struct {
+    a: Allocator,
+    roots: []const []const u8,
+    ids: []const ?Id,
+    inos: []std.AutoHashMapUnmanaged(u64, void),
+    indexed: []bool,
+    failed: []bool,
+
+    fn init(a: Allocator, roots: []const []const u8, ids: []const ?Id) InodeIndex {
+        const inos = a.alloc(std.AutoHashMapUnmanaged(u64, void), roots.len) catch oom();
+        for (inos) |*m| m.* = .empty;
+        const indexed = a.alloc(bool, roots.len) catch oom();
+        @memset(indexed, false);
+        const failed = a.alloc(bool, roots.len) catch oom();
+        @memset(failed, false);
+        return .{ .a = a, .roots = roots, .ids = ids, .inos = inos, .indexed = indexed, .failed = failed };
+    }
+
+    fn deinit(ix: *InodeIndex) void {
+        for (ix.inos) |*m| m.deinit(ix.a);
+    }
+
+    fn holds(ix: *InodeIndex, i: usize, dev: u64, ino: u64) sys.Error!bool {
+        const id = ix.ids[i] orelse return false;
+        if (dev != id.dev or ino == 0) return false;
+        if (ino == id.ino) return true;
+        if (ix.failed[i]) return error.Unexpected;
+        if (!ix.indexed[i]) {
+            ix.indexed[i] = true;
+            indexTree(&ix.inos[i], ix.a, ix.roots[i], id.dev) catch |err| {
+                // The partial map still names every inode the walk saw.
+                // NameTooLong is the depth cap, not a failure of this
+                // inode: an unseen inode is not held. Marking it would
+                // report every other file on the device. A path that does
+                // not fit in one page is decided by `onTooLong`.
+                if (err != error.NameTooLong) {
+                    ix.failed[i] = true;
+                    return error.Unexpected;
+                }
+            };
+        }
+        if (ix.failed[i]) return error.Unexpected;
+        return ix.inos[i].contains(ino);
+    }
+};
+
 const Scan = struct {
     a: Allocator,
     found: []?[]const u8,
     real: []const []const u8,
     held: []const ?Source,
     ids: []const ?Id,
+    mounts: []const Mount = &.{},
+    ix: ?*InodeIndex = null,
 
     fn note(s: *Scan, i: usize, comptime f: []const u8, args: anytype) void {
         if (s.found[i] == null) s.found[i] = s.a.print(f, args) catch oom();
@@ -489,6 +716,53 @@ const Scan = struct {
     fn uses(s: *Scan, pid: u64, path: ?[]const u8, what: []const u8) void {
         const p = path orelse return;
         for (s.real, 0..) |r, i| if (within(p, r)) s.note(i, "pid {d} {s}", .{ pid, what });
+    }
+
+    fn noteAlias(s: *Scan, ally: Allocator, pid: u64, path: []const u8, what: []const u8) void {
+        const src = source(ally, stripDeleted(path), s.mounts) orelse return;
+        for (s.held, 0..) |maybe, i| {
+            if (s.found[i] != null) continue;
+            const h = maybe orelse continue;
+            if (std.mem.eql(u8, src.device, h.device) and within(src.path, h.path))
+                s.note(i, "pid {d} {s}", .{ pid, what });
+        }
+    }
+
+    fn noteDevIno(s: *Scan, pid: u64, dev: u64, ino: u64, what: []const u8) void {
+        const ix = s.ix orelse return;
+        for (s.ids, 0..) |_, i| {
+            if (s.found[i] != null) continue;
+            if (ix.holds(i, dev, ino)) |yes| {
+                if (yes) s.note(i, "pid {d} {s}", .{ pid, what });
+            } else |_| s.note(i, "pid {d} {s}", .{ pid, what });
+        }
+    }
+
+    fn noteOpen(s: *Scan, pid: u64, link: []const u8, what: []const u8) void {
+        if (s.done()) return;
+        const fd = sys.openat(fsx.cwd, link, .{ .PATH = true }, 0) catch |err| {
+            oomIf(err);
+            if (!gone(err)) s.noteAll(pid, what);
+            return;
+        };
+        const st = fstatHeld(fd) catch |err| {
+            sys.close(fd);
+            oomIf(err);
+            if (!gone(err)) s.noteAll(pid, what);
+            return;
+        };
+        sys.close(fd);
+        s.noteDevIno(pid, st.dev, st.ino, what);
+    }
+
+    fn noteMap(s: *Scan, ally: Allocator, pid: u64, line: []const u8) void {
+        if (mapped(line)) |raw| {
+            const path = unescape(ally, raw);
+            s.uses(pid, path, "maps a file in it");
+            s.noteAlias(ally, pid, path, "maps a file in it");
+        }
+        const id = mapDevIno(line) orelse return;
+        s.noteDevIno(pid, id.dev, id.ino, "maps a file in it");
     }
 
     fn noteAll(s: *Scan, pid: u64, what: []const u8) void {
@@ -534,15 +808,23 @@ const Scan = struct {
     }
 
     fn linkUses(s: *Scan, t: Allocator, pid: u64, link: []const u8, what: []const u8, limit: usize) void {
-        if (readlink(t, link, limit)) |got| {
-            // A filled buffer is a prefix. The inode walk runs only for a
-            // real ENAMETOOLONG, which returns no bytes. A null link is a
-            // read that failed for some other reason.
-            if (got) |link_path| {
-                if (link_path.filled) s.onFilled(pid, link_path.path, what) else s.uses(pid, link_path.path, what);
+        const got = readlink(t, link, limit);
+        if (got.too_long) {
+            s.onTooLong(pid, link, what);
+            return;
+        }
+        if (got.failed) {
+            s.noteAll(pid, what);
+            return;
+        }
+        if (got.got) |link_path| {
+            if (link_path.filled) s.onFilled(pid, link_path.path, what) else {
+                s.uses(pid, link_path.path, what);
+                s.noteAlias(t, pid, link_path.path, what);
             }
-        } else |err| switch (err) {
-            error.NameTooLong => s.onTooLong(pid, link, what),
+            // A test seam stands in for the overlong check. The inode walk
+            // must not mark the tree after that check decided it was gone.
+            if (overlongErrno() == null) s.noteOpen(pid, link, what);
         }
     }
 };
@@ -559,17 +841,34 @@ fn usersLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit
     @memset(found, null);
     if (trees.len == 0) return found;
     const real = a.alloc([]const u8, trees.len) catch oom();
-    for (trees, real) |t, *r| {
+    for (trees, real, 0..) |t, *r, i| {
         var rb: [sys.path_max]u8 = undefined;
-        r.* = if (fsx.realpath(fsx.cwd, t, &rb)) |p| a.dupe(u8, p) catch oom() else |_| t;
+        if (fsx.realpath(fsx.cwd, t, &rb)) |p| {
+            r.* = a.dupe(u8, p) catch oom();
+        } else |err| {
+            oomIf(err);
+            r.* = t;
+            if (!gone(err)) found[i] = a.dupe(u8, "could not resolve tree") catch oom();
+        }
     }
-    const own = readFile(a, "/proc/self/mountinfo") orelse "";
+    const own_read = readFile(a, "/proc/self/mountinfo");
+    if (own_read.text == null) {
+        markAll(found, a, "could not read mountinfo");
+        return found;
+    }
+    const own = own_read.text.?;
     const table = mounts(a, own);
     const held = a.alloc(?Source, trees.len) catch oom();
     for (real, held) |r, *h| h.* = source(a, r, table);
     const ids = a.alloc(?Id, trees.len) catch oom();
-    for (real, ids) |r, *id| id.* = identity(r);
-    var scan: Scan = .{ .a = a, .found = found, .real = real, .held = held, .ids = ids };
+    for (real, ids, 0..) |r, *id, i| {
+        const got = identify(r);
+        id.* = got.id;
+        if (got.failed and found[i] == null) found[i] = a.dupe(u8, "could not stat tree") catch oom();
+    }
+    var ix = InodeIndex.init(a, real, ids);
+    defer ix.deinit();
+    var scan: Scan = .{ .a = a, .found = found, .real = real, .held = held, .ids = ids, .mounts = table, .ix = &ix };
     for (table) |m| for (real, 0..) |r, i| {
         if (within(m.point, r)) {
             scan.note(i, "{s} is a mount point", .{m.point});
@@ -581,12 +880,16 @@ fn usersLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit
     seen.put(a, own, {}) catch oom();
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
-    for (numbers(a, "/proc")) |pid| {
+    const listed = numbers(a, "/proc");
+    for (listed.values) |pid| {
         if (scan.done()) break;
         _ = arena.reset(.retain_capacity);
         const t = arena.allocator();
         const base = t.print("/proc/{d}/", .{pid}) catch oom();
-        if (readFile(t, std.mem.concat(t, u8, &.{ base, "mountinfo" }) catch oom())) |other| {
+        const other_read = readFile(t, std.mem.concat(t, u8, &.{ base, "mountinfo" }) catch oom());
+        if (other_read.failed) {
+            scan.noteAll(pid, "could not read mountinfo");
+        } else if (other_read.text) |other| {
             if (!seen.contains(other)) {
                 seen.put(a, a.dupe(u8, other) catch oom(), {}) catch oom();
                 for (mounts(t, other)) |m| for (0..trees.len) |i| {
@@ -596,12 +899,20 @@ fn usersLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, limit
         }
         for (links) |l| scan.linkUses(t, pid, std.mem.concat(t, u8, &.{ base, l.name }) catch oom(), l.what, limit);
         const fds = std.mem.concat(t, u8, &.{ base, "fd" }) catch oom();
-        for (numbers(t, fds)) |fd| {
+        const fd_list = numbers(t, fds);
+        for (fd_list.values) |fd| {
             scan.linkUses(t, pid, t.print("{s}/{d}", .{ fds, fd }) catch oom(), "has a file open in it", limit);
         }
-        var lines = std.mem.splitScalar(u8, readFile(t, std.mem.concat(t, u8, &.{ base, "maps" }) catch oom()) orelse "", '\n');
-        while (lines.next()) |line| scan.uses(pid, mapped(line), "maps a file in it");
+        if (fd_list.failed) scan.noteAll(pid, "has a file open in it");
+        const maps_read = readFile(t, std.mem.concat(t, u8, &.{ base, "maps" }) catch oom());
+        if (maps_read.failed) {
+            scan.noteAll(pid, "maps a file in it");
+        } else if (maps_read.text) |text| {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| scan.noteMap(t, pid, line);
+        }
     }
+    if (listed.failed or listed.missing) markAll(found, a, "could not list /proc");
     return found;
 }
 
@@ -769,20 +1080,79 @@ fn underAny(trees: []const []const u8, held: Held) bool {
 const Collect = struct {
     a: Allocator,
     trees: []const []const u8,
+    mounts: []const Mount = &.{},
+    ix: ?*InodeIndex = null,
     held: std.ArrayList(Held) = .empty,
     readable: bool = true,
 
-    fn add(c: *Collect, path: []const u8, what: []const u8, truncated: bool) void {
-        const h: Held = .{ .path = path, .what = what, .truncated = truncated };
-        if (!underAny(c.trees, h)) return;
+    fn holdsTree(c: *const Collect, tree: []const u8) bool {
+        for (c.held.items) |h| if (under(h, tree)) return true;
+        return false;
+    }
+
+    fn store(c: *Collect, path: []const u8, what: []const u8, truncated: bool) void {
         for (c.held.items) |x| if (std.mem.eql(u8, x.path, path) and x.truncated == truncated) return;
         c.held.append(c.a, .{ .path = c.a.dupe(u8, path) catch oom(), .what = what, .truncated = truncated }) catch oom();
     }
 
+    fn add(c: *Collect, path: []const u8, what: []const u8, truncated: bool) void {
+        const h: Held = .{ .path = path, .what = what, .truncated = truncated };
+        if (!underAny(c.trees, h)) return;
+        c.store(path, what, truncated);
+    }
+
+    fn addAlias(c: *Collect, ally: Allocator, raw: []const u8, what: []const u8) void {
+        const src = source(ally, stripDeleted(raw), c.mounts) orelse return;
+        for (c.trees) |tree| {
+            if (c.holdsTree(tree)) continue;
+            const held = source(ally, tree, c.mounts) orelse continue;
+            if (!std.mem.eql(u8, src.device, held.device) or !within(src.path, held.path)) continue;
+            if (under(.{ .path = src.path, .what = what, .truncated = false }, tree)) c.store(src.path, what, false) else c.store(tree, what, false);
+        }
+    }
+
+    fn addDevIno(c: *Collect, dev: u64, ino: u64, what: []const u8) void {
+        const ix = c.ix orelse return;
+        for (c.trees, 0..) |tree, i| {
+            if (c.holdsTree(tree)) continue;
+            if (ix.holds(i, dev, ino)) |yes| {
+                if (yes) c.store(tree, what, false);
+            } else |_| c.readable = false;
+        }
+    }
+
+    fn addOpen(c: *Collect, proc_link: []const u8, what: []const u8) void {
+        const fd = sys.openat(fsx.cwd, proc_link, .{ .PATH = true }, 0) catch |err| {
+            oomIf(err);
+            if (!gone(err)) c.readable = false;
+            return;
+        };
+        const st = fstatHeld(fd) catch |err| {
+            sys.close(fd);
+            oomIf(err);
+            if (!gone(err)) c.readable = false;
+            return;
+        };
+        sys.close(fd);
+        c.addDevIno(st.dev, st.ino, what);
+    }
+
     fn link(c: *Collect, t: Allocator, path: []const u8, what: []const u8, limit: usize) void {
-        if (readlink(t, path, limit)) |got| {
-            if (got) |l| c.add(l.path, what, l.filled);
-        } else |_| c.readable = false;
+        const got = readlink(t, path, limit);
+        if (got.too_long) {
+            c.readable = false;
+            c.addOpen(path, what);
+            return;
+        }
+        if (got.failed) {
+            c.readable = false;
+            return;
+        }
+        if (got.got) |l| {
+            c.add(l.path, what, l.filled);
+            if (!l.filled) c.addAlias(t, l.path, what);
+            c.addOpen(path, what);
+        }
     }
 };
 
@@ -802,7 +1172,19 @@ fn readProcsLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, l
         .ok => |text| bootTime(text) orelse 0,
         else => 0,
     };
-    for (numbers(a, "/proc")) |pid| {
+    const own_read = readFile(a, "/proc/self/mountinfo");
+    const table: []const Mount = if (own_read.text) |text| mounts(a, text) else &.{};
+    const ids = a.alloc(?Id, trees.len) catch oom();
+    var stat_failed = false;
+    for (trees, ids) |tree, *slot| {
+        const got = identify(tree);
+        slot.* = got.id;
+        if (got.failed) stat_failed = true;
+    }
+    var ix = InodeIndex.init(a, trees, ids);
+    defer ix.deinit();
+    const listed = numbers(a, "/proc");
+    for (listed.values) |pid| {
         _ = arena.reset(.retain_capacity);
         const t = arena.allocator();
         const base = t.print("/proc/{d}/", .{pid}) catch oom();
@@ -817,20 +1199,29 @@ fn readProcsLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, l
             else => continue,
         };
         const status = parseStatus(status_text) orelse continue;
-        var c: Collect = .{ .a = a, .trees = trees };
+        var c: Collect = .{ .a = a, .trees = trees, .mounts = table, .ix = &ix };
         const maps = fetch(t, std.mem.concat(t, u8, &.{ base, "maps" }) catch oom());
         switch (maps) {
             .gone => continue,
             .denied, .failed => c.readable = false,
             .ok => |text| {
                 var lines = std.mem.splitScalar(u8, text, '\n');
-                while (lines.next()) |line| if (mapped(line)) |path| c.add(path, "mapped file", false);
+                while (lines.next()) |line| {
+                    if (mapped(line)) |raw| {
+                        const path = unescape(t, raw);
+                        c.add(path, "mapped file", false);
+                        c.addAlias(t, path, "mapped file");
+                    }
+                    if (mapDevIno(line)) |id| c.addDevIno(id.dev, id.ino, "mapped file");
+                }
             },
         }
         if (c.readable) {
             for (links) |l| c.link(t, std.mem.concat(t, u8, &.{ base, l.name }) catch oom(), l.label, limit);
             const fds = std.mem.concat(t, u8, &.{ base, "fd" }) catch oom();
-            for (numbers(t, fds)) |fd| c.link(t, t.print("{s}/{d}", .{ fds, fd }) catch oom(), "open file", limit);
+            const fd_list = numbers(t, fds);
+            for (fd_list.values) |fd| c.link(t, t.print("{s}/{d}", .{ fds, fd }) catch oom(), "open file", limit);
+            if (fd_list.failed) c.readable = false;
         }
         out.append(a, .{
             .pid = pid,
@@ -841,6 +1232,16 @@ fn readProcsLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, l
             .readable = c.readable,
         }) catch oom();
     }
+    if (listed.failed or listed.missing or stat_failed) {
+        out.append(a, .{
+            .pid = 0,
+            .uid = 0,
+            .comm = "",
+            .start = 0,
+            .held = &.{},
+            .readable = false,
+        }) catch oom();
+    }
     return out.items;
 }
 
@@ -849,8 +1250,20 @@ fn readProcsLimit(a: Allocator, scratch: Allocator, trees: []const []const u8, l
 /// path, as `users` does; one that no longer exists is looked up as given.
 pub fn holders(a: Allocator, scratch: Allocator, trees: []const []const u8) Classified {
     const real = a.alloc([]const u8, trees.len) catch oom();
-    for (trees, real) |t, *r| r.* = realTree(a, t);
-    return classify(a, real, readProcs(a, scratch, real));
+    var unresolved: usize = 0;
+    for (trees, real) |t, *r| {
+        var rb: [sys.path_max]u8 = undefined;
+        if (fsx.realpath(fsx.cwd, t, &rb)) |p| {
+            r.* = a.dupe(u8, p) catch oom();
+        } else |err| {
+            oomIf(err);
+            r.* = t;
+            if (!gone(err)) unresolved += 1;
+        }
+    }
+    var out = classify(a, real, readProcs(a, scratch, real));
+    out.unreadable += unresolved;
+    return out;
 }
 
 /// The real path of `tree`, or `tree` as given when it no longer resolves.

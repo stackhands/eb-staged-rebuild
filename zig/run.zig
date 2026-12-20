@@ -237,11 +237,40 @@ fn hit(r: *R, faults: atomic.Faults, step: []const u8) E!void {
     if (faults.fails(step)) return r.osFail("[Errno 5] injected failure at {s}", .{step});
 }
 
+/// Resolve symlinks strictly above a recorded root (`software`, `modules`, or
+/// `state_root`), leaving components inside that root verbatim so `O_NOFOLLOW`
+/// checks still refuse every interior symlink.
+fn resolveRecordedPrefix(r: *R, path: []const u8) []const u8 {
+    const roots = [_][]const u8{
+        r.spec.modules,
+        r.str("modules"),
+        r.spec.software,
+        r.str("software"),
+        r.spec.state_root,
+        r.str("state_root"),
+    };
+    var best: []const u8 = "";
+    for (roots) |raw| {
+        const root = std.mem.trimEnd(u8, raw, "/");
+        if (root.len == 0 or root.len <= best.len) continue;
+        if (std.mem.eql(u8, path, root) or (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/'))
+            best = root;
+    }
+    if (best.len == 0 or !std.mem.eql(u8, kind(best), "dir")) return path;
+    var buf: [sys.path_max]u8 = undefined;
+    const real = fsx.realpath(fsx.cwd, best, &buf) catch return path;
+    const suffix = path[best.len..];
+    if (suffix.len == 0) return r.a.dupe(u8, real) catch path;
+    return std.fmt.allocPrint(r.a, "{s}{s}", .{ real, suffix }) catch path;
+}
+
 fn write(r: *R, path: []const u8, data: []const u8, step: []const u8, metadata_from: ?[]const u8, faults: atomic.Faults) E!void {
     var why: atomic.Why = .{};
+    const target = resolveRecordedPrefix(r, path);
+    const meta = if (metadata_from) |mf| resolveRecordedPrefix(r, mf) else null;
     // atomic_write raises Refused for what it refuses and OSError for what
     // the system refused; a failure a test injected carries OSError's text.
-    atomic.atomicWrite(r.a, path, data, .{ .faults = faults, .step = step, .metadata_from = metadata_from }, &why) catch |err| {
+    atomic.atomicWrite(r.a, target, data, .{ .faults = faults, .step = step, .metadata_from = meta }, &why) catch |err| {
         if (err == error.Refused and !std.mem.startsWith(u8, why.msg, "[Errno ")) return r.refuse("{s}", .{why.msg});
         return r.osFail("{s}", .{if (err == error.Refused) why.msg else main_mod.osError(r.a, err, path)});
     };
@@ -266,7 +295,7 @@ fn joinCmd(a: Allocator, cmd: []const []const u8) []const u8 {
 }
 
 fn pyList(a: Allocator, items: []const []const u8) Py {
-    const out = a.alloc(Py, items.len) catch return .{ .list = &.{} };
+    const out = a.alloc(Py, items.len) catch oom();
     for (items, 0..) |x, i| out[i] = Py.s(x);
     return .{ .list = out };
 }
@@ -305,8 +334,19 @@ fn childEnv(r: *R, env: probe.Env, software: []const u8, modules: []const u8, li
 /// the console width and, once FORCE_COLOR is set and not empty, colours it
 /// through a pipe too; basic output, which EasyBuild reads since 4.5.0, has
 /// neither, and --output-style among the eb arguments still wins.
-fn dryRunEnv(r: *R) E!common.proc.Envp {
-    var b = try childEnvBuilder(r, r.env, r.spec.software, r.spec.modules, r.spec.modules, false);
+fn preflightScratch(r: *R) E![]const u8 {
+    const scratch = fsx.mkdtemp(r.a, "/tmp", "ebsr-preflight-") catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, "/tmp")});
+    atomic.makedirs(try std.fs.path.join(r.a, &.{ scratch, "software" })) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, scratch)});
+    atomic.makedirs(try std.fs.path.join(r.a, &.{ scratch, "modules" })) catch |err| return r.refuse("{s}", .{main_mod.osError(r.a, err, scratch)});
+    return scratch;
+}
+
+/// Dry runs install into a private directory, not the live software tree.
+/// MODULEPATH still lists the live module tree so EasyBuild can name modules.
+fn dryRunEnv(r: *R, scratch: []const u8) E!common.proc.Envp {
+    const software = try std.fs.path.join(r.a, &.{ scratch, "software" });
+    const modules = try std.fs.path.join(r.a, &.{ scratch, "modules" });
+    var b = try childEnvBuilder(r, r.env, software, modules, r.spec.modules, false);
     try b.set("EASYBUILD_OUTPUT_STYLE", "basic");
     return envpOf(r, &b);
 }
@@ -462,7 +502,8 @@ fn dryRunModules(a: Allocator, text: []const u8) []const DryRunModule {
                 if (std.mem.find(u8, field, " | ")) |bar| {
                     const sub = std.mem.trim(u8, field[0..bar], " \t");
                     const short = std.mem.trim(u8, field[bar + 3 ..], " \t");
-                    if (std.fs.path.join(a, &.{ sub, short })) |rel| modules.append(a, .{ .status = status, .rel = rel }) catch oom() else |_| {}
+                    const rel = std.fs.path.join(a, &.{ sub, short }) catch oom();
+                    modules.append(a, .{ .status = status, .rel = rel }) catch oom();
                 } else modules.append(a, .{ .status = status, .rel = a.dupe(u8, field) catch oom() }) catch oom();
             }
         }
@@ -539,10 +580,12 @@ fn leaveOutUnbuilt(r: *R, modules: []const DryRunModule, found: []const []const 
     // EasyBuild 5.4.2 creates the install lock of each easyconfig in .locks
     // under the live software tree and, in this mode, does not remove it.
     try cmd.appendSlice(a, &.{ "--stop=fetch", "--ignore-locks" });
+    const scratch = try preflightScratch(r);
+    defer fsx.deleteTree(a, fsx.cwd, scratch) catch {};
     log("module preflight: {s}", .{joinCmd(a, cmd.items)});
-    const envp = try dryRunEnv(r);
+    const envp = try dryRunEnv(r, scratch);
     const exe = resolveExe(a, r.env, r.spec.eb_executable) orelse return r.refuse("[Errno 2] No such file or directory: '{s}'", .{r.spec.eb_executable});
-    const res = common.proc.run(a, exe, cmd.items, envp, .{ .stdout_limit = 256 << 20, .stderr_limit = 64 << 20, .timeout_ms = null, .new_session = false }) catch |err|
+    const res = common.proc.run(a, exe, cmd.items, envp, .{ .stdout_limit = 256 << 20, .stderr_limit = 64 << 20, .timeout_ms = null, .new_session = true }) catch |err|
         return r.refuse("{s}", .{main_mod.osError(a, err, r.spec.eb_executable)});
     const code = res.term.code();
     if (code != 0) {
@@ -576,13 +619,15 @@ fn learnRels(r: *R) E!Learned {
     var cmd: std.ArrayList([]const u8) = .empty;
     try cmd.appendSlice(a, &.{ r.spec.eb_executable, "--dry-run" });
     try cmd.appendSlice(a, engine.ensureRebuild(a, engine.filterEbArgs(a, r.spec.eb_args)));
+    const scratch = try preflightScratch(r);
+    defer fsx.deleteTree(a, fsx.cwd, scratch) catch {};
     log("module preflight: {s}", .{joinCmd(a, cmd.items)});
-    const envp = try dryRunEnv(r);
+    const envp = try dryRunEnv(r, scratch);
     var modules: []const DryRunModule = &.{};
     var code: u32 = 0;
     var tail: []const u8 = "";
     if (resolveExe(a, r.env, r.spec.eb_executable)) |exe| {
-        if (common.proc.run(a, exe, cmd.items, envp, .{ .stdout_limit = 256 << 20, .stderr_limit = 64 << 20, .timeout_ms = null, .new_session = false })) |res| {
+        if (common.proc.run(a, exe, cmd.items, envp, .{ .stdout_limit = 256 << 20, .stderr_limit = 64 << 20, .timeout_ms = null, .new_session = true })) |res| {
             code = res.term.code();
             const both = try a.print("{s}\n{s}", .{ res.stdout, res.stderr });
             modules = dryRunModules(a, both);
@@ -623,7 +668,11 @@ fn mountPoints(r: *R, left_out: []const []const u8) E![]const []const u8 {
         var end = rel.len;
         while (true) {
             const sub = rel[0..end];
-            if (!isKind(try std.fs.path.join(a, &.{ r.spec.software, sub }), "missing")) break;
+            const joined = try std.fs.path.join(a, &.{ r.spec.software, sub });
+            const ancestor = kind(joined);
+            if (std.mem.eql(u8, ancestor, "symlink")) return r.refuse("mount point parent is a symlink: {s}", .{joined});
+            if (!std.mem.eql(u8, ancestor, "missing") and !std.mem.eql(u8, ancestor, "dir")) return r.refuse("mount point parent is not a directory: {s}", .{joined});
+            if (!std.mem.eql(u8, ancestor, "missing")) break;
             if (!contains(absent.items, sub)) try absent.append(a, sub);
             end = std.mem.findScalarLast(u8, sub, '/') orelse break;
         }
@@ -641,7 +690,7 @@ fn removeMountPoints(r: *R) void {
     const points = r.get("mount_points") orelse return;
     if (points != .list) return;
     for (points.list) |p| if (p == .str) {
-        const path = std.fs.path.join(r.a, &.{ r.spec.software, p.str }) catch return;
+        const path = std.fs.path.join(r.a, &.{ r.spec.software, p.str }) catch continue;
         if (livecheck.emptyRealDir(r.a, path)) sys.unlinkat(fsx.cwd, path, linux.AT.REMOVEDIR) catch {};
     };
 }
@@ -735,18 +784,40 @@ fn finishStaged(a: Allocator, path: []const u8, opened: OpenStop) StageJudgment 
 /// Whether `path` is a forwarder: a symbolic link that leads to a directory
 /// whose own path ends in `/REL`, the path of the link under its software
 /// tree. `forward` makes such links; a link to any other place is not one.
+fn hiddenSibling(live: []const u8, target: []const u8) bool {
+    const dir = std.fs.path.dirname(live) orelse return false;
+    const tdir = std.fs.path.dirname(target) orelse return false;
+    if (!std.mem.eql(u8, dir, tdir)) return false;
+    const lbase = std.fs.path.basename(live);
+    const tbase = std.fs.path.basename(target);
+    if (tbase.len <= lbase.len + 1 or tbase[0] != '.') return false;
+    if (tbase[1 + lbase.len] != '.') return false;
+    if (!std.mem.eql(u8, tbase[1 .. 1 + lbase.len], lbase)) return false;
+    return tbase.len > lbase.len + 2;
+}
+
 pub fn isForwarder(a: Allocator, path: []const u8, rel: []const u8) bool {
     if (rel.len == 0 or !isKind(path, "symlink")) return false;
-    var zb: [sys.path_max:0]u8 = undefined;
+    const parent = std.fs.path.dirname(path) orelse return false;
+    const name = std.fs.path.basename(path);
+    const dir = fsx.openDir(fsx.cwd, parent, false) catch return false;
+    defer sys.close(dir);
     var buf: [sys.path_max]u8 = undefined;
-    const z = sys.z(&zb, path) catch return false;
-    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &buf, buf.len }) catch return false;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return false;
+    const n = sys.call(linux.readlinkat, .{ dir, z.ptr, &buf, buf.len }) catch return false;
+    if (n == 0 or n >= buf.len) return false;
     const target = buf[0..n];
-    const joined = if (target.len > 0 and target[0] == '/') target else std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse "/", target }) catch return false;
+    // A `..` component is not a forwarder link. `forward` writes an absolute
+    // path, and a relative escape is not one of those links.
+    if (std.mem.indexOf(u8, target, "..") != null) return false;
+    const joined = if (target.len > 0 and target[0] == '/') target else std.fs.path.join(a, &.{ parent, target }) catch return false;
     const resolved = admin.abspath(a, joined);
     const tail = std.fmt.allocPrint(a, "/{s}", .{std.mem.trim(u8, rel, "/")}) catch return false;
-    if (!std.mem.endsWith(u8, resolved, tail)) return false;
-    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    // A forwarder ends in NAME/VERSION. A hidden generation sibling
+    // (`.VERSION.RUN`) is the link a takeover leaves, and is one too.
+    if (!std.mem.endsWith(u8, resolved, tail) and !hiddenSibling(path, resolved)) return false;
+    const st = fsx.statAt(dir, name, true) catch return false;
     return st.isDir();
 }
 
@@ -802,6 +873,11 @@ fn notADirectory(k: []const u8) []const u8 {
 // ---- build ------------------------------------------------------------
 
 fn removeGenerationModules(r: *R, generation_root: []const u8) E!void {
+    switch (openGenerationDir(r.a, generation_root)) {
+        .absent => return,
+        .fd => |fd| sys.close(fd),
+        .stop => |j| return r.refuse("generation entry escapes this run: {s}: {s}", .{ j.at, j.why }),
+    }
     const modules = try std.fs.path.join(r.a, &.{ admin.abspath(r.a, generation_root), "modules" });
     switch (pathwalk.classify(modules)) {
         .kind => |k| {
@@ -823,34 +899,73 @@ fn removeGenerationModules(r: *R, generation_root: []const u8) E!void {
 fn clearRebuiltStages(r: *R) E!void {
     const gen = r.str("generation_root");
     if (gen.len == 0) return;
-    const saved = r.why;
     const roots = stageRootPaths(r, gen);
     var list: std.ArrayList([]const u8) = .empty;
     rememberKnownStages(r, roots.software, &list);
-    rememberModuleFiles(r, gen, roots.software, roots.modules, &list) catch {};
-    r.why = saved;
+    try rememberModuleFiles(r, gen, roots.software, roots.modules, &list);
     const boundary = admin.abspath(r.a, gen);
     const software = admin.abspath(r.a, roots.software);
     const modules = admin.abspath(r.a, roots.modules);
     for (list.items) |path| {
         const abs = admin.abspath(r.a, path);
-        switch (pathwalk.classify(abs)) {
-            .kind => |k| if (k != .dir) continue,
-            .failed => |f| return r.refuse("{s} cannot be classified: {s}", .{ f.here, main_mod.osError(r.a, f.err, f.here) }),
-        }
         if (std.mem.eql(u8, abs, boundary) or std.mem.eql(u8, abs, software) or std.mem.eql(u8, abs, modules)) continue;
         if (!admin.isWithin(r.a, abs, boundary)) continue;
-        admin.removeTree(r.ctx, abs, boundary);
+        const entry_kind = switch (pathwalk.classify(abs)) {
+            .kind => |k| k,
+            .failed => |f| return r.refuse("{s} cannot be classified: {s}", .{ f.here, main_mod.osError(r.a, f.err, f.here) }),
+        };
+        if (entry_kind == .dir) admin.removeTree(r.ctx, abs, boundary);
+        if (entry_kind == .dir or entry_kind == .missing) {
+            if (std.fs.path.dirname(abs)) |parent_path| {
+                const name = std.fs.path.basename(abs);
+                if (name.len > 0 and admin.isWithin(r.a, parent_path, boundary)) {
+                    switch (pathwalk.openProtected(parent_path, boundary)) {
+                        .fd => |pfd| {
+                            defer sys.close(pfd);
+                            const seal_name = try std.fmt.allocPrint(r.a, ".{s}.ebsr-seal", .{name});
+                            if (sys.unlinkat(pfd, seal_name, 0)) |_| {
+                                sys.fsync(pfd) catch {};
+                            } else |err| switch (err) {
+                                error.NotFound => {},
+                                else => return r.osFail("{s}", .{main_mod.osError(r.a, err, try std.fmt.allocPrint(r.a, "{s}/{s}", .{ parent_path, seal_name }))}),
+                            }
+                        },
+                        .root => |err| switch (err) {
+                            error.NotFound, error.NotDir => {},
+                            else => return r.osFail("{s}", .{main_mod.osError(r.a, err, parent_path)}),
+                        },
+                        .outside => {},
+                        .blocked => |b| {
+                            sys.close(b.parent);
+                            switch (b.err) {
+                                error.NotFound, error.NotDir => {},
+                                else => return r.osFail("{s}", .{main_mod.osError(r.a, b.err, b.here)}),
+                            }
+                        },
+                    }
+                }
+            }
+        }
     }
 }
 
 fn build(r: *R) E!u8 {
     const a = r.a;
+    const gen = r.str("generation_root");
+    switch (openGenerationDir(a, gen)) {
+        .absent => {},
+        .fd => |fd| sys.close(fd),
+        .stop => |j| return r.refuse("generation entry escapes this run: {s}: {s}", .{ j.at, j.why }),
+    }
+    atomic.makedirs(resolveRecordedPrefix(r, gen)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, gen)});
+    switch (openGenerationDir(a, gen)) {
+        .fd => |fd| sys.close(fd),
+        .absent => return r.refuse("generation directory was not created: {s}", .{gen}),
+        .stop => |j| return r.refuse("generation entry escapes this run: {s}: {s}", .{ j.at, j.why }),
+    }
     r.set("state", Py.s("building"));
     if (r.get("generation_removed_at")) |v| if (v != .null) r.set("generation_removed_at", .null);
     try r.save("journal.building");
-    const gen = r.str("generation_root");
-    atomic.makedirs(gen) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, gen)});
     try removeGenerationModules(r, gen);
     try clearRebuiltStages(r);
     try hit(r, r.faults(), "build.start");
@@ -863,10 +978,10 @@ fn build(r: *R) E!u8 {
         try cmd.appendSlice(a, &.{ r.spec.eb_executable, "--experimental", "--bwrap", try a.print("--bwrap-installpath={s}", .{gen}), "--bwrap-options=--die-with-parent" });
         if (r.spec.build_dir) |bd| try cmd.append(a, try a.print("--buildpath={s}", .{bd}));
         try cmd.appendSlice(a, filtered);
-        envp = try childEnv(r, r.env, r.spec.software, r.spec.modules, r.spec.modules);
+        envp = try childEnv(r, r.env, software, modules, r.spec.modules);
     } else {
-        atomic.makedirs(software) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, software)});
-        atomic.makedirs(modules) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, modules)});
+        atomic.makedirs(resolveRecordedPrefix(r, software)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, software)});
+        atomic.makedirs(resolveRecordedPrefix(r, modules)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, modules)});
         var inner: std.ArrayList([]const u8) = .empty;
         try inner.appendSlice(a, &.{ r.spec.eb_executable, try a.print("--installpath-software={s}", .{software}), try a.print("--installpath-modules={s}", .{modules}) });
         if (r.spec.build_dir) |bd| try inner.append(a, try a.print("--buildpath={s}", .{bd}));
@@ -885,6 +1000,8 @@ fn build(r: *R) E!u8 {
     r.set("eb_command", pyList(a, cmd.items));
     log("running {s}", .{joinCmd(a, cmd.items)});
     const exe = resolveExe(a, r.env, cmd.items[0]) orelse return r.refuse("[Errno 2] No such file or directory: '{s}'", .{cmd.items[0]});
+    const bwrap_backend = std.mem.eql(u8, r.spec.backend, "bwrap");
+    defer if (bwrap_backend) removeMountPoints(r);
     const rc = builders.runCommand(a, exe, cmd.items, envp, r.faults(), "build.invoke") catch |err| switch (err) {
         error.Refused => return r.refuse("external commands require /proc to confirm their process group stopped", .{}),
         error.CannotStart => return r.refuse("could not start {s}", .{cmd.items[0]}),
@@ -893,7 +1010,6 @@ fn build(r: *R) E!u8 {
         else
             return r.refuse("[Errno {d}] {s}: '{s}'", .{ @backingInt(builders.exec_errno), builders.strerror(builders.exec_errno), cmd.items[0] }),
     };
-    if (std.mem.eql(u8, r.spec.backend, "bwrap")) removeMountPoints(r);
     try hit(r, r.faults(), "build.finish");
     r.set("eb_returncode", .{ .int = rc });
     return rc;
@@ -955,8 +1071,8 @@ fn enforceManifest(r: *R) E!void {
 fn stageRootPaths(r: *R, gen: []const u8) struct { software: []const u8, modules: []const u8 } {
     const a = r.a;
     return .{
-        .software = std.fs.path.join(a, &.{ gen, "software" }) catch gen,
-        .modules = std.fs.path.join(a, &.{ gen, "modules" }) catch gen,
+        .software = std.fs.path.join(a, &.{ gen, "software" }) catch oom(),
+        .modules = std.fs.path.join(a, &.{ gen, "modules" }) catch oom(),
     };
 }
 
@@ -984,13 +1100,13 @@ fn rememberKnownStages(r: *R, stage_software: []const u8, list: *std.ArrayList([
         if (r.get("module_rels")) |v| if (v == .list) {
             from_journal = true;
             for (v.list) |x| if (x == .str and x.str.len != 0) {
-                const path = std.fs.path.join(a, &.{ stage_software, x.str }) catch continue;
+                const path = std.fs.path.join(a, &.{ stage_software, x.str }) catch oom();
                 rememberStage(a, list, path);
             };
         };
         if (!from_journal) for (r.spec.module_rels) |rel| {
             if (rel.len == 0) continue;
-            const path = std.fs.path.join(a, &.{ stage_software, rel }) catch continue;
+            const path = std.fs.path.join(a, &.{ stage_software, rel }) catch oom();
             rememberStage(a, list, path);
         };
     }
@@ -1041,15 +1157,15 @@ fn recordStagedPaths(r: *R) E!void {
     const roots = stageRootPaths(r, gen);
     var list: std.ArrayList([]const u8) = .empty;
     rememberKnownStages(r, roots.software, &list);
-    const scanned = rememberModuleFiles(r, gen, roots.software, roots.modules, &list);
-    r.set("staged_paths", pyList(r.a, list.items));
-    scanned catch |err| switch (err) {
-        error.Refused => {
-            r.set("stage_scan_error", Py.s(r.why));
-            return err;
-        },
-        else => |e| return e,
+    rememberModuleFiles(r, gen, roots.software, roots.modules, &list) catch |err| {
+        const why = if (r.why.len != 0) r.why else "stage scan failed";
+        r.set("stage_scan_error", Py.s(why));
+        // Paths named before the unreadable file stay recorded, so resume
+        // can judge them after the module files are gone.
+        r.set("staged_paths", pyList(r.a, list.items));
+        return err;
     };
+    r.set("staged_paths", pyList(r.a, list.items));
 }
 
 /// An open or a directory read that ran out of descriptors is the errno
@@ -1464,6 +1580,8 @@ fn plan(r: *R) E!void {
         if (isKind(inst.live, "symlink") and !forwarder) return r.refuse("{s} is a symlink. Name/version must stay a real directory", .{inst.live});
         if (!forwarder and !isKind(inst.live, "dir")) return r.refuse("staged rebuild target must already be a real directory: {s}", .{inst.live});
         const retired = try std.fs.path.join(a, &.{ std.fs.path.dirname(inst.live) orelse "/", try a.print(".{s}.{s}", .{ std.fs.path.basename(inst.live), run_id }) });
+        if (!admin.isWithin(a, inst.live, r.spec.software)) return r.refuse("live software escapes the software root: {s}", .{inst.live});
+        if (!admin.isWithin(a, retired, r.spec.software)) return r.refuse("retired path escapes the software root: {s}", .{retired});
         if (!isKind(retired, "missing")) return r.refuse("retired path already exists: {s}", .{retired});
         const live_module = try std.fs.path.join(a, &.{ r.spec.modules, rel });
         if (!admin.isWithin(a, live_module, r.spec.modules)) return r.refuse("module path escapes the module root: {s}", .{rel});
@@ -1486,7 +1604,8 @@ fn plan(r: *R) E!void {
         if (old) |o| if (modulefile.parseRoot(o)) |pr| if (aliasOf(a, pr.path, inst.live)) {
             text = modulefile.rewriteRoot(a, inst.text, pr.path, &why) catch |err| return if (err == error.Refused) r.refuse("{s}", .{why}) else error.OutOfMemory;
         };
-        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = text, .live_module = live_module, .path = path, .old_link = if (forwarder) readlinkText(a, inst.live) else null, .old = old });
+        const old_link: ?[]const u8 = if (forwarder) readlinkText(a, inst.live) catch return r.refuse("cannot read symbolic link {s}", .{inst.live}) else null;
+        try drafted.append(a, .{ .rel = rel, .staged = inst.staged, .live = inst.live, .retired = retired, .text = text, .live_module = live_module, .path = path, .old_link = old_link, .old = old });
     }
     const rdir = runDir(a, r.spec.state_root, run_id);
     var plan_items: std.ArrayList(Py) = .empty;
@@ -1648,6 +1767,14 @@ fn recoverPair(r: *R, live: []const u8, retired: []const u8) E!void {
     };
 }
 
+fn clearSwapIntent(r: *R, staged: []const u8) E!void {
+    var why: swap.Why = .{};
+    swap.clearIntent(r.a, staged, &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+    };
+}
+
 fn sameAccess(a: Allocator, left: []const u8, right: []const u8) bool {
     var why: atomic.Why = .{};
     const x = atomic.readMetadata(a, left, &why) catch return false;
@@ -1773,13 +1900,16 @@ pub fn armPaths(software: []const u8, state_root: []const u8) void {
 
 fn armRun(r: *R) void {
     const software = if (r.spec.software.len != 0) r.spec.software else r.str("software");
+    const modules = if (r.spec.modules.len != 0) r.spec.modules else r.str("modules");
     const state_root = if (r.spec.state_root.len != 0) r.spec.state_root else r.str("state_root");
     const sw = std.mem.trimEnd(u8, software, "/");
+    const mod = std.mem.trimEnd(u8, modules, "/");
     const st = std.mem.trimEnd(u8, state_root, "/");
-    if (sw.len == 0 and st.len == 0) return;
+    if (sw.len == 0 and mod.len == 0 and st.len == 0) return;
     // Pins left by another command in this process name other trees.
-    if (!pinHolds(sw) and !pinHolds(st) and pinCount() != 0) clearPinRoots();
+    if (!pinHolds(sw) and !pinHolds(mod) and !pinHolds(st) and pinCount() != 0) clearPinRoots();
     rememberPin(sw);
+    rememberPin(mod);
     rememberPin(st);
 }
 
@@ -1919,6 +2049,12 @@ fn mismatchInjected() bool {
     return test_mismatch;
 }
 
+fn relinkHeld(fd: sys.fd_t, parent: StageParent) void {
+    var zname: [sys.path_max:0]u8 = undefined;
+    const name = sys.z(&zname, parent.name) catch return;
+    _ = linux.linkat(fd, "", parent.fd, name.ptr, linux.AT.EMPTY_PATH);
+}
+
 fn flushFd(fd: sys.fd_t) sys.Error!void {
     if (comptime atomic.replaceable) {
         undo_flush_count += 1;
@@ -1952,7 +2088,7 @@ fn restoreMode(fd: sys.fd_t, mode: u32) sys.Error!void {
 
 fn sealIntervene(r: *R, comptime f: []const u8, args: anytype) E {
     r.set("seal_stopped", .{ .bool = true });
-    if (r.path.len != 0) try r.save("journal.seal_stopped");
+    if (r.path.len != 0) r.save("journal.seal_stopped") catch return r.intervene(f, args);
     return r.intervene(f, args);
 }
 
@@ -1996,11 +2132,15 @@ fn moveSealedOpened(r: *R, parent: StageParent, fd: sys.fd_t, source: []const u8
         if (err == error.CrossDevice) return r.refuse("the stage and live software tree are on different filesystems; place --state-root beside the software tree", .{});
         return r.refuse("{s}", .{main_mod.osError(r.a, err, source)});
     };
-    const dest = fsx.statAt(dest_parent.fd, dest_parent.name, false) catch |err| {
-        if (ticket) |*t| dirseal.restore(r.a, fd, t, destination, &seal_why) catch |restore| return mapSeal(r, restore, seal_why);
-        return r.refuse("{s}", .{main_mod.osError(r.a, err, destination)});
+    const dest = fsx.statAt(dest_parent.fd, dest_parent.name, false) catch {
+        relinkHeld(fd, parent);
+        return sealIntervene(r, "staged directory {s} changed before the rename", .{source});
     };
-    if (dest.dev != st.dev or dest.ino != st.ino or mismatchInjected()) {
+    if (dest.dev != st.dev or dest.ino != st.ino) {
+        relinkHeld(fd, parent);
+        return sealIntervene(r, "staged directory {s} changed before the rename", .{source});
+    }
+    if (mismatchInjected()) {
         if (reverseBlocked()) {
             if (ticket) |*t| dirseal.restore(r.a, fd, t, source, &seal_why) catch return sealIntervene(r, "{s}", .{seal_why});
             sys.last_errno = .IO;
@@ -2172,7 +2312,7 @@ fn prepareSwapSource(r: *R, m: Py, run_id: []const u8) E!void {
             return r.refuse("{s}", .{main_mod.osError(r.a, err, retired)});
         };
         var seal_why: []const u8 = "";
-        _ = dirseal.restoreNamed(r.a, retired_fd, source_parent.fd, source_parent.name, retired, &seal_why) catch |err| {
+        _ = dirseal.restoreMovedNamed(r.a, retired_fd, source_parent.fd, source_parent.name, retired, &seal_why) catch |err| {
             sys.close(retired_fd);
             sys.close(pinned.fd);
             sys.close(source_parent.fd);
@@ -2258,15 +2398,21 @@ fn restoreOldModule(r: *R, m: Py, faults: atomic.Faults) E!void {
     } else {
         return r.intervene("{s} is not the module file this run created", .{live});
     }
-    atomic.fsyncDir(parent) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, parent)});
+    atomic.fsyncDir(resolveRecordedPrefix(r, parent)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, parent)});
 }
 
-fn readlinkText(a: Allocator, p: []const u8) []const u8 {
+fn linkMatches(a: Allocator, path: []const u8, target: []const u8) E!bool {
+    if (!isKind(path, "symlink")) return false;
+    return std.mem.eql(u8, try readlinkText(a, path), target);
+}
+
+fn readlinkText(a: Allocator, p: []const u8) E![]const u8 {
     var zb: [sys.path_max:0]u8 = undefined;
     var buf: [sys.path_max]u8 = undefined;
-    const z = sys.z(&zb, p) catch return "";
-    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &buf, buf.len }) catch return "";
-    return a.dupe(u8, buf[0..n]) catch "";
+    const z = sys.z(&zb, p) catch return error.Os;
+    const n = sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &buf, buf.len }) catch return error.Os;
+    if (n == 0 or n >= buf.len) return error.Os;
+    return a.dupe(u8, buf[0..n]) catch return error.OutOfMemory;
 }
 
 fn createLinks(r: *R, faults: atomic.Faults) E!void {
@@ -2275,7 +2421,7 @@ fn createLinks(r: *R, faults: atomic.Faults) E!void {
         const path = s(pyfmt.get(l, "live_path"));
         const target = s(pyfmt.get(l, "target"));
         const k = kind(path);
-        if (std.mem.eql(u8, k, "symlink") and std.mem.eql(u8, readlinkText(a, path), target)) {
+        if (std.mem.eql(u8, k, "symlink") and std.mem.eql(u8, readlinkText(a, path) catch return r.refuse("cannot read symbolic link {s}", .{path}), target)) {
             r.setItem("links_plan", i, "status", Py.s("present"));
             continue;
         }
@@ -2293,13 +2439,19 @@ fn createLinks(r: *R, faults: atomic.Faults) E!void {
             if (std.mem.endsWith(u8, parent_place.why, "is a symlink")) return r.refuse("{s} is a symlink", .{parent_place.at});
             return r.refuse("{s}", .{parent_place.why});
         }
-        atomic.makedirs(parent) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, parent)});
+        atomic.makedirs(resolveRecordedPrefix(r, parent)) catch |err| return r.refuse("{s}", .{main_mod.osError(a, err, parent)});
+        const held = pinStageParent(if (modules_root.len != 0) modules_root else "/", path) catch |err| switch (err) {
+            error.Outside => return r.refuse("module link escapes the module root: {s}", .{path}),
+            else => return r.osFail("{s}", .{main_mod.osError(a, err, path)}),
+        };
+        defer sys.close(held.fd);
         try hit(r, faults, try a.print("links.create:{s}", .{s(pyfmt.get(l, "rel"))}));
         var zt: [sys.path_max:0]u8 = undefined;
-        var zp: [sys.path_max:0]u8 = undefined;
+        var zn: [sys.path_max:0]u8 = undefined;
         const zt_ = sys.z(&zt, target) catch return r.refuse("bad link target", .{});
-        const zp_ = sys.z(&zp, path) catch return r.refuse("bad link path", .{});
-        if (linux.errno(linux.symlinkat(zt_.ptr, linux.AT.FDCWD, zp_.ptr)) != .SUCCESS) return r.refuse("cannot create {s}", .{path});
+        const zn_ = sys.z(&zn, held.name) catch return r.refuse("bad link path", .{});
+        if (linux.errno(linux.symlinkat(zt_.ptr, held.fd, zn_.ptr)) != .SUCCESS) return r.refuse("cannot create {s}", .{path});
+        if (linux.errno(linux.fsync(held.fd)) != .SUCCESS) return r.osFail("{s}", .{main_mod.osError(a, error.Unexpected, path)});
         r.setItem("links_plan", i, "created", .{ .bool = true });
         r.setItem("links_plan", i, "status", Py.s("created"));
     }
@@ -2313,13 +2465,18 @@ fn removeCreatedLinks(r: *R) E!void {
         const l = r.list("links_plan")[i];
         if (!pyfmt.truthy(pyfmt.get(l, "created"))) continue;
         const path = s(pyfmt.get(l, "live_path"));
-        if (isKind(path, "symlink") and std.mem.eql(u8, readlinkText(r.a, path), s(pyfmt.get(l, "target")))) {
-            sys.unlinkat(fsx.cwd, path, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(r.a, err, path)});
+        if (isKind(path, "symlink")) {
+            const text = readlinkText(r.a, path) catch return r.osFail("cannot read symbolic link {s}", .{path});
+            if (std.mem.eql(u8, text, s(pyfmt.get(l, "target")))) {
+                sys.unlinkat(fsx.cwd, path, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(r.a, err, path)});
+            }
+        } else if (!isKind(path, "missing")) {
+            return r.osFail("cannot remove module link {s}", .{path});
         }
         // The link is gone only once its parent has been flushed. A retry
         // that finds it already absent or replaced still has to flush.
         const parent = std.fs.path.dirname(path) orelse "/";
-        atomic.fsyncDir(parent) catch |err| return r.osFail("{s}", .{main_mod.osError(r.a, err, parent)});
+        atomic.fsyncDir(resolveRecordedPrefix(r, parent)) catch |err| return r.osFail("{s}", .{main_mod.osError(r.a, err, parent)});
         r.setItem("links_plan", i, "created", .{ .bool = false });
         r.setItem("links_plan", i, "status", Py.s("pending"));
     }
@@ -2338,21 +2495,37 @@ fn linkMode(m: Py) bool {
 fn retargetLive(r: *R, live: []const u8, target: []const u8, step: []const u8) E!void {
     const a = r.a;
     if (target.len == 0) return r.refuse("{s}: the plan records no link target", .{live});
-    const same = isKind(live, "symlink") and std.mem.eql(u8, readlinkText(a, live), target);
+    const root = if (r.spec.software.len != 0) r.spec.software else if (r.str("software").len != 0) r.str("software") else "/";
+    const held = pinStageParent(root, live) catch |err| switch (err) {
+        error.Outside => return r.refuse("live destination escapes the prefix: {s}", .{live}),
+        else => return r.osFail("{s}", .{main_mod.osError(a, err, live)}),
+    };
+    defer sys.close(held.fd);
+    const same = blk: {
+        const st = fsx.statAt(held.fd, held.name, false) catch break :blk false;
+        if (!st.isLink()) break :blk false;
+        break :blk std.mem.eql(u8, readlinkText(a, live) catch return r.osFail("cannot read symbolic link {s}", .{live}), target);
+    };
     if (!same) {
-        const dir = std.fs.path.dirname(live) orelse "/";
-        const next = try std.fs.path.join(a, &.{ dir, try a.print(".{s}.next", .{std.fs.path.basename(live)}) });
-        if (isKind(next, "symlink")) sys.unlinkat(fsx.cwd, next, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, next)});
+        const next_name = try a.print(".{s}.next", .{held.name});
+        if (fsx.statAt(held.fd, next_name, false)) |_| {
+            sys.unlinkat(held.fd, next_name, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, next_name)});
+        } else |err| if (err != error.NotFound) return r.osFail("{s}", .{main_mod.osError(a, err, next_name)});
         try hit(r, r.faults(), try a.print("{s}.link", .{step}));
         var zt: [sys.path_max:0]u8 = undefined;
-        var zp: [sys.path_max:0]u8 = undefined;
+        var zn: [sys.path_max:0]u8 = undefined;
         const zt_ = sys.z(&zt, target) catch return r.refuse("bad link target", .{});
-        const zp_ = sys.z(&zp, next) catch return r.refuse("bad link path", .{});
-        if (linux.errno(linux.symlinkat(zt_.ptr, linux.AT.FDCWD, zp_.ptr)) != .SUCCESS) return r.refuse("cannot create {s}", .{next});
+        const zn_ = sys.z(&zn, next_name) catch return r.refuse("bad link path", .{});
+        if (linux.errno(linux.symlinkat(zt_.ptr, held.fd, zn_.ptr)) != .SUCCESS) return r.refuse("cannot create {s}", .{next_name});
         try hit(r, r.faults(), try a.print("{s}.rename", .{step}));
-        sys.renameat(fsx.cwd, next, fsx.cwd, live) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, live)});
+        sys.renameat(held.fd, next_name, held.fd, held.name) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, live)});
     }
-    atomic.fsyncDir(std.fs.path.dirname(live) orelse "/") catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, live)});
+    const flushed = while (true) {
+        const rc = linux.fsync(held.fd);
+        if (linux.errno(rc) == .INTR) continue;
+        break linux.errno(rc);
+    };
+    if (flushed != .SUCCESS) return r.osFail("{s}", .{main_mod.osError(a, error.Unexpected, live)});
     try lookupReaches(r, live, target);
 }
 
@@ -2372,6 +2545,7 @@ pub fn lookupReaches(r: *R, live: []const u8, target: []const u8) E!void {
 }
 
 fn normalizeBaseline(r: *R) E!void {
+    if (pyfmt.truthy(r.get("seal_stopped"))) return r.intervene("staged directory needs intervention", .{});
     try stopIfLanded(r);
     const run_id = r.str("run_id");
     const mods = r.list("modules_plan");
@@ -2391,9 +2565,12 @@ fn normalizeBaseline(r: *R) E!void {
             const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
             if (live_is and !retired_is) {
                 if (swap.landedStop()) return r.intervene("{s}", .{r.why});
+                try clearSwapIntent(r, retired);
                 _ = try swapPair(r, live, retired, .{}, try r.a.print("recover:{s}", .{s(pyfmt.get(m, "rel"))}));
             } else if (!(!live_is and retired_is)) {
                 return r.intervene("cannot identify old and staged trees for {s}: live run={s}, retired run={s}", .{ s(pyfmt.get(m, "rel")), reprOpt(r.a, lr), reprOpt(r.a, rr) });
+            } else {
+                try clearSwapIntent(r, retired);
             }
         }
         try restoreOldModule(r, m, .{});
@@ -2440,18 +2617,37 @@ fn validatePublicationSet(r: *R) E!void {
 /// this run, or the same contents, is the tree resume may still publish.
 /// Another run's stamp is refused, and so is any other change. Device
 /// and inode are not the match.
+/// True when a staged directory recorded for `live` disagrees with the
+/// snapshot already taken of that live tree. No staged directory means the
+/// exchange already moved this run's tree to `live`; the stamp is then the
+/// record of what this run published.
+fn stagedAgrees(r: *R, live: []const u8, after: Py) bool {
+    for (r.list("modules_plan")) |m| {
+        if (!std.mem.eql(u8, s(pyfmt.get(m, "live_software")), live)) continue;
+        const staged = s(pyfmt.get(m, "staged"));
+        if (!std.mem.eql(u8, kind(staged), "dir")) continue;
+        const snap = livecheck.snapshot(r.a, staged) catch return false;
+        if (!livecheck.contentsSame(r.a, snap, after)) return false;
+    }
+    return true;
+}
+
 fn refuseStaleAt(r: *R, key: []const u8, recorded: Py, path: []const u8) E!void {
     if (!livecheck.validSnapshot(recorded))
         return r.intervene("journal manifest for {s} is malformed", .{key});
     const run_id = r.str("run_id");
-    if (treeRunId(r.a, path)) |id| if (std.mem.eql(u8, id, run_id)) return;
     const after = livecheck.snapshot(r.a, path) catch return r.refuse("cannot snapshot {s}", .{key});
     if (livecheck.contentsSame(r.a, recorded, after)) return;
+    if (treeRunId(r.a, path)) |other| if (std.mem.eql(u8, other, run_id)) {
+        if (stagedAgrees(r, path, after)) return;
+        return r.refuse("live software directory changed after run {s} was built; not published: {s}", .{ run_id, key });
+    };
     const recorded_ino = pyfmt.get(recorded, "inode");
     const now_ino = pyfmt.get(after, "inode");
     const replaced = recorded_ino != null and recorded_ino.? == .int and now_ino != null and now_ino.? == .int and recorded_ino.?.int != now_ino.?.int;
     if (replaced) if (treeRunId(r.a, path)) |other| {
-        return r.refuse("run {s} cannot publish {s}: {s} holds the tree of run {s}; roll back {s} before resuming {s}", .{ run_id, key, path, other, other, run_id });
+        if (!std.mem.eql(u8, other, run_id))
+            return r.refuse("run {s} cannot publish {s}: {s} holds the tree of run {s}; roll back {s} before resuming {s}", .{ run_id, key, path, other, other, run_id });
     };
     return r.refuse("live software directory changed after run {s} was built; not published: {s}", .{ run_id, key });
 }
@@ -2484,13 +2680,15 @@ fn refuseStaleBeforeRecovery(r: *R, live: []const u8, retired: []const u8) E!voi
     if (!isKind(hold, "dir")) return;
     const manifests = r.get("manifests") orelse return;
     if (manifests != .dict) return;
-    const key = modulefile.relpath(r.a, admin.abspath(r.a, live), admin.abspath(r.a, r.spec.software));
-    const recorded = pyfmt.get(manifests, key) orelse return;
+    const software = if (r.spec.software.len != 0) r.spec.software else r.str("software");
+    const key = modulefile.relpath(r.a, admin.abspath(r.a, live), admin.abspath(r.a, software));
+    const recorded = pyfmt.get(manifests, key) orelse return r.refuse("live software directory changed after run {s} was built; not published: {s}", .{ r.str("run_id"), live });
     try refuseStaleAt(r, key, recorded, live);
 }
 
 fn publish(r: *R) E!void {
     const a = r.a;
+    if (pyfmt.truthy(r.get("seal_stopped"))) return r.intervene("staged directory needs intervention", .{});
     try stopIfLanded(r);
     swap.clearLandedStop();
     for (r.list("modules_plan")) |m| {
@@ -2554,9 +2752,12 @@ fn checkInterfaces(r: *R) E!void {
         const report = try abi_mod.compare(a, old, generation);
         const found = try abi_mod.lines(a, report, old, generation);
         for (report.notes) |n| log("note: {s}", .{n});
-        if (found.len == 0) continue;
+        if (found.len == 0 and report.notes.len == 0) continue;
         if (!r.spec.allow_abi_change) {
-            const listed = try std.mem.join(a, "; ", found);
+            var parts: std.ArrayList([]const u8) = .empty;
+            try parts.appendSlice(a, found);
+            for (report.notes) |n| try parts.append(a, try a.print("note: {s}", .{n}));
+            const listed = try std.mem.join(a, "; ", parts.items);
             return r.refuse("the interface of the generation {s} differs from the one of {s}: {s}; pass --allow-abi-change to take over anyway", .{ generation, old, listed });
         }
         for (found) |line| log("warning: {s}", .{line});
@@ -2769,7 +2970,7 @@ fn verifyTrees(r: *R) E![]const []const u8 {
 fn verifyStage(r: *R, faults: atomic.Faults) E!Py {
     const a = r.a;
     const trees = try verifyTrees(r);
-    const outcome = verify_mod.check(a, r.env, r.journal, trees);
+    const outcome = verify_mod.check(a, r.env, r.journal, trees, r.str("prepare_executable").len != 0);
     const at = now();
     const path = try std.fs.path.join(a, &.{ runDir(a, r.spec.state_root, r.str("run_id")), verify_mod.report_name });
     const rep = verify_mod.report(a, r.str("run_id"), outcome, at, path);
@@ -2989,10 +3190,15 @@ pub fn chooseRunId(a: Allocator, spec: engine.Spec) []const u8 {
     const base = a.print("{s}-{d}", .{ nowStampRunId(a), linux.getpid() }) catch oom();
     var run_id = base;
     var n: usize = 0;
-    while (fsx.statAt(fsx.cwd, runDir(a, spec.state_root, run_id), true)) |_| {
-        n += 1;
-        run_id = a.print("{s}-{d}", .{ base, n }) catch oom();
-    } else |_| {}
+    while (true) {
+        if (fsx.statAt(fsx.cwd, runDir(a, spec.state_root, run_id), true)) |_| {
+            n += 1;
+            run_id = a.print("{s}-{d}", .{ base, n }) catch oom();
+        } else |err| switch (err) {
+            error.NotFound => break,
+            else => main_mod.refuse("{s}", .{main_mod.osError(a, err, runDir(a, spec.state_root, run_id))}),
+        }
+    }
     return run_id;
 }
 
@@ -3034,7 +3240,12 @@ fn startLocked(r: *R, learned: Learned, run_id: []const u8, probes: Py, policy: 
     try checkStageFilesystem(r, rels);
     try checkFreeSpace(r);
     r.path = try std.fs.path.join(a, &.{ runDir(a, r.spec.state_root, run_id), "journal.json" });
-    if (fsx.statAt(fsx.cwd, r.path, true)) |_| return r.refuse("run {s} already exists; resume it or choose another --run-id", .{run_id}) else |_| {}
+    if (fsx.statAt(fsx.cwd, r.path, true)) |_| {
+        return r.refuse("run {s} already exists; resume it or choose another --run-id", .{run_id});
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => return r.osFail("{s}", .{main_mod.osError(a, err, r.path)}),
+    }
     const t = now();
     var manifests: std.ArrayList(Py.Entry) = .empty;
     if (!r.spec.skip_live_check) for (rels) |rel| {
@@ -3201,6 +3412,20 @@ fn resumeLocked(r: *R, run_id: []const u8, verify: bool, force: bool) E!Result {
     if (std.mem.eql(u8, state_name, "rolling_back")) return r.refuse("{s}", .{rollingBack(a, j)});
     if (std.mem.eql(u8, state_name, "created") or std.mem.eql(u8, state_name, "building") or std.mem.eql(u8, state_name, "failed")) {
         if (published) return r.intervene("run {s} is {s} but a module was already published", .{ run_id, state_name });
+        if (std.mem.eql(u8, r.spec.backend, "bwrap")) {
+            const b = probe.probeBwrap(a, env);
+            if (!pyfmt.truthy(pyfmt.get(b, "usable"))) {
+                const reason = if (pyfmt.truthy(pyfmt.get(b, "reason"))) s(pyfmt.get(b, "reason")) else "bwrap is not usable";
+                return r.refuse("{s}; refusing to rebuild in place", .{reason});
+            }
+        }
+        if (std.mem.eql(u8, r.spec.backend, "userns")) {
+            const u = probe.probeUsernsSandbox(a, env);
+            if (!pyfmt.truthy(pyfmt.get(u, "usable"))) {
+                const reason = if (pyfmt.truthy(pyfmt.get(u, "reason"))) s(pyfmt.get(u, "reason")) else "the user-namespace sandbox is not usable";
+                return r.refuse("{s}; refusing to run the userns backend", .{reason});
+            }
+        }
         log("resume {s} from {s}: rebuilding the unpublished generation", .{ run_id, state_name });
         return runLocked(r, true);
     }
@@ -3265,7 +3490,10 @@ pub fn rollbackRun(r: *R) E!Result {
         }
     };
     rollbackSteps(r) catch |err| {
-        if (swap.landedStop() or landedStopped(r)) return err;
+        if (swap.landedStop() or landedStopped(r)) {
+            if (swap.landedStop()) persistLandedStop(r) catch return r.intervene("the run stops for intervention and keeps the landed names", .{});
+            return err;
+        }
         const first = r.why;
         restorePublished(r) catch return r.intervene("rollback failed and the published tree could not be restored: {s}", .{r.why});
         r.set("state", Py.s("complete"));
@@ -3292,8 +3520,9 @@ fn checkLiveTrees(r: *R) E!void {
         const retired = s(pyfmt.get(m, "retired"));
         try recoverPair(r, live, retired);
         const live_run = treeRunId(a, live);
-        if (live_run != null and std.mem.eql(u8, live_run.?, run_id)) continue;
         const retired_run = treeRunId(a, retired);
+        if (live_run) |other| if (!std.mem.eql(u8, other, run_id)) return r.refuse("run {s} cannot roll back {s}: {s} holds the tree of run {s}; roll back {s} first", .{ run_id, rel, live, other, other });
+        if (live_run != null and std.mem.eql(u8, live_run.?, run_id)) continue;
         if (retired_run != null and std.mem.eql(u8, retired_run.?, run_id)) continue;
         if (live_run) |other| return r.refuse("run {s} cannot roll back {s}: {s} holds the tree of run {s}; roll back {s} first", .{ run_id, rel, live, other, other });
         return r.refuse("run {s} cannot roll back {s}: {s} is not the tree it published", .{ run_id, rel, live });
@@ -3326,6 +3555,9 @@ fn recordRollback(r: *R, config: ?Py, finished: *const publish_mod.Corrects, sta
 fn rollbackSteps(r: *R) E!void {
     try stopIfLanded(r);
     const a = r.a;
+    // State stays complete until rolled_back. rollback --to records
+    // rolling_back and rollback_to itself; a plain rollback must not,
+    // or an interrupted one is reported as rolling back to None.
     const mods = r.list("modules_plan");
     var i = mods.len;
     while (i > 0) {
@@ -3344,7 +3576,7 @@ fn rollbackSteps(r: *R) E!void {
         const rr = treeRunId(a, retired);
         const run_id = r.str("run_id");
         const done_already = if (linkMode(m))
-            isKind(live, "symlink") and std.mem.eql(u8, readlinkText(a, live), s(pyfmt.get(m, "old_link_target")))
+            try linkMatches(a, live, s(pyfmt.get(m, "old_link_target")))
         else
             !(lr != null and std.mem.eql(u8, lr.?, run_id)) and (rr != null and std.mem.eql(u8, rr.?, run_id));
         // The status is durable before the directories move, and state stays
@@ -3352,6 +3584,8 @@ fn rollbackSteps(r: *R) E!void {
         if (!done_already) {
             r.setItem("modules_plan", i, "status", Py.s("restoring"));
             try r.save(try a.print("journal.restoring:{s}", .{rel}));
+        } else if (!linkMode(m)) {
+            try clearSwapIntent(r, retired);
         }
         const method = if (done_already)
             (if (s(pyfmt.get(m, "rollback_method")).len > 0) s(pyfmt.get(m, "rollback_method")) else "recovered")
@@ -3376,12 +3610,12 @@ fn rollbackSteps(r: *R) E!void {
     for (r.list("links_plan"), 0..) |l, k| {
         if (!pyfmt.truthy(pyfmt.get(l, "created"))) continue;
         const path = s(pyfmt.get(l, "live_path"));
-        if (isKind(path, "symlink") and std.mem.eql(u8, readlinkText(a, path), s(pyfmt.get(l, "target")))) {
+        if (try linkMatches(a, path, s(pyfmt.get(l, "target")))) {
             try hit(r, r.faults(), try a.print("rollback.unlink:{s}", .{s(pyfmt.get(l, "rel"))}));
             sys.unlinkat(fsx.cwd, path, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, path)});
         }
-        const parent = std.fs.path.dirname(path) orelse "/";
-        atomic.fsyncDir(parent) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, parent)});
+        const parent = std.fs.path.dirname(path) orelse ".";
+        atomic.fsyncDir(resolveRecordedPrefix(r, parent)) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, parent)});
         r.setItem("links_plan", k, "created", .{ .bool = false });
         r.setItem("links_plan", k, "status", Py.s("removed"));
     }
@@ -3403,11 +3637,18 @@ fn restorePublished(r: *R) E!void {
         const live_is = lr != null and std.mem.eql(u8, lr.?, run_id);
         const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
         if (linkMode(m)) {
-            try retargetLive(r, live, retired, try r.a.print("rollback-recover:{s}", .{s(pyfmt.get(m, "rel"))}));
+            const published = s(pyfmt.get(m, "new_target"));
+            if (published.len != 0) {
+                const current = readlinkText(r.a, live) catch return r.osFail("cannot read symbolic link {s}", .{live});
+                if (!std.mem.eql(u8, current, published)) try retargetLive(r, live, published, try r.a.print("rollback-recover:{s}", .{s(pyfmt.get(m, "rel"))}));
+            }
         } else if (!live_is and retired_is) {
+            try clearSwapIntent(r, retired);
             _ = try swapPair(r, live, retired, .{}, try r.a.print("rollback-recover:{s}", .{s(pyfmt.get(m, "rel"))}));
         } else if (!(live_is and !retired_is)) {
             return r.intervene("cannot restore published tree for {s}", .{s(pyfmt.get(m, "rel"))});
+        } else {
+            try clearSwapIntent(r, retired);
         }
         try writeNewModule(r, m, .{});
         r.setItem("modules_plan", i, "status", Py.s("published"));
@@ -3416,10 +3657,13 @@ fn restorePublished(r: *R) E!void {
 }
 
 /// _rolling_back: the refusal for a run an interrupted rollback --to marked.
+/// A missing target is not the string None: only a recorded generation name
+/// is a --to resume.
 fn rollingBack(a: Allocator, j: Py) []const u8 {
-    var target: std.ArrayList(u8) = .empty;
-    pyfmt.str(&target, a, pyfmt.get(j, "rollback_to")) catch oom();
-    return a.print("run {s} is rolling back to {s}; run rollback --to {s} to finish", .{ s(pyfmt.get(j, "run_id")), target.items, target.items }) catch oom();
+    const to = pyfmt.get(j, "rollback_to");
+    if (to == null or to.? != .str or to.?.str.len == 0)
+        return a.print("run {s} has an interrupted rollback; run rollback again", .{s(pyfmt.get(j, "run_id"))}) catch oom();
+    return a.print("run {s} is rolling back to {s}; run rollback --to {s} to finish", .{ s(pyfmt.get(j, "run_id")), to.?.str, to.?.str }) catch oom();
 }
 
 fn pyStr(a: Allocator, v: ?Py) []const u8 {
@@ -3492,6 +3736,8 @@ fn runsOver(r: *R, journals: []const Py, target: Py) E![]Run {
     for (journals) |j| {
         if (isRetire(j) or std.mem.eql(u8, s(pyfmt.get(j, "run_id")), gen)) continue;
         const state_name = pyfmt.get(j, "state");
+        // A finished rolled_back run stays finished. Only rolling_back is
+        // an interrupted --to that the same command must resume.
         const pick = if (admin.eqlStr(state_name, "rolling_back"))
             true
         else if (admin.eqlStr(state_name, "complete") and completedLess(target, j)) blk: {
@@ -3726,6 +3972,10 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
     var methods: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (chains.keys(), chains.values(), 0..) |live, chain, k| {
         const items = chain.items;
+        for (0..stages[k]) |done_idx| {
+            const done_m = planItem(runs, items[done_idx]);
+            try clearSwapIntent(r, s(pyfmt.get(done_m, "retired")));
+        }
         for (stages[k]..items.len) |index| {
             const m = planItem(runs, items[index]);
             const rel = s(pyfmt.get(m, "rel"));
@@ -3759,12 +4009,12 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
         for (r.list("links_plan"), 0..) |l, i| {
             if (!pyfmt.truthy(pyfmt.get(l, "created"))) continue;
             const path = s(pyfmt.get(l, "live_path"));
-            if (isKind(path, "symlink") and std.mem.eql(u8, readlinkText(a, path), s(pyfmt.get(l, "target")))) {
+            if (try linkMatches(a, path, s(pyfmt.get(l, "target")))) {
                 try hit(r, r.faults(), try a.print("rollback.unlink:{s}", .{s(pyfmt.get(l, "rel"))}));
                 sys.unlinkat(fsx.cwd, path, 0) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, path)});
             }
-            const parent = std.fs.path.dirname(path) orelse "/";
-            atomic.fsyncDir(parent) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, parent)});
+            const parent = std.fs.path.dirname(path) orelse ".";
+            atomic.fsyncDir(resolveRecordedPrefix(r, parent)) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, parent)});
             r.setItem("links_plan", i, "created", .{ .bool = false });
             r.setItem("links_plan", i, "status", Py.s("removed"));
         }
@@ -4108,7 +4358,7 @@ test "dryRunEnv asks EasyBuild for basic output, and the build keeps the caller'
     const env: probe.Env = .{ .envp = parent };
     var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
     var r: R = .{ .a = a, .env = env, .ctx = &ctx, .spec = .{ .software = "/s", .modules = "/m", .state_root = "/st", .eb_args = &.{} } };
-    try std.testing.expectEqualStrings("basic", T.style(try dryRunEnv(&r)).?);
+    try std.testing.expectEqualStrings("basic", T.style(try dryRunEnv(&r, "/tmp")).?);
     try std.testing.expectEqualStrings("rich", T.style(try childEnv(&r, env, "/gen/software", "/gen/modules", "/m")).?);
 }
 
@@ -4295,6 +4545,17 @@ fn writeBytes(path: []const u8, data: []const u8) !void {
     try sys.writeAll(fd, data);
 }
 
+/// Journal version 2, bound to `dir`'s device and inode. `acl1` is `-` or
+/// the hex of one access-list value.
+fn writeSealAt(journal_path: []const u8, dir: []const u8, mode: u32, acl1: []const u8) !void {
+    const st = try fsx.statAt(fsx.cwd, dir, false);
+    var buf: [192]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "ebsr-seal 2\nmode {d}\ndev {d}\nino {d}\n0 -\n1 {s}\n2 -\n", .{ mode, st.dev, st.ino, acl1 });
+    try writeBytes(journal_path, text);
+}
+
+const seal_acl_nfs4 = "736974652d6e6673342d61636c";
+
 fn linkTo(target: []const u8, path: []const u8) !void {
     var zt: [sys.path_max:0]u8 = undefined;
     var zp: [sys.path_max:0]u8 = undefined;
@@ -4358,7 +4619,7 @@ test "a failed flush of the source parent after a cross-directory rename is repo
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var fused = try faultmount.mount(a, "stage-source", "/generations/r1/software/demo");
+    var fused = try faultmount.mountSkipping(a, "stage-source", "/generations/r1/software/demo", 1);
     defer fused.stop();
     const staged = try std.fs.path.join(a, &.{ fused.mnt, "generations/r1/software/demo/1" });
     const live = try std.fs.path.join(a, &.{ fused.mnt, "software/demo/1" });
@@ -4464,7 +4725,7 @@ test "a retry flushes the source parent again after the rename" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var fused = try faultmount.mount(a, "stage-retry", "/generations/r1/software/demo");
+    var fused = try faultmount.mountSkipping(a, "stage-retry", "/generations/r1/software/demo", 1);
     defer fused.stop();
     const staged = try std.fs.path.join(a, &.{ fused.mnt, "generations/r1/software/demo/1" });
     const live = try std.fs.path.join(a, &.{ fused.mnt, "software/demo/1" });
@@ -5352,8 +5613,9 @@ fn zEnv(a: Allocator, comptime fmt: []const u8, args: anytype) [*:0]const u8 {
 }
 
 fn pauseMs(ms: u64) void {
-    var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    _ = linux.nanosleep(&ts, null);
+    var req: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    var rem: linux.timespec = undefined;
+    while (linux.errno(linux.nanosleep(&req, &rem)) == .INTR) req = rem;
 }
 
 fn silenceStdout() void {
@@ -5388,7 +5650,26 @@ const KillPoint = enum {
     }
 };
 
+fn waitChild(child: linux.pid_t, status: *i32, flags: u32) !usize {
+    while (true) {
+        const wr = linux.waitpid(child, status, flags);
+        switch (linux.errno(wr)) {
+            .SUCCESS => return wr,
+            .INTR => continue,
+            else => return error.Wait,
+        }
+    }
+}
+
+fn stopChild(child: linux.pid_t, status: *i32) void {
+    _ = linux.kill(-child, linux.SIG.KILL);
+    _ = linux.kill(child, linux.SIG.KILL);
+    while (linux.errno(linux.waitpid(child, status, 0)) == .INTR) {}
+}
+
 fn childRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: []const u8) void {
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @intCast(@backingInt(linux.SIG.KILL)), 0, 0, 0);
+    if (linux.getppid() == 1) linux.exit_group(2);
     _ = linux.setsid();
     silenceStdout();
     switch (point) {
@@ -5423,13 +5704,12 @@ fn childRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: 
 fn reap(child: linux.pid_t, status: *i32) !void {
     var spins: usize = 0;
     while (spins < 4000) : (spins += 1) {
-        const wr = linux.waitpid(child, status, linux.W.NOHANG);
+        const wr = waitChild(child, status, linux.W.NOHANG) catch return error.Wait;
         if (wr == child) return;
         if (wr != 0) return error.Wait;
         pauseMs(10);
     }
-    _ = linux.kill(child, linux.SIG.KILL);
-    _ = linux.waitpid(child, status, 0);
+    stopChild(child, status);
     return error.ChildHung;
 }
 
@@ -5443,19 +5723,17 @@ fn forkRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: [
         var spins: usize = 0;
         const paused = while (spins < 4000) : (spins += 1) {
             if (std.mem.eql(u8, kind(ready), "file")) break true;
-            const wr = linux.waitpid(child, &status, linux.W.NOHANG);
+            const wr = waitChild(child, &status, linux.W.NOHANG) catch return error.Wait;
             if (wr == child) break false;
             if (wr != 0) return error.Wait;
             pauseMs(10);
         } else false;
         if (!paused) {
-            _ = linux.kill(child, linux.SIG.KILL);
-            _ = linux.waitpid(child, &status, 0);
+            stopChild(child, &status);
             std.debug.print("{s}: rollback never paused\n", .{@tagName(point)});
             return error.NeverPaused;
         }
-        _ = linux.kill(child, linux.SIG.KILL);
-        if (linux.errno(linux.waitpid(child, &status, 0)) != .SUCCESS) return error.Wait;
+        stopChild(child, &status);
         const bits: u32 = @bitCast(status);
         if (bits & 0x7f != @backingInt(linux.SIG.KILL)) return error.NotKilled;
         return;
@@ -5891,8 +6169,6 @@ test "a symlink ancestor of the software prefix is followed" {
     try std.testing.expect(isKind(try std.fs.path.join(a, &.{ root, "link" }), "symlink"));
 }
 
-const seal_journal_text = "ebsr-seal 1\nmode 365\n0 -\n1 -\n2 -\n";
-
 const SealedPaths = struct {
     root: []const u8,
     gen: []const u8,
@@ -6194,7 +6470,7 @@ test "a resume restores a sealed directory from its journal" {
     try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
     try writeBytes(try std.fs.path.join(a, &.{ tree.staged, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
     sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
-    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    try writeSealAt(try journalBeside(a, tree.staged), tree.dest, 365, "-");
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     const item = Py{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "rel", .value = Py.s("demo/1") },
@@ -6321,7 +6597,7 @@ test "a resumed seal flushes the journal parent before the write bit returns" {
     const tree = try sealedPaths(a, "arm-parent-sync");
     defer releaseSealed(a, tree);
     try chmod(tree.staged, 0o555);
-    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    try writeSealAt(try journalBeside(a, tree.staged), tree.staged, 365, "-");
     const held = try pinStageParent(tree.gen, tree.staged);
     defer sys.close(held.fd);
     const fd = try fsx.openDir(held.fd, held.name, false);
@@ -6393,7 +6669,7 @@ test "a resume restores the sealed directory before the destination parent is fl
     try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
     try chmod(tree.staged, 0o755);
     sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
-    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    try writeSealAt(try journalBeside(a, tree.staged), tree.dest, 365, "-");
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     const item = Py{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "rel", .value = Py.s("demo/1") },
@@ -6433,7 +6709,7 @@ test "a resume drops the journal only after the destination parent is flushed" {
     defer releaseSealed(a, tree);
     try writeBytes(try std.fs.path.join(a, &.{ tree.staged, "PAYLOAD" }), "x\n");
     sys.renameat(fsx.cwd, tree.staged, fsx.cwd, tree.dest) catch |err| return err;
-    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    try writeSealAt(try journalBeside(a, tree.staged), tree.dest, 365, "-");
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     const item = Py{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "rel", .value = Py.s("demo/1") },
@@ -6580,8 +6856,6 @@ test "a sealed completion stamp flushes the directory only after its mode return
     try std.testing.expect(isKind(try std.fs.path.join(a, &.{ staged, ".eb-staged-rebuild-complete" }), "file"));
 }
 
-const parent_journal_text = "ebsr-seal 1\nmode 493\n0 -\n1 736974652d6e6673342d61636c\n2 -\n";
-
 const ParentFlush = struct {
     var real: *const fn (sys.fd_t) usize = undefined;
     var dest_dev: u64 = 0;
@@ -6635,7 +6909,7 @@ fn plantParentJournal(dir: []const u8, journal_path: []const u8) !void {
     const n = atomic.ops.fgetxattr(fd, atomic.acl_attributes[1], &buf);
     try std.testing.expect(linux.errno(n) == .SUCCESS);
     try std.testing.expect(!std.mem.eql(u8, buf[0..n], "site-nfs4-acl"));
-    try writeBytes(journal_path, parent_journal_text);
+    try writeSealAt(journal_path, dir, 493, seal_acl_nfs4);
 }
 
 fn parentAcl(dir: []const u8, buf: *[80]u8) ![]const u8 {
@@ -6684,7 +6958,9 @@ fn parentJournals(a: Allocator, label: []const u8, case: ParentCase) !void {
         try atomic.makedirs(source);
         try atomic.makedirs(retired);
         try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
-        if (case != .retry_gone) try writeBytes(try journalBeside(a, staged), seal_journal_text);
+        // The directory has already moved. The journal stays beside the staged
+        // name and records the inode that now lives at `retired`.
+        if (case != .retry_gone) try writeSealAt(try journalBeside(a, staged), retired, 365, "-");
         if (case == .retry_sealed) try chmod(retired, 0o555);
     }
     const previous = atomic.ops.*;
@@ -6821,7 +7097,7 @@ fn ownJournalCase(a: Allocator, label: []const u8, case: OwnCase) !void {
     try atomic.makedirs(child);
     if (case == .undo) try atomic.makedirs(std.fs.path.dirname(dest).?);
     if (case != .drop) try chmod(child, 0o555);
-    if (case != .undo) try writeBytes(try journalBeside(a, child), seal_journal_text);
+    if (case != .undo) try writeSealAt(try journalBeside(a, child), child, 365, "-");
     const previous = atomic.ops.*;
     defer atomic.ops.* = previous;
     installNfs4(store);
@@ -6908,8 +7184,6 @@ test "an undone sealed rename flushes a parent after its own list is back" {
     try ownJournalCase(arena_state.allocator(), "undo", .undo);
 }
 
-const parent_journal_0555 = "ebsr-seal 1\nmode 365\n0 -\n1 736974652d6e6673342d61636c\n2 -\n";
-
 const EarlySeal = struct {
     var real: *const fn (sys.fd_t) usize = undefined;
     var dev: u64 = 0;
@@ -6958,9 +7232,9 @@ fn directoryMode(path: []const u8) !u32 {
 fn plant0555Parent(a: Allocator, parent: []const u8, child: []const u8, rearm: bool) ![]const u8 {
     const seal = try journalBeside(a, parent);
     try plantParentJournal(parent, seal);
-    try writeBytes(seal, parent_journal_0555);
+    try writeSealAt(seal, parent, 365, seal_acl_nfs4);
     try chmod(child, 0o555);
-    if (rearm) try writeBytes(try journalBeside(a, child), seal_journal_text);
+    if (rearm) try writeSealAt(try journalBeside(a, child), child, 365, "-");
     return seal;
 }
 
@@ -7127,13 +7401,13 @@ test "a resumed sealed rename unlinks the journal when the parent journal record
     try atomic.makedirs(source);
     try atomic.makedirs(retired);
     try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
-    try writeBytes(child_journal, seal_journal_text);
+    try writeSealAt(child_journal, retired, 365, "-");
     try chmod(retired, 0o555);
     const previous = atomic.ops.*;
     defer atomic.ops.* = previous;
     installNfs4(store);
     try plantParentJournal(source, source_seal);
-    try writeBytes(source_seal, parent_journal_0555);
+    try writeSealAt(source_seal, source, 365, seal_acl_nfs4);
     EarlySeal.arm(try fsx.statAt(fsx.cwd, source, false), child_journal);
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     var r = freshRun(a, &ctx, .{ .dict = &.{} });
@@ -7295,7 +7569,7 @@ fn undoneParentJournals(a: Allocator, label: []const u8, which: UndoWatch) !void
         sys.unlinkat(fsx.cwd, source_seal, 0) catch {};
         sys.unlinkat(fsx.cwd, dest_seal, 0) catch {};
     }
-    try writeBytes(try journalBeside(a, tree.staged), seal_journal_text);
+    try writeSealAt(try journalBeside(a, tree.staged), tree.staged, 365, "-");
     const previous = atomic.ops.*;
     defer atomic.ops.* = previous;
     installNfs4(store);
@@ -7352,7 +7626,7 @@ test "a second finish restores a parent list after a failed write-back" {
         sys.unlinkat(fsx.cwd, parent_seal, 0) catch {};
     }
     try atomic.makedirs(child);
-    try writeBytes(child_seal, seal_journal_text);
+    try writeSealAt(child_seal, child, 365, "-");
     const previous = atomic.ops.*;
     defer atomic.ops.* = previous;
     installNfs4(store);
@@ -7479,7 +7753,7 @@ fn setupUndo(a: Allocator, label: []const u8) !UndoSetup {
     const source_seal = try journalBeside(a, source);
     const dest_seal = try journalBeside(a, dest_dir);
     const store = try std.fmt.allocPrint(a, "/tmp/esr-wb-{s}-{d}", .{ label, linux.getpid() });
-    try writeBytes(child_journal, seal_journal_text);
+    try writeSealAt(child_journal, tree.staged, 365, "-");
     const previous = atomic.ops.*;
     installNfs4(store);
     errdefer atomic.ops.* = previous;
@@ -7526,7 +7800,7 @@ fn setupParentChild(a: Allocator, label: []const u8, seal_child: bool) !ParentCh
     const store = try std.fmt.allocPrint(a, "/tmp/esr-pc-{s}-store-{d}", .{ label, linux.getpid() });
     try atomic.makedirs(child);
     if (seal_child) try chmod(child, 0o555);
-    try writeBytes(child_journal, seal_journal_text);
+    try writeSealAt(child_journal, child, 365, "-");
     const previous = atomic.ops.*;
     installNfs4(store);
     errdefer atomic.ops.* = previous;
@@ -7734,7 +8008,7 @@ test "a non-writable parent is owner-writable while its access list is stored" {
     defer hold.cleanup();
     endSealWatch();
     defer endSealWatch();
-    try writeBytes(hold.parent_journal, parent_journal_0555);
+    try writeSealAt(hold.parent_journal, hold.parent, 365, seal_acl_nfs4);
     try chmod(hold.parent, 0o555);
     acl_watch = (try fsx.statAt(fsx.cwd, hold.parent, false)).ino;
     acl_saw_writable = false;
@@ -7877,7 +8151,7 @@ fn releaseCrash(a: Allocator, tree: CrashPaths) void {
 
 fn plantRecorded0555(parent: []const u8, journal: []const u8) !void {
     try plantParentJournal(parent, journal);
-    try writeBytes(journal, parent_journal_0555);
+    try writeSealAt(journal, parent, 365, seal_acl_nfs4);
 }
 
 fn modelList(path: []const u8) !void {
@@ -7990,7 +8264,7 @@ test "a resumed finish drops a child journal while its parent stays writable" {
     const tree = try crashPaths(a, "before-drop");
     defer releaseCrash(a, tree);
     try atomic.makedirs(tree.child);
-    try writeBytes(tree.child_journal, seal_journal_text);
+    try writeSealAt(tree.child_journal, tree.child, 365, "-");
     installNfs4(tree.store);
     try plantRecorded0555(tree.parent, tree.parent_journal);
     try armCrash(tree.parent, tree.child_journal, true);
@@ -8104,7 +8378,7 @@ test "a resumed sealed rename ends at the recorded parent mode after a crash bet
     try atomic.makedirs(source);
     try atomic.makedirs(retired);
     try writeBytes(try std.fs.path.join(a, &.{ retired, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
-    try writeBytes(child_journal, seal_journal_text);
+    try writeSealAt(child_journal, retired, 365, "-");
     installNfs4(store);
     try plantRecorded0555(source, source_seal);
     try plantParentJournal(dest, dest_seal);

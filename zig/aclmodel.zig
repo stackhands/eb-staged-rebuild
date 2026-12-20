@@ -49,6 +49,24 @@ var model: Model = undefined;
 var store_path: []const u8 = "";
 var fault: ?Fault = null;
 
+const Created = struct { fd: i32, ino: u64 };
+var created_marks: [32]Created = undefined;
+var created_len: usize = 0;
+var created_at: usize = 0;
+
+fn markCreated(fd: sys.fd_t) void {
+    const st = fsx.fstat(fd) catch return;
+    created_marks[created_at % created_marks.len] = .{ .fd = fd, .ino = st.ino };
+    created_at += 1;
+    if (created_len < created_marks.len) created_len += 1;
+}
+
+fn isMarked(fd: sys.fd_t) bool {
+    const st = fsx.fstat(fd) catch return false;
+    for (created_marks[0..created_len]) |m| if (m.fd == fd and m.ino == st.ino) return true;
+    return false;
+}
+
 fn A() std.mem.Allocator {
     return arena_state.allocator();
 }
@@ -174,8 +192,10 @@ fn writeNative(at: *Attrs, value: []const u8) void {
 
 /// An attribute change updates ctime, as on a real file system.
 fn touch(fd: sys.fd_t) void {
-    const st = fsx.fstat(fd) catch return;
-    _ = linux.fchmod(fd, @intCast(st.perm()));
+    const omit: linux.timespec = .{ .sec = 0, .nsec = 1073741822 };
+    const now: linux.timespec = .{ .sec = 0, .nsec = 1073741823 };
+    const ts = [2]linux.timespec{ omit, now };
+    _ = linux.futimens(fd, &ts);
 }
 
 fn err(e: linux.E) usize {
@@ -196,16 +216,32 @@ fn faultFor(op: []const u8, fd: sys.fd_t) linux.E {
     if (!std.mem.eql(u8, f.op, op)) return .SUCCESS;
     const p = fdPath(fd);
     if (f.path) |want| if (!std.mem.eql(u8, p, want)) return .SUCCESS;
-    if (f.under) |dir| if (!(p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/')) return .SUCCESS;
-    if (f.suffix) |sfx| if (!std.mem.endsWith(u8, p, sfx)) return .SUCCESS;
+    if (f.under) |dir| if (!faultUnder(p, dir) and !(p.len == 0 and isMarked(fd))) return .SUCCESS;
+    if (f.suffix) |sfx| {
+        // Publication used to plant `name.new`. The writer now uses an
+        // exclusive temp or an O_TMPFILE inode (`ops.created` marks it)
+        // whose /proc path does not end in `.new`. That suffix still names
+        // this replacement file.
+        const named = std.mem.endsWith(u8, p, sfx);
+        const replacement = std.mem.eql(u8, sfx, ".new") and (std.mem.endsWith(u8, p, ".tmp") or isMarked(fd));
+        if (!named and !replacement) return .SUCCESS;
+    }
     f.seen += 1;
     if (f.nth != 0 and f.seen != f.nth) return .SUCCESS;
     return f.errno;
 }
 
-fn indexOf(name: [:0]const u8) usize {
+fn faultUnder(path: []const u8, dir: []const u8) bool {
+    var p = path;
+    const deleted = " (deleted)";
+    if (std.mem.endsWith(u8, p, deleted)) p = p[0 .. p.len - deleted.len];
+    if (std.mem.eql(u8, p, dir)) return true;
+    return p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/';
+}
+
+fn indexOf(name: [:0]const u8) ?usize {
     for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
-    return POSIX;
+    return null;
 }
 
 // ---- the calls ---------------------------------------------------------------
@@ -229,7 +265,7 @@ fn mGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
     const e = faultFor("getxattr", fd);
     if (e != .SUCCESS) return err(e);
     var s = load();
-    const i = indexOf(name);
+    const i = indexOf(name) orelse return err(.NODATA);
     if (attrsOf(&s, fd)[i]) |v| {
         if (v.len > buf.len) return err(.RANGE);
         @memcpy(buf[0..v.len], v);
@@ -242,7 +278,7 @@ fn mGet(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
 fn mSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
     const e = faultFor("setxattr", fd);
     if (e != .SUCCESS) return err(e);
-    const i = indexOf(name);
+    const i = indexOf(name) orelse return err(.OPNOTSUPP);
     if (!model.supported[i]) return err(.OPNOTSUPP);
     var s = load();
     const at = attrsOf(&s, fd);
@@ -255,7 +291,7 @@ fn mSet(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
 fn mRemove(fd: sys.fd_t, name: [:0]const u8) usize {
     const e = faultFor("removexattr", fd);
     if (e != .SUCCESS) return err(e);
-    const i = indexOf(name);
+    const i = indexOf(name) orelse return err(.OPNOTSUPP);
     var s = load();
     const at = attrsOf(&s, fd);
     if (!model.supported[i]) return err(.OPNOTSUPP);
@@ -273,10 +309,11 @@ fn mChmod(fd: sys.fd_t, mode: u32) usize {
     const e = faultFor("fchmod", fd);
     if (e != .SUCCESS) return err(e);
     const rc = linux.fchmod(fd, @intCast(mode));
+    if (linux.errno(rc) != .SUCCESS) return rc;
     var s = load();
     const at = attrsOf(&s, fd);
     if (model.chmod_rewrites and at[model.native] != null) {
-        writeNative(at, A().print("chmod-regenerated:{o}", .{mode}) catch unreachable);
+        writeNative(at, A().print("chmod-regenerated:{o}", .{mode & 0o777}) catch unreachable);
         save(s);
     }
     return rc;
@@ -285,6 +322,7 @@ fn mChmod(fd: sys.fd_t, mode: u32) usize {
 /// A new temporary file starts with no attributes, whatever an earlier
 /// file with the same inode number had.
 fn mCreated(fd: sys.fd_t) void {
+    markCreated(fd);
     var s = load();
     attrsOf(&s, fd).* = .{ null, null, null };
     save(s);

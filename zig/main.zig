@@ -302,7 +302,7 @@ fn needsIntervention(comptime f: []const u8, args: anytype) noreturn {
 
 /// load_journal with its schema checks.
 pub fn loadJournal(a: Allocator, path: []const u8) Py {
-    const f = pathwalk.openFile(path, true) catch |err| needsIntervention("journal cannot be read: {s}: {s}", .{ path, osError(a, err, path) });
+    const f = pathwalk.openFile(path, false) catch |err| needsIntervention("journal cannot be read: {s}: {s}", .{ path, osError(a, err, path) });
     defer sys.close(f.fd);
     return loadJournalFd(a, f.fd, path);
 }
@@ -360,6 +360,8 @@ pub fn requireDirectorySwap(a: Allocator, j: Py) void {
     };
     for (items) |m| {
         if (m != .dict) needsIntervention("journal modules_plan entry is not an object", .{});
+        // A missing key is a generation-pointer plan. An empty or non-string
+        // value is "does not record FIELD", which checkRunJournal names.
         if (pyfmt.get(m, "live_software") == null or pyfmt.get(m, "retired") == null)
             needsIntervention("journal does not record a directory swap; a generation-pointer plan is not applied", .{});
     }
@@ -391,20 +393,46 @@ pub fn runJournals(a: Allocator, state_root: []const u8) []const Py {
 fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py {
     var found: std.ArrayList(Py) = .empty;
     const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
-    const runs_st = fsx.statAtFlags(fsx.cwd, runs, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return &.{};
-    if (!runs_st.isDir()) return &.{};
-    const fd = pathwalk.openDir(runs, true) catch |err| refuse("{s}", .{osError(a, err, runs)});
+    const fd = pathwalk.openDir(runs, false) catch |err| switch (err) {
+        // A missing runs directory, or a file where that directory would be,
+        // is an empty list. An unreadable directory is still a refusal.
+        error.NotFound, error.NotDir => return &.{},
+        else => refuse("{s}", .{osError(a, err, runs)}),
+    };
     defer sys.close(fd);
     var names: std.ArrayList([]const u8) = .empty;
     var dir_buf: [64 * 1024]u8 align(8) = undefined;
     var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
-    while (it.next() catch |err| refuse("{s}", .{osError(a, err, runs)})) |e| names.append(a, a.dupe(u8, e.name) catch continue) catch oom();
+    while (it.next() catch |err| refuse("{s}", .{osError(a, err, runs)})) |e| {
+        if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+        const st = fsx.statAtFlags(fd, e.name, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch |err| refuse("{s}", .{osError(a, err, runs)});
+        if (st.isLink() or !st.isDir()) continue;
+        names.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
+    }
     std.mem.sort([]const u8, names.items, {}, lessName);
     for (names.items) |n| {
-        const p = std.fs.path.join(a, &.{ runs, n, "journal.json" }) catch continue;
-        const st = fsx.statAtFlags(fsx.cwd, p, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch continue;
-        if (!st.isReg()) continue;
-        const j = if (checked) admin.loadOwnJournal(a, p) else loadJournal(a, p);
+        const run_fd = sys.openat(fd, n, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| refuse("{s}", .{osError(a, err, n)});
+        defer sys.close(run_fd);
+        const opened = fsx.openRegularNoAtime(run_fd, "journal.json", false) catch |err| switch (err) {
+            error.NotFound => continue,
+            else => refuse("{s}", .{osError(a, err, n)}),
+        };
+        defer sys.close(opened.fd);
+        if (!opened.stat.isReg()) continue;
+        const p = std.fs.path.join(a, &.{ runs, n, "journal.json" }) catch oom();
+        if (checked) {
+            const dir_st = fsx.fstat(run_fd) catch |err| refuse("{s}", .{osError(a, err, n)});
+            const euid = linux.geteuid();
+            if (dir_st.uid != euid)
+                refuse("run directory {s} belongs to uid {d}, not to uid {d}, which runs this command; it is not read", .{ std.fs.path.dirname(p).?, dir_st.uid, euid });
+            if (dir_st.perm() & 0o022 != 0)
+                refuse("run directory {s} has mode {o:0>4}, which lets group or others write it; it is not read. Check it, then remove that access with chmod go-w", .{ std.fs.path.dirname(p).?, dir_st.perm() });
+            if (opened.stat.uid != euid)
+                refuse("journal {s} belongs to uid {d}, not to uid {d}, which runs this command; it is not read", .{ p, opened.stat.uid, euid });
+            if (opened.stat.perm() & 0o022 != 0)
+                refuse("journal {s} has mode {o:0>4}, which lets group or others write it; it is not read. Check it, then remove that access with chmod go-w", .{ p, opened.stat.perm() });
+        }
+        const j = loadJournalFd(a, opened.fd, p);
         if (checked) admin.checkRunJournal(a, state_root, n, j);
         found.append(a, j) catch oom();
     }
@@ -481,7 +509,7 @@ fn statusDocument(a: Allocator, journals: []const Py) Py {
 
 fn cmdStatus(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     const sr = StateRoot.of(env, status_usage, status_help);
-    const state_root = sub.value("state-root") orelse sr.default.?;
+    const state_root = nonEmpty(sub.value("state-root")) orelse sr.default orelse refuse("--state-root is required", .{});
     var journals = listJournals(a, state_root);
     if (sub.positional(0)) |want| {
         var keep: std.ArrayList(Py) = .empty;
@@ -920,7 +948,7 @@ fn adminCtx(a: Allocator, env: probe.Env) admin.Ctx {
 }
 
 fn stateRootOf(sub: *const argparse.Parsed, sr: StateRoot) []const u8 {
-    return sub.value("state-root") orelse sr.default.?;
+    return nonEmpty(sub.value("state-root")) orelse sr.default orelse refuse("--state-root is required", .{});
 }
 
 fn cmdRetire(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
@@ -947,9 +975,13 @@ fn cmdRollback(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     const run_id = sub.positional(0);
     const to = sub.value("to");
     const latest = sub.seen("latest");
+    if (to != null and to.?.len == 0) refuse("--to is empty", .{});
+    // @intFromBool is u1; two selectors set at once overflow that type.
+    const selectors: usize = @as(usize, @intFromBool(run_id != null)) + @as(usize, @intFromBool(to != null)) + @as(usize, @intFromBool(latest));
     var need: std.ArrayList([]const u8) = .empty;
-    if (sub.value("state-root") == null and sr.default == null) need.append(a, "--state-root") catch oom();
-    if (run_id == null and to == null and !latest) need.append(a, "run_id") catch oom();
+    if (nonEmpty(sub.value("state-root")) == null and sr.default == null) need.append(a, "--state-root") catch oom();
+    if (selectors == 0) need.append(a, "run_id") catch oom();
+    if (selectors > 1) refuse("give one of a run id, --latest and --to GEN", .{});
     if (need.items.len > 0) requiredError(sr.usage, prog ++ " rollback", need.items, a);
     const timeout: ?f64 = if (sub.value("lock-timeout")) |v| parseLockTimeout(v) catch unreachable else null;
     var ctx = adminCtx(a, env);
@@ -995,7 +1027,7 @@ fn cmdRun(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     if (software == null or modules == null)
         refuse("--software and --modules (or EASYBUILD_INSTALLPATH_SOFTWARE and EASYBUILD_INSTALLPATH_MODULES) are required", .{});
     const state_root = nonEmpty(sub.value("state-root")) orelse nonEmpty(env.get("EB_STAGED_REBUILD_STATE_ROOT")) orelse
-        (std.fs.path.join(a, &.{ std.fs.path.dirname(admin.abspath(a, software.?)) orelse "/", ".eb-staged-rebuild" }) catch "");
+        (std.fs.path.join(a, &.{ std.fs.path.dirname(admin.abspath(a, software.?)) orelse "/", ".eb-staged-rebuild" }) catch oom());
     var eb_args = sub.remainder;
     if (eb_args.len > 0 and std.mem.eql(u8, eb_args[0], "--")) eb_args = eb_args[1..];
     const has_positional = for (eb_args) |x| {

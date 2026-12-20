@@ -32,9 +32,31 @@ pub fn sonameOf(a: Allocator, fd: sys.fd_t) ?[]const u8 {
     return a.dupe(u8, name) catch null;
 }
 
+/// Open `name` in `dir`. A final symlink is followed only when its target
+/// is one path component in the same directory, so a link cannot escape
+/// `lib` or `lib64`. Anything else is skipped.
+fn openLibrary(dir: sys.fd_t, name: []const u8) ?struct { fd: sys.fd_t, stat: fsx.Stat } {
+    if (fsx.openRegularNoAtime(dir, name, false)) |opened| {
+        return .{ .fd = opened.fd, .stat = opened.stat };
+    } else |err| switch (err) {
+        error.SymLink => {},
+        else => return null,
+    }
+    var buf: [sys.path_max]u8 = undefined;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return null;
+    const n = sys.call(linux.readlinkat, .{ dir, z.ptr, &buf, buf.len }) catch return null;
+    if (n == 0 or n >= buf.len) return null;
+    const target = buf[0..n];
+    if (std.mem.findScalar(u8, target, '/') != null) return null;
+    if (std.mem.eql(u8, target, ".") or std.mem.eql(u8, target, "..")) return null;
+    const opened = fsx.openRegularNoAtime(dir, target, false) catch return null;
+    return .{ .fd = opened.fd, .stat = opened.stat };
+}
+
 /// The SONAMEs found in `tree`/lib and `tree`/lib64, sorted, each once. A
-/// symbolic link is followed; an entry that is not a readable ELF object
-/// with a SONAME adds nothing.
+/// symbolic link is followed when it stays in the same directory; an entry
+/// that is not a readable ELF object with a SONAME adds nothing.
 pub fn collect(a: Allocator, tree: []const u8) Allocator.Error![]const []const u8 {
     var found: std.StringArrayHashMapUnmanaged(void) = .empty;
     var dir_buf: [64 * 1024]u8 align(8) = undefined;
@@ -46,8 +68,7 @@ pub fn collect(a: Allocator, tree: []const u8) Allocator.Error![]const []const u
         defer it.deinit(a);
         while (it.next() catch null) |e| {
             if (e.name.len == 0) continue;
-            const path = try std.fs.path.join(a, &.{ dir_path, e.name });
-            const f = pathwalk.openFile(path, true) catch continue;
+            const f = openLibrary(dir, e.name) orelse continue;
             defer sys.close(f.fd);
             if (!f.stat.isReg()) continue;
             const name = sonameOf(a, f.fd) orelse continue;
@@ -90,8 +111,8 @@ pub const Digest = struct { name: []const u8, sha256: []const u8 };
 
 /// The regular files whose name holds `.so` directly in `tree`/lib and
 /// `tree`/lib64, each as `lib/NAME` or `lib64/NAME` with its digest, sorted by
-/// name. A link is followed. A file or directory that cannot be read adds
-/// nothing.
+/// name. A same-directory link is followed and hashed under the link's name.
+/// A file or directory that cannot be read adds nothing.
 pub fn digests(a: Allocator, tree: []const u8) Allocator.Error![]const Digest {
     var found: std.ArrayList(Digest) = .empty;
     var dir_buf: [64 * 1024]u8 align(8) = undefined;
@@ -104,8 +125,7 @@ pub fn digests(a: Allocator, tree: []const u8) Allocator.Error![]const Digest {
         defer it.deinit(a);
         while (it.next() catch null) |e| {
             if (so_finder.find(e.name) == null) continue;
-            const path = try std.fs.path.join(a, &.{ dir_path, e.name });
-            const f = pathwalk.openFile(path, true) catch continue;
+            const f = openLibrary(dir, e.name) orelse continue;
             defer sys.close(f.fd);
             if (!f.stat.isReg()) continue;
             const sha = fileSha(f.fd) orelse continue;

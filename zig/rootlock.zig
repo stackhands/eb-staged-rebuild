@@ -12,21 +12,22 @@ const sys = common.sys;
 const fsx = common.fsx;
 const state = common.state;
 const Allocator = std.mem.Allocator;
+const oom = @import("oom.zig").oom;
 
 /// The lock's own errors, Unsafe for a symbolic link in the state root's
 /// path, and Gate for a `.lock` that is not a regular file with one hard
 /// link.
-pub const Error = state.RootLock.AcquireError || error{ Unsafe, Gate };
+pub const Error = state.RootLock.AcquireError || error{ Unsafe, Gate } || common.anchor.Error;
 
 /// Join `state_root` and `name` the way Python's `os.path.join` does:
 /// append `/` only when `state_root` is non-empty and does not already end
 /// with `/`.
 pub fn joinPath(a: Allocator, state_root: []const u8, name: []const u8) []const u8 {
-    if (state_root.len == 0) return name;
+    if (state_root.len == 0) return a.dupe(u8, name) catch oom();
     if (state_root[state_root.len - 1] == '/') {
-        return a.print("{s}{s}", .{ state_root, name }) catch state_root;
+        return a.print("{s}{s}", .{ state_root, name }) catch oom();
     }
-    return a.print("{s}/{s}", .{ state_root, name }) catch state_root;
+    return a.print("{s}/{s}", .{ state_root, name }) catch oom();
 }
 
 fn isLink(path: []const u8) bool {
@@ -46,15 +47,8 @@ fn offendingComponent(path: []const u8) ?[]const u8 {
     return null;
 }
 
-fn privateFile(a: Allocator, root: []const u8, name: []const u8) !bool {
-    const path = try std.fs.path.join(a, &.{ root, name });
-    defer a.free(path);
-    const st = fsx.statAt(fsx.cwd, path, false) catch return true;
-    return st.isReg() and st.nlink == 1;
-}
-
 fn privateFileAt(dir: fsx.fd_t, name: []const u8) bool {
-    const st = fsx.statAt(dir, name, false) catch return true;
+    const st = fsx.statAt(dir, name, false) catch |err| return err == error.NotFound;
     return st.isReg() and st.nlink == 1;
 }
 
@@ -100,18 +94,12 @@ pub fn acquire(a: Allocator, root: []const u8, timeout_ms: ?u32, detail: *[]cons
                 },
                 else => {
                     if (note.len > 0) a.free(note);
+                    return err;
                 },
             }
         }
     }
-    if (!(privateFile(a, normalized, ".lock") catch return error.OutOfMemory)) return error.Gate;
-    if (!(privateFile(a, normalized, ".lock.posix") catch return error.OutOfMemory)) return error.NotPrivate;
-    const lock = try state.RootLock.acquire(a, normalized, timeout_ms);
-    if (!tighten(lock.gate) or !tighten(lock.posix)) {
-        releaseAfterError(lock);
-        return error.Unexpected;
-    }
-    return lock;
+    return error.Unsafe;
 }
 
 /// Release `lock` at the end of the command that held it. A failed release
