@@ -1154,8 +1154,9 @@
    },
    "trees": {
     "demo/.1.r1": null,
-    "demo/.1.r2": "r1",
-    "demo/.1.r3": "r2",
+    "demo/.1.r2.fallback-old": "r2",
+    "demo/.1.r2.swap-intent": null,
+    "demo/.1.r3": "r1",
     "demo/1": "r3"
    }
   },
@@ -1305,7 +1306,8 @@
    "trees": {
     "demo/.1.r1": null,
     "demo/.1.r2": "r1",
-    "demo/.1.r3": "r2",
+    "demo/.1.r2.fallback-old": "r2",
+    "demo/.1.r2.swap-intent": null,
     "demo/1": "r3"
    }
   },
@@ -1380,8 +1382,9 @@
    "trees": {
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
-    "demo/.1.r3": "r1",
-    "demo/1": "r3"
+    "demo/.1.r3.fallback-old": "r3",
+    "demo/.1.r3.swap-intent": null,
+    "demo/1": "r1"
    }
   },
   "again_rc": 0,
@@ -1531,7 +1534,8 @@
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
     "demo/.1.r3": "r1",
-    "demo/1": "r3"
+    "demo/.1.r3.fallback-old": "r3",
+    "demo/.1.r3.swap-intent": null
    }
   },
   "again_rc": 0,
@@ -2805,6 +2809,7 @@
    "trees": {
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
+    "demo/.1.r2.swap-intent": null,
     "demo/.1.r3": "r1",
     "demo/1": "r3"
    }
@@ -2841,6 +2846,7 @@
    "trees": {
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
+    "demo/.1.r2.swap-intent": null,
     "demo/.1.r3": "r1",
     "demo/1": "r3"
    }
@@ -2956,6 +2962,7 @@
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
     "demo/.1.r3": "r3",
+    "demo/.1.r3.swap-intent": null,
     "demo/1": "r1"
    }
   },
@@ -2992,6 +2999,7 @@
     "demo/.1.r1": null,
     "demo/.1.r2": "r2",
     "demo/.1.r3": "r3",
+    "demo/.1.r3.swap-intent": null,
     "demo/1": "r1"
    }
   },
@@ -3737,7 +3745,8 @@
  "one module: rollback fails at rollback.swap:all/demo/1.lua.exchange.after": {
   "after": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange"
@@ -3759,7 +3768,8 @@
   "failed_rc": 2,
   "final": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange"
@@ -3781,7 +3791,8 @@
  "one module: rollback fails at rollback.swap:all/demo/1.lua.exchange.after and its restore record": {
   "after": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange"
@@ -3803,7 +3814,8 @@
   "failed_rc": 2,
   "final": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange"
@@ -5565,7 +5577,8 @@
  "one module: run fails at swap:all/demo/1.lua.exchange.after": {
   "after": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null
@@ -5586,7 +5599,8 @@
   "failed_rc": 2,
   "final": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null
@@ -5609,7 +5623,8 @@
  "one module: run fails at swap:all/demo/1.lua.exchange.after and its restore record": {
   "after": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null
@@ -5630,7 +5645,8 @@
   "failed_rc": 2,
   "final": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null
@@ -7385,6 +7401,7 @@
    "trees": {
     "app/.1.r1": null,
     "app/.1.r2": "r2",
+    "app/.1.r2.swap-intent": null,
     "app/.1.r3": "r1",
     "app/1": "r3",
     "lib/.1.r1": null,
@@ -7429,6 +7446,7 @@
    "trees": {
     "app/.1.r1": null,
     "app/.1.r2": "r2",
+    "app/.1.r2.swap-intent": null,
     "app/.1.r3": "r1",
     "app/1": "r3",
     "lib/.1.r1": null,
@@ -7573,6 +7591,7 @@
     "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r2",
+    "lib/.1.r2.swap-intent": null,
     "lib/.1.r3": "r1",
     "lib/1": "r3"
    }
@@ -7617,6 +7636,7 @@
     "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r2",
+    "lib/.1.r2.swap-intent": null,
     "lib/.1.r3": "r1",
     "lib/1": "r3"
    }
@@ -7754,6 +7774,7 @@
     "app/.1.r1": null,
     "app/.1.r2": "r2",
     "app/.1.r3": "r3",
+    "app/.1.r3.swap-intent": null,
     "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r1",
@@ -7798,6 +7819,7 @@
     "app/.1.r1": null,
     "app/.1.r2": "r2",
     "app/.1.r3": "r3",
+    "app/.1.r3.swap-intent": null,
     "app/1": "r1",
     "lib/.1.r1": null,
     "lib/.1.r2": "r1",
@@ -7942,6 +7964,7 @@
     "lib/.1.r1": null,
     "lib/.1.r2": "r2",
     "lib/.1.r3": "r3",
+    "lib/.1.r3.swap-intent": null,
     "lib/1": "r1"
    }
   },
@@ -7986,6 +8009,7 @@
     "lib/.1.r1": null,
     "lib/.1.r2": "r2",
     "lib/.1.r3": "r3",
+    "lib/.1.r3.swap-intent": null,
     "lib/1": "r1"
    }
   },
@@ -9548,7 +9572,8 @@
   "after": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange",
@@ -9575,7 +9600,8 @@
   "final": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange",
@@ -9656,7 +9682,8 @@
   "after": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange",
@@ -9683,7 +9710,8 @@
   "final": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange",
@@ -12889,7 +12917,8 @@
   "after": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null,
@@ -12915,7 +12944,8 @@
   "final": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null,
@@ -12997,7 +13027,8 @@
   "after": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange",
@@ -13023,7 +13054,8 @@
   "final": {
    "hidden": [
     ".1.r1",
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange",
@@ -13764,7 +13796,8 @@
  "verify: rollback fails at rollback.swap:all/demo/1.lua.exchange.after": {
   "after": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange"
@@ -13786,7 +13819,8 @@
   "failed_rc": 2,
   "final": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     "renameat2-exchange"
@@ -15674,7 +15708,8 @@
  "verify: run fails at swap:all/demo/1.lua.exchange.after": {
   "after": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null
@@ -15695,7 +15730,8 @@
   "failed_rc": 2,
   "final": {
    "hidden": [
-    ".1.r1"
+    ".1.r1",
+    ".1.r1.swap-intent"
    ],
    "methods": [
     null

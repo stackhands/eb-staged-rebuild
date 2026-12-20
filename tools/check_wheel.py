@@ -34,7 +34,7 @@ from pathlib import Path
 
 ARCH = r"(?:x86_64|aarch64)"
 ONE_ARCH = r"(x86_64|aarch64)"
-MANYLINUX = rf"manylinux(?:2014|2_17)_{ONE_ARCH}"
+MANYLINUX = rf"manylinux(?:1|2010|2014|_2_(?:5|12|17))_{ONE_ARCH}"
 LOCAL = rf"linux_{ONE_ARCH}"
 FREE_THREADING = "Programming Language :: Python :: Free Threading :: 3 - Stable"
 BINARY = "eb_staged_rebuild/bin/eb-staged-rebuild"

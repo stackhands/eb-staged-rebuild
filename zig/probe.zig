@@ -347,31 +347,50 @@ fn makedirs(a: Allocator, p: []const u8) !void {
 pub fn probeRenameExchange(a: Allocator, directory: []const u8) !Py {
     // A file where the probed path is reports the same EEXIST mkdir would.
     // A directory that cannot be opened (mode 000) reports that error on
-    // this path. The scratch for renameat2 is created in the parent, so a
-    // mode 0555 version directory is not written into and an absent path
-    // does not create the live prefix.
+    // this path. When the probed directory exists and is writable, the
+    // scratch for renameat2 is created inside it so probing `/tmp` or a
+    // user prefix under a root-owned parent does not touch the parent.
+    // When it is read-only (such as a sealed mode 0555 version directory)
+    // or absent, the scratch is created in its parent on the same
+    // filesystem so a sealed directory is not written into and an absent
+    // path does not create the live prefix.
+    var exists = false;
+    var dir_dev: u64 = 0;
     if (directory.len > 0) {
-        if (fsx.statAtFlags(fsx.cwd, directory, linux.AT.SYMLINK_NOFOLLOW | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask)) |st| {
+        if (fsx.statAtFlags(fsx.cwd, directory, linux.AT.SYMLINK_NOFOLLOW | linux.AT.STATX_DONT_SYNC, fsx.meta_statx_mask)) |st| {
             if (!st.isDir()) return error.Exists;
             if (pathwalk.openDir(directory, false)) |fd| {
                 sys.close(fd);
             } else |err| return err;
+            exists = true;
+            dir_dev = st.dev;
         } else |err| switch (err) {
             error.NotFound => {},
             else => return err,
         }
     }
-    const exchange_dir = std.fs.path.dirname(directory) orelse directory;
+    const parent_dir = std.fs.path.dirname(directory) orelse directory;
     // Mount facts may come from a parent when this path is absent, but the
     // reported path stays the directory the caller named.
-    const fs = filesystem(a, if (directory.len > 0 and isDir(directory)) directory else exchange_dir);
+    const fs = filesystem(a, if (exists) directory else parent_dir);
     var d: D = .empty;
     for (fs.dict) |e| put(a, &d, e.key, e.value);
     put(a, &d, "ok", .{ .bool = false });
     put(a, &d, "errno", .null);
     put(a, &d, "error", .null);
     put(a, &d, "flag", .{ .int = rename_exchange });
-    const parent = try fsx.mkdtemp(a, exchange_dir, ".rename-exchange-");
+    const parent = if (exists)
+        fsx.mkdtemp(a, directory, ".rename-exchange-") catch |err| switch (err) {
+            error.AccessDenied, error.ReadOnly => blk: {
+                if (std.mem.eql(u8, parent_dir, directory)) return err;
+                const pst = fsx.statAtFlags(fsx.cwd, parent_dir, linux.AT.STATX_DONT_SYNC, fsx.meta_statx_mask) catch return err;
+                if (pst.dev != dir_dev) return err;
+                break :blk try fsx.mkdtemp(a, parent_dir, ".rename-exchange-");
+            },
+            else => return err,
+        }
+    else
+        try fsx.mkdtemp(a, parent_dir, ".rename-exchange-");
     errdefer fsx.deleteTree(a, fsx.cwd, parent) catch {};
     const left = try std.fs.path.join(a, &.{ parent, "left" });
     const right = try std.fs.path.join(a, &.{ parent, "right" });
@@ -953,4 +972,32 @@ test "probeRenameExchange cleans up its fsx.mkdtemp scratch directory" {
     var it = fsx.DirIter.initBorrowed(dir, &dir_buf);
     defer it.deinit(a);
     try std.testing.expectEqual(@as(?fsx.Entry, null), try it.next());
+}
+
+test "probeRenameExchange works when parent is read-only or target is sealed 0555" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base = try @import("scratch_test.zig").alloc(a, "esr-probe-ro");
+    const ro_parent = try std.fs.path.join(a, &.{ base, "ro-parent" });
+    const rw_child = try std.fs.path.join(a, &.{ ro_parent, "child" });
+    const rw_parent = try std.fs.path.join(a, &.{ base, "rw-parent" });
+    const sealed_child = try std.fs.path.join(a, &.{ rw_parent, "sealed" });
+    try makedirs(a, rw_child);
+    try makedirs(a, sealed_child);
+    defer {
+        var zb: [sys.path_max:0]u8 = undefined;
+        if (sys.z(&zb, ro_parent)) |zp| _ = linux.chmod(zp.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, sealed_child)) |zs| _ = linux.chmod(zs.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, base) catch {};
+    }
+    var zbuf: [sys.path_max:0]u8 = undefined;
+    _ = linux.chmod((try sys.z(&zbuf, ro_parent)).ptr, 0o555);
+    _ = linux.chmod((try sys.z(&zbuf, sealed_child)).ptr, 0o555);
+
+    const res_rw = try probeRenameExchange(a, rw_child);
+    try std.testing.expect(get(res_rw, "ok") != null);
+
+    const res_sealed = try probeRenameExchange(a, sealed_child);
+    try std.testing.expect(get(res_sealed, "ok") != null);
 }
