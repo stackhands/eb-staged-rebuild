@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.6.3 (2026-12-20)
+
+### Fixes
+
+- Fix `probe --path` on directories with read-only parents (such as `/tmp`), accept `auditwheel` `manylinux_2_17` / `manylinux1` / `manylinux2010` wheel tags in `tools/check_wheel.py`, and update `fail_results.json` for `.swap-intent` sidecar records.
+
+
 ## 3.6.2 (2026-12-20)
 
 ### Fixes
