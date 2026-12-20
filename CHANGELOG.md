@@ -2,6 +2,14 @@
 
 <!-- towncrier release notes start -->
 
+## 3.6.2 (2026-12-20)
+
+### Fixes
+
+- Harden `eb-staged-rebuild` staging, outbox/ledger, verification, and sandbox boundaries: pin `zig-common` to `v0.22.7`, enforce `openat2`/`O_NOFOLLOW`/flock outbox pinning and canonical ledger record checks (allowing idempotent resume across timestamps while rejecting tampered records), validate prepared module file digests and root/prefix containment, harden `_launch.c` and Python ship/site-hook helpers, and tighten `.github/workflows/release.yml`.
+- Install and package the section-1 manual page at `share/man/man1/eb-staged-rebuild.1` instead of `share/man/eb-staged-rebuild.1`, so `MANPATH=<prefix>/share/man man -w eb-staged-rebuild` resolves it directly.
+
+
 ## 3.6.1 (2026-12-17)
 
 ### Fixes

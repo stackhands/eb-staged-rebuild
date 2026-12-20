@@ -1,1 +1,0 @@
-Install and package the section-1 manual page at `share/man/man1/eb-staged-rebuild.1` instead of `share/man/eb-staged-rebuild.1`, so `MANPATH=<prefix>/share/man man -w eb-staged-rebuild` resolves it directly.
