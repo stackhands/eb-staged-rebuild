@@ -1,0 +1,1 @@
+`retire` reads only run journals that this account owns, that others cannot write and that name their own run and state root, before it acts on the paths and the ledger configuration a journal names. When the directory that reaches the destination is not the staged directory that was sealed, it is moved back out of the software tree and the seal is undone, as before 3.6.2.

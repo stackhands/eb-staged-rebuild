@@ -2136,11 +2136,10 @@ fn moveSealedOpened(r: *R, parent: StageParent, fd: sys.fd_t, source: []const u8
         relinkHeld(fd, parent);
         return sealIntervene(r, "staged directory {s} changed before the rename", .{source});
     };
-    if (dest.dev != st.dev or dest.ino != st.ino) {
-        relinkHeld(fd, parent);
-        return sealIntervene(r, "staged directory {s} changed before the rename", .{source});
-    }
-    if (mismatchInjected()) {
+    // The entry now at the destination is not the directory that was
+    // sealed. It goes back to the staged name, out of the software tree,
+    // and the seal on the held directory is undone.
+    if (dest.dev != st.dev or dest.ino != st.ino or mismatchInjected()) {
         if (reverseBlocked()) {
             if (ticket) |*t| dirseal.restore(r.a, fd, t, source, &seal_why) catch return sealIntervene(r, "{s}", .{seal_why});
             sys.last_errno = .IO;

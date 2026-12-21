@@ -603,7 +603,11 @@ fn retireRecordsOrRefuse(
 const RetireFound = struct { run_id: []const u8, journal: Py, path: []const u8 };
 
 fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFound {
-    for (main_mod.listJournals(c.a, state_root)) |j| {
+    // The checked list: a journal this account does not own, one that
+    // others can write, or one that names another run or state root is a
+    // refusal, since finishRetire acts on the paths and the ledger
+    // configuration the journal names.
+    for (main_mod.runJournals(c.a, state_root)) |j| {
         if (!eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
         const st = pyfmt.get(j, "state");
         if (!eqlStr(st, "retiring") and !eqlStr(st, "retired")) continue;
