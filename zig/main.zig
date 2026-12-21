@@ -379,7 +379,19 @@ fn lessName(_: void, x: []const u8, y: []const u8) bool {
 /// list_journals: the journals under the state root's runs directory, in
 /// name order; an entry without a regular journal.json is left out.
 pub fn listJournals(a: Allocator, state_root: []const u8) []const Py {
-    return journalsUnder(a, state_root, false);
+    return journalsOf(a, journalsUnder(a, state_root, .plain));
+}
+
+/// A journal with the name of the run directory that holds it.
+pub const Listed = struct { run: []const u8, journal: Py };
+
+/// The journals listJournals returns, each with its run directory's name,
+/// after the owner and mode checks of runJournals on every run directory and
+/// journal. The fields of a journal are not judged: a command that acts on
+/// one journal of the list passes that one to admin.checkRunJournal with its
+/// `run`, so a journal of another kind or an older layout does not stop it.
+pub fn ownedJournals(a: Allocator, state_root: []const u8) []const Listed {
+    return journalsUnder(a, state_root, .owned);
 }
 
 /// run_journals: the journals listJournals returns, each checked as
@@ -387,11 +399,19 @@ pub fn listJournals(a: Allocator, state_root: []const u8) []const Py {
 /// refuses them all if one names another run or state root or lacks a
 /// field, before it chooses.
 pub fn runJournals(a: Allocator, state_root: []const u8) []const Py {
-    return journalsUnder(a, state_root, true);
+    return journalsOf(a, journalsUnder(a, state_root, .checked));
 }
 
-fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py {
-    var found: std.ArrayList(Py) = .empty;
+fn journalsOf(a: Allocator, listed: []const Listed) []const Py {
+    const out = a.alloc(Py, listed.len) catch oom();
+    for (listed, out) |l, *o| o.* = l.journal;
+    return out;
+}
+
+const JournalCheck = enum { plain, owned, checked };
+
+fn journalsUnder(a: Allocator, state_root: []const u8, check: JournalCheck) []const Listed {
+    var found: std.ArrayList(Listed) = .empty;
     const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
     const fd = pathwalk.openDir(runs, false) catch |err| switch (err) {
         // A missing runs directory, or a file where that directory would be,
@@ -420,7 +440,7 @@ fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py
         defer sys.close(opened.fd);
         if (!opened.stat.isReg()) continue;
         const p = std.fs.path.join(a, &.{ runs, n, "journal.json" }) catch oom();
-        if (checked) {
+        if (check != .plain) {
             const dir_st = fsx.fstat(run_fd) catch |err| refuse("{s}", .{osError(a, err, n)});
             const euid = linux.geteuid();
             if (dir_st.uid != euid)
@@ -433,8 +453,8 @@ fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py
                 refuse("journal {s} has mode {o:0>4}, which lets group or others write it; it is not read. Check it, then remove that access with chmod go-w", .{ p, opened.stat.perm() });
         }
         const j = loadJournalFd(a, opened.fd, p);
-        if (checked) admin.checkRunJournal(a, state_root, n, j);
-        found.append(a, j) catch oom();
+        if (check == .checked) admin.checkRunJournal(a, state_root, n, j);
+        found.append(a, .{ .run = n, .journal = j }) catch oom();
     }
     return found.items;
 }

@@ -603,11 +603,13 @@ fn retireRecordsOrRefuse(
 const RetireFound = struct { run_id: []const u8, journal: Py, path: []const u8 };
 
 fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFound {
-    // The checked list: a journal this account does not own, one that
-    // others can write, or one that names another run or state root is a
-    // refusal, since finishRetire acts on the paths and the ledger
-    // configuration the journal names.
-    for (main_mod.runJournals(c.a, state_root)) |j| {
+    // A run directory or journal this account does not own, or one that
+    // others can write, is a refusal. The retire journal of this module also
+    // has to name its own run and this state root, since finishRetire acts
+    // on the paths and the ledger configuration it names. A journal of
+    // another kind is not judged here.
+    for (main_mod.ownedJournals(c.a, state_root)) |listed| {
+        const j = listed.journal;
         if (!eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
         const st = pyfmt.get(j, "state");
         if (!eqlStr(st, "retiring") and !eqlStr(st, "retired")) continue;
@@ -615,6 +617,7 @@ fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFoun
         if (!std.mem.eql(u8, recorded, module)) continue;
         const rid = str(pyfmt.get(j, "run_id")) orelse continue;
         if (!plainRunId(rid)) continue;
+        checkRunJournal(c.a, state_root, listed.run, j);
         return .{ .run_id = rid, .journal = j, .path = journalPath(c.a, state_root, rid) };
     }
     return null;
