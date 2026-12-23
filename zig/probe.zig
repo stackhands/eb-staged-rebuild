@@ -996,12 +996,14 @@ test "whichProbe and whichExec take no program from a relative PATH entry" {
     try std.testing.expect(executableRegular(try std.fs.path.join(a, &.{ relative.items, "esr-probe-tool" })));
 
     const absolute = try std.fmt.allocPrintSentinel(a, "PATH={s}", .{bindir}, 0);
-    const found: Env = .{ .envp = &[_:null]?[*:0]const u8{absolute.ptr} };
+    const found_envp = [_:null]?[*:0]const u8{absolute.ptr};
+    const found: Env = .{ .envp = &found_envp };
     try std.testing.expectEqualStrings(tool, whichProbe(a, found, "esr-probe-tool").?);
     try std.testing.expectEqualStrings(tool, whichExec(a, found, "esr-probe-tool").?);
 
     const rel_line = try std.fmt.allocPrintSentinel(a, "PATH={s}:", .{relative.items}, 0);
-    const skipped: Env = .{ .envp = &[_:null]?[*:0]const u8{rel_line.ptr} };
+    const skipped_envp = [_:null]?[*:0]const u8{rel_line.ptr};
+    const skipped: Env = .{ .envp = &skipped_envp };
     try std.testing.expect(whichProbe(a, skipped, "esr-probe-tool") == null);
     try std.testing.expect(whichExec(a, skipped, "esr-probe-tool") == null);
 }
