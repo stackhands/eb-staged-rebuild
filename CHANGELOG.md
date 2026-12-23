@@ -2,6 +2,19 @@
 
 <!-- towncrier release notes start -->
 
+## 3.6.4 (2026-12-23)
+
+### Fixes
+
+- A `forward` that gives a stable path back to the base reads the library digests recorded at the take over only when every run directory and journal under `runs/` belongs to the account that runs it and neither group nor others may write it, and refuses otherwise: a journal another user could write could record other digests and let a give back past `--expect-lib-change`. `forward --dry-run` reads the journals as before.
+- Refuse a state root whose `.lock` or `.lock.posix` belongs to another user than the one who runs the command, with `lock file must be a private regular file` or `record lock requires a private regular file`: the owner of a lock file can open it and hold the lock whatever its mode.
+- Stop taking programs and Python modules from the current directory: `eb`, `bwrap`, `unshare` and `eb-keep-logs` are looked up on the absolute entries of `PATH` only (an empty or relative entry is skipped, by `probe`, `run`, `verify`, `retire` and the `eb_staged_rebuild.binary_path()` locator alike), and the Python snippet `probe` runs to read EasyBuild's bwrap keys removes the current directory from `sys.path` before it imports `json` or `easybuild`. `probe --json` reports `null` for a `bwrap` or `unshare` that only a relative `PATH` entry holds, where it reported the relative name. A relative path given on purpose, such as `--eb ./eb`, is still run as given.
+- `gc` and `retire` read the journals under `runs/` only when every run directory and journal belongs to the account that runs the command and neither group nor others may write it; one that fails refuses the whole pass with the message `resume` and `rollback` give, before a tree is removed or a module file is moved. `retire` also requires the retire journal it continues to name its own run directory and this state root. `status`, `list` and the reports of `forward` still print such a journal.
+- `gc` refuses the pass with `journal state root PATH is not STATE_ROOT` when a journal under `runs/` records a state root other than the one `gc` was given, before a tree is removed; a journal that records no state root is read as before.
+- `run` and `resume` refuse a staged module file whose `root` is the software tree itself, the generation's or the live one, with `module root PATH is the software tree itself, not an installation under it; the software root is never a swap target`, and the planner refuses a live directory that is not strictly inside `--software`. Such a module file was refused later, for the place of its retired directory.
+- `run` and `resume` refuse a staged module file whose `root` names a directory that is not the install path of one of the run's own modules (the journal's `module_rels`: the `--module` values and the modules `eb --dry-run` listed for the build), with `module file REL names PATH, which is not one of the modules of this run (...)`. A module file could select another installed package under `--software` as the directory to exchange. A dependency that EasyBuild built after a failed dry run, and that no `--module` named, is refused the same way; a new run that names it with `--module` replaces it.
+
+
 ## 3.6.3 (2026-12-20)
 
 ### Fixes

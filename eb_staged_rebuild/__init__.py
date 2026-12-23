@@ -22,7 +22,7 @@ from . import _launch
 
 _ELF = b"\x7fELF"
 
-__version__ = "3.6.3"
+__version__ = "3.6.4"
 
 BINARY_NAME = "eb-staged-rebuild"
 
