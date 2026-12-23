@@ -6876,6 +6876,7 @@ test "a sealed completion stamp keeps the directory mode" {
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "module_rels", .value = .{ .list = try a.dupe(Py, &.{Py.s("demo/1")}) } },
         .{ .key = "run_id", .value = Py.s("r1") },
     }) });
     r.spec.software = live_root;
@@ -6921,6 +6922,7 @@ test "a sealed completion stamp flushes the directory only after its mode return
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "module_rels", .value = .{ .list = try a.dupe(Py, &.{Py.s("demo/1")}) } },
         .{ .key = "run_id", .value = Py.s("r1") },
     }) });
     r.spec.software = live_root;
