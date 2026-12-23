@@ -123,4 +123,17 @@ pub fn build(b: *std.Build) void {
 
     const unit = b.addTest(.{ .root_module = mod });
     b.step("test", "Run the Zig unit tests").dependOn(&b.addRunArtifact(unit).step);
+
+    const checker = b.addExecutable(.{
+        .name = "formal-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/formal_check.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_formal = b.addRunArtifact(checker);
+    run_formal.addArg(tla_jar);
+    run_formal.setCwd(b.path("."));
+    run_formal.step.dependOn(&lean_pin.step);
+    formal.dependOn(&run_formal.step);
 }

@@ -53,3 +53,35 @@ Lean rejects its claim that chunked hashing equals hashing the concatenation.
 `formal/ReadHashed-cap-broken.lean` changes `accept` so that a length equal to the cap is refused.
 Lean rejects its claim that a file at the cap is accepted.
 The `formal` build step requires each broken variant to fail on its intended property.
+
+`formal/ReferenceScan.lean` checks `referencePartial` and `referenceCovered` in `zig/verify.zig`.
+The scan limit is 67108864, which is 64 MiB.
+A file of that size is fully covered and is not partial.
+A file of 67108865 bytes is partial, and the covered count is 67108864.
+A shorter file is fully covered and is not partial.
+`formal/ReferenceScan-exact-broken.lean` treats equality as past the limit.
+Lean rejects `exact_limit_is_not_partial` because `referencePartialAt scanLimit scanLimit = false` is false.
+`formal/ReferenceScan-covered-broken.lean` drops the last byte of a file at the limit.
+Lean rejects `exact_limit_is_covered` because that shorter count is not the limit.
+`formal/ReferenceScan-one-past-broken.lean` treats one byte past the limit as inside it.
+Lean rejects `one_past_is_partial` for that late comparison.
+`formal/ReferenceScan-short-broken.lean` drops the last byte of a shorter file.
+Lean rejects `shorter_is_whole` for that clipped count.
+`formal/ReferenceScan.tla` models the chunked read in `Stage.file`.
+The model bound is `Limit = 4` and `Chunk = 2`, and file size runs from 0 through `Limit + 1`.
+The Zig limit is 67108864 and the Zig chunk is 65536.
+The comparisons match the Zig functions.
+`ExactLimitFullyCovered` says a finished file at the limit is fully covered and is not refused.
+`OnePastIsPartial` says a finished file one past the limit covers the limit and is partial.
+`ShorterIsWhole` says a finished shorter file is fully covered and is not partial.
+`formal/ReferenceScan.cfg` sets `RefuseExact`, `DropPartial` and `ClipShort` to false.
+`formal/ReferenceScan-exact-broken.cfg` sets `RefuseExact` to true.
+That run violates `ExactLimitFullyCovered` after a read reaches the limit.
+`formal/ReferenceScan-partial-broken.cfg` sets `DropPartial` to true.
+That run violates `OnePastIsPartial` after the file is finished.
+`formal/ReferenceScan-short-broken.cfg` sets `ClipShort` to true.
+That run violates `ShorterIsWhole` after a shorter file is read.
+`zig build formal` runs Lean 4 inside `formal/`, where `formal/lean-toolchain` pins the compiler.
+One `lean --version` run finishes before any Lean file is checked.
+That step also runs the model checker with `-noGenerateSpecTE`.
+The synced develop commit is `b244bbab6a6fc08ff309c4dd0d833002f86f67f0`.

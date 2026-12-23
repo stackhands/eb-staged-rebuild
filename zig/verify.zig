@@ -41,6 +41,15 @@ pub const report_name = "verify.json";
 const shown_limit = 50;
 const stamp = ".eb-staged-rebuild-complete";
 const scan_limit: u64 = 64 << 20;
+const scan_chunk: usize = 64 * 1024;
+
+fn referencePartial(size: u64, limit: u64) bool {
+    return size > limit;
+}
+
+fn referenceCovered(size: u64, limit: u64) u64 {
+    return @min(size, limit);
+}
 const lmod_timeout_s = 120;
 const loader_timeout_s = 30;
 const system_suffix = "(system search path)";
@@ -480,9 +489,34 @@ fn underSiteInsideRoot(path: []const u8, root: []const u8, site: []const []const
     return false;
 }
 
-fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []const u8, eb_tmp: bool, base: []const u8, site: []const []const u8) ?[]const u8 {
+fn considerToken(
+    a: Allocator,
+    token: []const u8,
+    before: ?u8,
+    root: []const u8,
+    exempt: []const []const u8,
+    eb_tmp: bool,
+    base: []const u8,
+    site: []const []const u8,
+) ?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, root, "/");
     if (trimmed.len < 2) return null;
+    if (std.mem.findScalar(u8, token, '/') == null and std.mem.find(u8, token, "$ORIGIN") == null and std.mem.find(u8, token, "${ORIGIN}") == null) return null;
+    if (before != null and before.? == ':' and std.mem.startsWith(u8, token, "//")) return null;
+    if (!worthResolving(token, trimmed)) return null;
+    const norm = resolveToken(a, token, base) orelse return null;
+    if (eb_tmp) {
+        if (!ebTempPath(norm, trimmed)) return null;
+    } else if (!under(norm, &.{trimmed})) return null;
+    if (under(norm, exempt) and !under(norm, &.{trimmed})) return null;
+    // A site prefix that itself lives under this root (a test tree under
+    // /tmp, or a scratch prefix) is not a temporary reference. A forbidden
+    // root still wins when the exempt prefix is an ancestor of that root.
+    if (underSiteInsideRoot(norm, trimmed, site)) return null;
+    return norm;
+}
+
+fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []const u8, eb_tmp: bool, base: []const u8, site: []const []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < data.len) {
         if (!tokenByte(data[i]) or (i > 0 and tokenByte(data[i - 1]))) {
@@ -492,23 +526,93 @@ fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []cons
         const b = i;
         var e = i + 1;
         while (e < data.len and tokenByte(data[e])) e += 1;
+        const before: ?u8 = if (b == 0) null else data[b - 1];
+        if (considerToken(a, data[b..e], before, root, exempt, eb_tmp, base, site)) |hit| return hit;
         i = e;
-        const token = data[b..e];
-        if (std.mem.findScalar(u8, token, '/') == null and std.mem.find(u8, token, "$ORIGIN") == null and std.mem.find(u8, token, "${ORIGIN}") == null) continue;
-        if (b > 0 and data[b - 1] == ':' and std.mem.startsWith(u8, token, "//")) continue;
-        if (!worthResolving(token, trimmed)) continue;
-        const norm = resolveToken(a, token, base) orelse continue;
-        if (eb_tmp) {
-            if (!ebTempPath(norm, trimmed)) continue;
-        } else if (!under(norm, &.{trimmed})) continue;
-        if (under(norm, exempt) and !under(norm, &.{trimmed})) continue;
-        // A site prefix that itself lives under this root (a test tree under
-        // /tmp, or a scratch prefix) is not a temporary reference. A forbidden
-        // root still wins when the exempt prefix is an ancestor of that root.
-        if (underSiteInsideRoot(norm, trimmed, site)) continue;
-        return norm;
     }
     return null;
+}
+
+const Seek = struct {
+    root: []const u8,
+    eb_tmp: bool,
+    site: []const []const u8,
+    hit: ?[]const u8 = null,
+};
+
+fn seeksFilled(seeks: []const Seek) bool {
+    if (seeks.len == 0) return false;
+    for (seeks) |seek| if (seek.hit == null) return false;
+    return true;
+}
+
+const TokenScan = struct {
+    carry: std.ArrayList(u8) = .empty,
+    in_token: bool = false,
+    last: ?u8 = null,
+    before: ?u8 = null,
+
+    fn deinit(self: *TokenScan, a: Allocator) void {
+        self.carry.deinit(a);
+    }
+
+    fn feed(self: *TokenScan, a: Allocator, bytes: []const u8, seeks: []Seek, exempt: []const []const u8, base: []const u8) void {
+        for (bytes) |c| {
+            if (tokenByte(c)) {
+                if (!self.in_token) {
+                    self.in_token = true;
+                    self.before = self.last;
+                    self.carry.clearRetainingCapacity();
+                }
+                self.carry.append(a, c) catch oom();
+            } else if (self.in_token) {
+                self.offer(a, seeks, exempt, base);
+                self.in_token = false;
+            }
+            self.last = c;
+            if (seeksFilled(seeks)) return;
+        }
+    }
+
+    fn finish(self: *TokenScan, a: Allocator, seeks: []Seek, exempt: []const []const u8, base: []const u8) void {
+        if (self.in_token) self.offer(a, seeks, exempt, base);
+    }
+
+    fn offer(self: *TokenScan, a: Allocator, seeks: []Seek, exempt: []const []const u8, base: []const u8) void {
+        for (seeks) |*seek| {
+            if (seek.hit != null) continue;
+            if (considerToken(a, self.carry.items, self.before, seek.root, exempt, seek.eb_tmp, base, seek.site)) |hit|
+                seek.hit = hit;
+        }
+    }
+};
+
+fn scanBytes(a: Allocator, data: []const u8, limit: u64, chunk: usize, seeks: []Seek, exempt: []const []const u8, base: []const u8) bool {
+    std.debug.assert(chunk > 0);
+    const size: u64 = data.len;
+    const partial = referencePartial(size, limit);
+    const end: usize = @intCast(referenceCovered(size, limit));
+    var scan = TokenScan{};
+    defer scan.deinit(a);
+    var off: usize = 0;
+    while (off < end and !seeksFilled(seeks)) {
+        const n = @min(chunk, end - off);
+        scan.feed(a, data[off..][0..n], seeks, exempt, base);
+        off += n;
+    }
+    if (!seeksFilled(seeks)) scan.finish(a, seeks, exempt, base);
+    return partial;
+}
+
+fn readInto(fd: sys.fd_t, off: u64, buf: []u8) sys.Error!usize {
+    if (off > std.math.maxInt(i64)) return error.InvalidArgument;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const k = (try sys.result(linux.pread(fd, buf[got..].ptr, buf.len - got, @intCast(off + got)))) orelse continue;
+        if (k == 0) break;
+        got += k;
+    }
+    return got;
 }
 
 // ---- the stage ----------------------------------------------------------------
@@ -628,20 +732,36 @@ const Stage = struct {
             } else |_| s.add(elf_check, "{s}: ELF object could not be parsed", .{shown});
         }
         if (std.mem.eql(u8, rel, "easybuild") or std.mem.startsWith(u8, rel, "easybuild/")) return;
-        if (size > scan_limit)
+        if (referencePartial(size, scan_limit))
             s.add(references_check, "{s}: size {d} exceeds {d} bytes; the bytes after the first {d} were not scanned", .{ shown, size, scan_limit, scan_limit });
         var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer file_arena.deinit();
         const fa = file_arena.allocator();
-        const data = readAt(fa, f.fd, 0, @min(size, scan_limit), size) catch |err| {
-            s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
-            return;
-        };
         const base = pdirname(path);
         const no_site: []const []const u8 = &.{};
-        for (s.build_dirs) |root| if (find(fa, data, root, s.exempt, false, base, no_site)) |token|
-            s.add(references_check, "{s}: names {s}, in the build directory {s}", .{ shown, token, root });
-        for (s.tmp_dirs) |root| if (find(fa, data, root, s.exempt, true, base, s.exempt)) |token|
+        const seeks = fa.alloc(Seek, s.build_dirs.len + s.tmp_dirs.len) catch oom();
+        for (s.build_dirs, 0..) |root, i| seeks[i] = .{ .root = root, .eb_tmp = false, .site = no_site };
+        for (s.tmp_dirs, 0..) |root, i| seeks[s.build_dirs.len + i] = .{ .root = root, .eb_tmp = true, .site = s.exempt };
+        var scan = TokenScan{};
+        defer scan.deinit(fa);
+        const covered = referenceCovered(size, scan_limit);
+        var off: u64 = 0;
+        var buf: [scan_chunk]u8 = undefined;
+        while (off < covered) {
+            const want: usize = @intCast(@min(covered - off, buf.len));
+            const got = readInto(f.fd, off, buf[0..want]) catch |err| {
+                s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
+                return;
+            };
+            if (got == 0) break;
+            if (seeks.len != 0 and !seeksFilled(seeks)) scan.feed(fa, buf[0..got], seeks, s.exempt, base);
+            off += got;
+            if (got < want) break;
+        }
+        if (!seeksFilled(seeks)) scan.finish(fa, seeks, s.exempt, base);
+        for (seeks[0..s.build_dirs.len]) |seek| if (seek.hit) |token|
+            s.add(references_check, "{s}: names {s}, in the build directory {s}", .{ shown, token, seek.root });
+        for (seeks[s.build_dirs.len..]) |seek| if (seek.hit) |token|
             s.add(references_check, "{s}: names {s}, an EasyBuild temporary directory", .{ shown, token });
     }
 
@@ -1376,6 +1496,185 @@ test "a reference is a whole path under the root, outside the exempt trees" {
     try std.testing.expect(find(a, "/tmp/tmux-1000", "/tmp", &exempt, true, "", none) == null);
     try std.testing.expect(find(a, "/tmp/site/software/demo/1", "/tmp", &exempt, false, "", &site) == null);
     try std.testing.expectEqualStrings("/tmp/eb-ab_12xyz/log", find(a, "/tmp/eb-ab_12xyz/log", "/tmp", &exempt, true, "", &site).?);
+}
+
+fn sameHit(got: ?[]const u8, want: ?[]const u8) !void {
+    if (want) |w| {
+        try std.testing.expectEqualStrings(w, got orelse return error.TestExpectedEqual);
+    } else try std.testing.expect(got == null);
+}
+
+test "a chunked reference scan matches a whole-buffer scan" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exempt = [_][]const u8{"/b/state"};
+    const site = [_][]const u8{"/tmp/site/software"};
+    const none: []const []const u8 = &.{};
+    const samples = [_][]const u8{
+        "x=/b/build/x/y.c:z",
+        "/a/b/build/x",
+        "/b/buildx/y",
+        "\"/b/build\"",
+        "/b/state/x",
+        " /tmp/eb-ab_12xyz/log ",
+        "/tmp/eb-short",
+        "/tmp/tmux-1000",
+        "/tmp/site/software/demo/1",
+        ":////skip /b/build",
+        "xx/b/build/tail",
+    };
+    for (samples) |sample| {
+        const bound: u64 = sample.len;
+        const want = find(a, sample, "/b/build", &exempt, false, "", none);
+        var seek = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+        try std.testing.expect(!scanBytes(a, sample, bound, 1, &seek, &exempt, ""));
+        try sameHit(seek[0].hit, want);
+        var wide = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+        _ = scanBytes(a, sample, bound, 3, &wide, &exempt, "");
+        try sameHit(wide[0].hit, want);
+        const want_tmp = find(a, sample, "/tmp", &exempt, true, "", &site);
+        var tmp = [_]Seek{.{ .root = "/tmp", .eb_tmp = true, .site = &site }};
+        _ = scanBytes(a, sample, bound, 3, &tmp, &exempt, "");
+        try sameHit(tmp[0].hit, want_tmp);
+    }
+}
+
+test "a file at the reference limit is fully scanned" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exempt: []const []const u8 = &.{};
+    const none: []const []const u8 = &.{};
+    const limit: u64 = 8;
+    const exact = "/b/build";
+    try std.testing.expectEqual(@as(usize, 8), exact.len);
+    var at = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+    try std.testing.expect(!scanBytes(a, exact, limit, 3, &at, exempt, ""));
+    try std.testing.expectEqualStrings("/b/build", at[0].hit.?);
+
+    const late = "xxxxxxxx/b/build";
+    var past = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+    try std.testing.expect(scanBytes(a, late, limit, 3, &past, exempt, ""));
+    try std.testing.expect(past[0].hit == null);
+
+    const shy = "/b/buil";
+    var short = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+    try std.testing.expect(!scanBytes(a, shy, limit, 3, &short, exempt, ""));
+    try std.testing.expect(short[0].hit == null);
+
+    try std.testing.expect(!referencePartial(scan_limit, scan_limit));
+    try std.testing.expect(referencePartial(scan_limit + 1, scan_limit));
+    try std.testing.expectEqual(scan_limit, referenceCovered(scan_limit, scan_limit));
+    try std.testing.expectEqual(scan_limit, referenceCovered(scan_limit + 1, scan_limit));
+    try std.testing.expectEqual(scan_limit - 1, referenceCovered(scan_limit - 1, scan_limit));
+    try std.testing.expectEqual(@as(usize, 64 * 1024), scan_chunk);
+}
+
+const empty_envp: proc.Envp = &[_:null]?[*:0]const u8{};
+
+fn bareStage(a: Allocator, build_dirs: []const []const u8, temporary: []const []const u8) Stage {
+    return .{
+        .a = a,
+        .env = .{ .envp = empty_envp },
+        .journal = .{ .dict = &.{} },
+        .build_dirs = build_dirs,
+        .tmp_dirs = &.{},
+        .eessi = null,
+        .eessi_prefix = null,
+        .software = "/",
+        .generation = "/",
+        .pairs = &.{},
+        .exempt = &.{},
+        .allowed = &.{},
+        .temporary = temporary,
+        .prepare = false,
+    };
+}
+
+fn placeBytes(path: []const u8, size: u64, spots: []const struct { at: u64, bytes: []const u8 }) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    const rc = linux.ftruncate(fd, @intCast(size));
+    if (linux.errno(rc) != .SUCCESS) return error.TruncateFailed;
+    for (spots) |spot| {
+        var off: usize = 0;
+        while (off < spot.bytes.len) {
+            const n = linux.pwrite(fd, spot.bytes[off..].ptr, spot.bytes.len - off, @intCast(spot.at + off));
+            const k = (try sys.result(n)) orelse continue;
+            if (k == 0) return error.ShortWrite;
+            off += k;
+        }
+    }
+}
+
+fn problemText(a: Allocator, s: *Stage) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    for (s.problems.items) |p| {
+        try list.appendSlice(a, p.message);
+        try list.append(a, '\n');
+    }
+    return try list.toOwnedSlice(a);
+}
+
+fn scanFile(a: Allocator, path: []const u8, build_dirs: []const []const u8) ![]u8 {
+    var stage = bareStage(a, build_dirs, &.{});
+    const opened = try pathwalk.openFile(path, true);
+    const st = opened.stat;
+    sys.close(opened.fd);
+    stage.file(path, "pkg/file", "pkg/file", st);
+    return try problemText(a, &stage);
+}
+
+test "a measured file of 64 MiB is fully scanned and one byte past is partial" {
+    const kib: usize = 64 * 1024;
+    const mib: u64 = 64 * 1024 * 1024;
+    try std.testing.expectEqual(mib, scan_limit);
+    try std.testing.expectEqual(kib, scan_chunk);
+    try std.testing.expectEqual(@as(u64, 1024), mib / @as(u64, kib));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-scan-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const cross = "/b/cross/edge";
+    const inside = "/b/inside/ok";
+    const late = "/b/past/no";
+    const roots = [_][]const u8{ cross, inside, late };
+
+    const exact_path = try std.fs.path.join(a, &.{ dir, "exact" });
+    try placeBytes(exact_path, mib, &.{
+        .{ .at = @as(u64, kib) - 4, .bytes = cross },
+        .{ .at = mib - inside.len, .bytes = inside },
+    });
+    const exact = try scanFile(a, exact_path, &roots);
+    try std.testing.expect(std.mem.indexOf(u8, exact, "exceeds") == null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, cross) != null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, inside) != null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, late) == null);
+
+    const past_len = mib + 1 + late.len;
+    const past_path = try std.fs.path.join(a, &.{ dir, "past" });
+    try placeBytes(past_path, past_len, &.{
+        .{ .at = @as(u64, kib) - 4, .bytes = cross },
+        .{ .at = mib - inside.len, .bytes = inside },
+        .{ .at = mib, .bytes = " " },
+        .{ .at = mib + 1, .bytes = late },
+    });
+    const past = try scanFile(a, past_path, &roots);
+    try std.testing.expect(std.mem.indexOf(u8, past, cross) != null);
+    try std.testing.expect(std.mem.indexOf(u8, past, inside) != null);
+    try std.testing.expect(std.mem.indexOf(u8, past, late) == null);
+    const note = try std.fmt.allocPrint(a, "pkg/file: size {d} exceeds {d} bytes; the bytes after the first {d} were not scanned", .{ past_len, mib, mib });
+    try std.testing.expect(std.mem.indexOf(u8, past, note) != null);
+
+    const short_path = try std.fs.path.join(a, &.{ dir, "short" });
+    const short_body = "/b/inside/ok";
+    try placeBytes(short_path, short_body.len, &.{.{ .at = 0, .bytes = short_body }});
+    const short = try scanFile(a, short_path, &roots);
+    try std.testing.expect(std.mem.indexOf(u8, short, "exceeds") == null);
+    try std.testing.expect(std.mem.indexOf(u8, short, inside) != null);
 }
 
 test "an Lmod assignment is NAME=VALUE; on its own line" {

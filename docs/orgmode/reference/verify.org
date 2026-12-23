@@ -43,7 +43,9 @@ The temporary directories are =--tmpdir=, =EASYBUILD_TMPDIR=, =TMPDIR= and =/tmp
 
 A file outside =easybuild/= that names a path in a build directory or in an EasyBuild temporary directory is a problem.
 So is an =RPATH= or =RUNPATH= entry, a symbolic link, or a new module file that names a path in any of these directories.
-Paths under the state root and the live software and module trees are exempt, and files larger than 64 MiB are not read.
+Paths under the state root and the live software and module trees are exempt.
+A file of exactly 64 MiB is scanned.
+The bytes after the first 64 MiB of a larger file are not scanned.
 Other temporary paths in a file, such as the socket directory of a program under =/tmp=, are not problems.
 
 *** modules
