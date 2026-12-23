@@ -1,0 +1,76 @@
+---- MODULE ReadHashed ----
+\* Models readHashed in zig/run.zig.
+EXTENDS Integers, Sequences
+
+CONSTANTS KeepSameBytes, EnforceLimit
+
+VARIABLES
+    keep,
+    file,
+    pos,
+    total,
+    hashed,
+    retained,
+    phase
+
+vars == <<keep, file, pos, total, hashed, retained, phase>>
+
+Chunk == 2
+Limit == 3
+Files == {<<>>, <<1>>, <<1, 2>>, <<1, 2, 3>>, <<1, 2, 3, 4>>}
+
+Init ==
+    /\ keep \in BOOLEAN
+    /\ file \in Files
+    /\ pos = 0
+    /\ total = 0
+    /\ hashed = <<>>
+    /\ retained = <<>>
+    /\ phase = "reading"
+
+ReadChunk ==
+    /\ phase = "reading"
+    /\ pos < Len(file)
+    /\ LET n == IF Len(file) - pos < Chunk THEN Len(file) - pos ELSE Chunk
+            chunk == SubSeq(file, pos + 1, pos + n)
+        IN IF EnforceLimit /\ total + n > Limit
+           THEN /\ phase' = "refused"
+                /\ UNCHANGED <<keep, file, pos, total, hashed, retained>>
+           ELSE /\ phase' = "reading"
+                /\ pos' = pos + n
+                /\ total' = total + n
+                /\ hashed' = hashed \o chunk
+                /\ retained' = IF ~keep THEN retained
+                               ELSE IF KeepSameBytes THEN retained \o chunk
+                               ELSE retained
+                /\ UNCHANGED <<keep, file>>
+
+EndOfFile ==
+    /\ phase = "reading"
+    /\ pos = Len(file)
+    /\ phase' = "done"
+    /\ UNCHANGED <<keep, file, pos, total, hashed, retained>>
+
+Done ==
+    /\ phase \in {"done", "refused"}
+    /\ UNCHANGED vars
+
+Next == ReadChunk \/ EndOfFile \/ Done
+
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ keep \in BOOLEAN
+    /\ file \in Files
+    /\ pos \in 0..4
+    /\ total \in 0..4
+    /\ phase \in {"reading", "refused", "done"}
+
+RetainedEqualsHashed == keep => retained = hashed
+
+DroppedWhenNotKept == ~keep => retained = <<>>
+
+WithinLimit == total <= Limit
+
+HashedIsPrefix == hashed = SubSeq(file, 1, pos) /\ total = pos
+====

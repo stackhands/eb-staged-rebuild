@@ -218,10 +218,46 @@ fn readBytes(r: *R, p: []const u8, fail: ReadFail) E![]const u8 {
         .os_fail => return r.osFail("{s}", .{main_mod.osError(r.a, err, p)}),
     };
     defer sys.close(f.fd);
-    return fsx.readAll(r.a, f.fd, 1 << 30) catch |err| switch (fail) {
+    return fsx.readAll(r.a, f.fd, module_byte_limit) catch |err| switch (fail) {
         .refuse => r.refuse("{s}", .{main_mod.osError(r.a, err, p)}),
         .os_fail => r.osFail("{s}", .{main_mod.osError(r.a, err, p)}),
     };
+}
+
+const module_byte_limit: usize = 1 << 30;
+
+const hash_chunk_len: usize = 64 * 1024;
+
+fn mapRead(r: *R, err: anyerror, path: []const u8, fail: ReadFail) E {
+    return switch (fail) {
+        .refuse => r.refuse("{s}", .{main_mod.osError(r.a, err, path)}),
+        .os_fail => r.osFail("{s}", .{main_mod.osError(r.a, err, path)}),
+    };
+}
+
+const HashedFile = struct { bytes: []const u8, hash: []const u8 };
+
+fn readHashed(r: *R, path: []const u8, limit: usize, fail: ReadFail, keep: bool) E!HashedFile {
+    const f = pathwalk.openFile(path, true) catch |err| return mapRead(r, err, path, fail);
+    defer sys.close(f.fd);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(r.a);
+    var chunk: [hash_chunk_len]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = sys.read(f.fd, &chunk) catch |err| return mapRead(r, err, path, fail);
+        if (n == 0) break;
+        if (total + n > limit) return mapRead(r, error.StreamTooLong, path, fail);
+        total += n;
+        hasher.update(chunk[0..n]);
+        if (keep) list.appendSlice(r.a, chunk[0..n]) catch |err| return mapRead(r, err, path, fail);
+    }
+    var raw: [32]u8 = undefined;
+    hasher.final(&raw);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    const bytes = if (keep) list.toOwnedSlice(r.a) catch |err| return mapRead(r, err, path, fail) else "";
+    return .{ .bytes = bytes, .hash = r.a.dupe(u8, &hex) catch "" };
 }
 
 fn sha(a: Allocator, data: []const u8) []const u8 {
@@ -1825,7 +1861,7 @@ fn sameAccess(a: Allocator, left: []const u8, right: []const u8) bool {
 }
 
 fn fileHash(r: *R, p: []const u8) E![]const u8 {
-    return sha(r.a, try readBytes(r, p, .refuse));
+    return (try readHashed(r, p, module_byte_limit, .refuse, false)).hash;
 }
 
 fn prepareBackup(r: *R, m: Py) E!void {
@@ -2393,8 +2429,9 @@ fn prepareSwapSource(r: *R, m: Py, run_id: []const u8) E!void {
 fn writeNewModule(r: *R, m: Py, faults: atomic.Faults) E!void {
     const a = r.a;
     const rel = s(pyfmt.get(m, "rel"));
-    const prepared = try readBytes(r, s(pyfmt.get(m, "prepared")), .refuse);
-    if (!std.mem.eql(u8, sha(a, prepared), s(pyfmt.get(m, "new_hash")))) return r.intervene("prepared module bytes for {s} changed", .{rel});
+    const loaded = try readHashed(r, s(pyfmt.get(m, "prepared")), module_byte_limit, .refuse, true);
+    const prepared = loaded.bytes;
+    if (!std.mem.eql(u8, loaded.hash, s(pyfmt.get(m, "new_hash")))) return r.intervene("prepared module bytes for {s} changed", .{rel});
     const live = s(pyfmt.get(m, "live_module"));
     const k = kind(live);
     if (std.mem.eql(u8, k, "file") and std.mem.eql(u8, try fileHash(r, live), s(pyfmt.get(m, "new_hash")))) {
@@ -4654,6 +4691,164 @@ const empty_envp: common.proc.Envp = &[_:null]?[*:0]const u8{};
 
 fn testEnv() probe.Env {
     return .{ .envp = empty_envp };
+}
+
+test "a module file is hashed in chunks and a short limit is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-hash-");
+    const body = try a.alloc(u8, 70 * 1024);
+    for (body, 0..) |*b, i| b.* = @truncate(i);
+    const path = try std.fs.path.join(a, &.{ dir, "mod.lua" });
+    try writeBytes(path, body);
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const hashed = try readHashed(&r, path, module_byte_limit, .refuse, false);
+    try std.testing.expectEqualStrings("", hashed.bytes);
+    try std.testing.expectEqualStrings(sha(a, body), hashed.hash);
+    try std.testing.expectEqualStrings(sha(a, body), try fileHash(&r, path));
+    const empty = try std.fs.path.join(a, &.{ dir, "empty.lua" });
+    try writeBytes(empty, "");
+    try std.testing.expectEqualStrings(sha(a, ""), try fileHash(&r, empty));
+    const small = try std.fs.path.join(a, &.{ dir, "small.lua" });
+    try writeBytes(small, "01234567");
+    try std.testing.expectError(error.Refused, readHashed(&r, small, 4, .refuse, true));
+    try std.testing.expectEqualStrings(main_mod.osError(a, error.StreamTooLong, small), r.why);
+    const live = try std.fs.path.join(a, &.{ dir, "live.lua" });
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(path) },
+        .{ .key = "live_module", .value = Py.s(live) },
+        .{ .key = "new_hash", .value = Py.s(sha(a, body)) },
+        .{ .key = "existed", .value = .{ .bool = false } },
+    }) };
+    try writeNewModule(&r, item, .{});
+    try std.testing.expectEqualStrings(sha(a, body), try fileHash(&r, live));
+    const other = try std.fs.path.join(a, &.{ dir, "other.lua" });
+    const bad = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(path) },
+        .{ .key = "live_module", .value = Py.s(other) },
+        .{ .key = "new_hash", .value = Py.s("00") },
+        .{ .key = "existed", .value = .{ .bool = false } },
+    }) };
+    try std.testing.expectError(error.NeedsIntervention, writeNewModule(&r, bad, .{}));
+    try std.testing.expect(isKind(other, "missing"));
+}
+
+fn fillPattern(body: []u8) void {
+    for (body, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+}
+
+fn expectHashed(r: *R, path: []const u8, body: []const u8, limit: usize, keep: bool) !void {
+    const hashed = try readHashed(r, path, limit, .refuse, keep);
+    const digest = sha(r.a, body);
+    try std.testing.expectEqualStrings(digest, hashed.hash);
+    if (keep) {
+        try std.testing.expectEqualSlices(u8, body, hashed.bytes);
+        try std.testing.expectEqualStrings(digest, sha(r.a, hashed.bytes));
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), hashed.bytes.len);
+    }
+}
+
+fn expectTooLong(r: *R, path: []const u8, limit: usize, keep: bool, fail: ReadFail) !void {
+    const want = if (fail == .refuse) error.Refused else error.Os;
+    try std.testing.expectError(want, readHashed(r, path, limit, fail, keep));
+    try std.testing.expectEqualStrings(main_mod.osError(r.a, error.StreamTooLong, path), r.why);
+}
+
+test "kept bytes match the hashed bytes and a chunk past the limit is refused" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024), hash_chunk_len);
+    try std.testing.expectEqual(@as(usize, 1 << 30), module_byte_limit);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-keep-");
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+    const lengths = [_]usize{
+        0,
+        1,
+        hash_chunk_len - 1,
+        hash_chunk_len,
+        hash_chunk_len + 1,
+        hash_chunk_len * 2,
+    };
+    for (lengths) |n| {
+        const body = try a.alloc(u8, n);
+        fillPattern(body);
+        const path = try std.fmt.allocPrint(a, "{s}/n{d}.lua", .{ dir, n });
+        try writeBytes(path, body);
+        try expectHashed(&r, path, body, module_byte_limit, false);
+        try expectHashed(&r, path, body, module_byte_limit, true);
+        try std.testing.expectEqualStrings(sha(a, body), try fileHash(&r, path));
+        if (n > 1) {
+            const rev = try a.alloc(u8, n);
+            for (body, 0..) |b, i| rev[n - 1 - i] = b;
+            try std.testing.expect(!std.mem.eql(u8, sha(a, body), sha(a, rev)));
+        }
+        if (n > hash_chunk_len) {
+            const full = sha(a, body);
+            try std.testing.expect(!std.mem.eql(u8, full, sha(a, body[0..hash_chunk_len])));
+            try std.testing.expect(!std.mem.eql(u8, full, sha(a, body[hash_chunk_len..])));
+        }
+    }
+    const eight = "01234567";
+    const small = try std.fs.path.join(a, &.{ dir, "eight.lua" });
+    try writeBytes(small, eight);
+    try expectHashed(&r, small, eight, eight.len, true);
+    try expectHashed(&r, small, eight, eight.len, false);
+    try expectTooLong(&r, small, eight.len - 1, true, .refuse);
+    try expectTooLong(&r, small, 0, false, .os_fail);
+    const one = try a.alloc(u8, hash_chunk_len);
+    fillPattern(one);
+    const one_path = try std.fs.path.join(a, &.{ dir, "one.lua" });
+    try writeBytes(one_path, one);
+    try expectHashed(&r, one_path, one, hash_chunk_len, true);
+    try expectTooLong(&r, one_path, hash_chunk_len - 1, false, .refuse);
+    const cross_n = hash_chunk_len + 10;
+    const cross = try a.alloc(u8, cross_n);
+    fillPattern(cross);
+    const cross_path = try std.fs.path.join(a, &.{ dir, "cross.lua" });
+    try writeBytes(cross_path, cross);
+    try expectHashed(&r, cross_path, cross, cross_n, true);
+    try expectHashed(&r, cross_path, cross, cross_n, false);
+    try expectTooLong(&r, cross_path, cross_n - 1, true, .refuse);
+    try expectTooLong(&r, cross_path, hash_chunk_len, false, .os_fail);
+    const live = try std.fs.path.join(a, &.{ dir, "live.lua" });
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(cross_path) },
+        .{ .key = "live_module", .value = Py.s(live) },
+        .{ .key = "new_hash", .value = Py.s(sha(a, cross)) },
+        .{ .key = "existed", .value = .{ .bool = false } },
+    }) };
+    try writeNewModule(&r, item, .{});
+    const written = try readHashed(&r, live, module_byte_limit, .refuse, true);
+    try std.testing.expectEqualSlices(u8, cross, written.bytes);
+    try std.testing.expectEqualStrings(sha(a, cross), written.hash);
+}
+
+test "a hash-only read allocates only the digest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-drop-");
+    const body = try a.alloc(u8, hash_chunk_len * 3 + 5);
+    fillPattern(body);
+    const path = try std.fs.path.join(a, &.{ dir, "drop.lua" });
+    try writeBytes(path, body);
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = testRun(counting.allocator(), &ctx, env, .{ .dict = &.{} });
+    const hashed = try readHashed(&r, path, module_byte_limit, .refuse, false);
+    try std.testing.expectEqualStrings(sha(a, body), hashed.hash);
+    try std.testing.expectEqual(@as(usize, 64), counting.allocated_bytes);
 }
 
 fn expectFlush(why: []const u8, dir: []const u8) !void {

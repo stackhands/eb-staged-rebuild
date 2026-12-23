@@ -1,9 +1,52 @@
 const std = @import("std");
 const zon = @import("build.zig.zon");
 
+fn addReadHashedLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
+    const run = b.addSystemCommand(&.{ "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.step.dependOn(pin);
+    if (broken) {
+        run.expectExitCode(1);
+        run.expectStdOutMatch("Tactic `decide` proved that the proposition");
+    }
+    step.dependOn(&run.step);
+}
+
+fn addReadHashedTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        "formal/ReadHashed.tla",
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    if (exit_code != 0) run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
 /// The static binary, stripped unless built for debugging, with the
 /// commit -Dcommit names, or with -Dtest-ops the test artifact; and the
-/// steps docs and test.
+/// steps docs, test and formal.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .abi = .musl, .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
@@ -56,6 +99,21 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "docs",
     });
     b.step("docs", "Generate the API reference").dependOn(&docs.step);
+
+    const formal = b.step("formal", "Check the Lean 4 proofs and the Temporal Logic of Actions models in formal/");
+    // elan reads formal/lean-toolchain from the working directory.
+    // One lean --version installs the pin before any proof run starts.
+    const lean_pin = b.addSystemCommand(&.{ "lean", "--version" });
+    lean_pin.setCwd(b.path("formal"));
+    lean_pin.has_side_effects = true;
+    formal.dependOn(&lean_pin.step);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed.lean", false);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-retained-broken.lean", true);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-limit-broken.lean", true);
+    const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed.cfg", ".zig-cache/tlc-readhashed", 0, "");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-broken.cfg", ".zig-cache/tlc-readhashed-broken", 12, "Invariant RetainedEqualsHashed is violated");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-nolimit.cfg", ".zig-cache/tlc-readhashed-nolimit", 12, "Invariant WithinLimit is violated");
 
     const unit = b.addTest(.{ .root_module = mod });
     b.step("test", "Run the Zig unit tests").dependOn(&b.addRunArtifact(unit).step);

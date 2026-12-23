@@ -28,3 +28,7 @@ zig-pkg/
 
 # Compiled launcher extension, built in place for the checkout tests.
 /eb_staged_rebuild/*.so
+
+# Local Temporal Logic of Actions checker scratch.
+/states/
+formal/*_TTrace_*

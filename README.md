@@ -68,6 +68,19 @@ Sites that keep a filesystem reserve can add `--min-free-bytes BYTES` to `run`; 
 
 `forward` makes a stable install path a link to the same tree of another stack, for a package that a read-only base stack provides, and writes that stack's module file with the root replaced by the stable path. Consumers built in the local layer then record the local path. `run` takes the link over by pointing it at a local build, and `forward` gives the path back to the base tree by pointing the link at it again; the stable path stays a link throughout. `forward --check` reports drift of the recorded forwarders, `forward --list` tabulates them, and `forward --users` lists the processes of a node that still hold a tree a forwarder led to before. `abi OLD NEW` compares the exported interface of two provider trees, or two shared libraries, before any of that, optionally for the executables that use the old one ([Check a replacement before a switch](https://stackhands.github.io/eb-staged-rebuild/howto/check-a-replacement-before-a-switch.html)). [Take a base module over for a fix and give it back](https://stackhands.github.io/eb-staged-rebuild/howto/take-over-a-base-module.html) shows the commands, and [Why a forwarder](https://stackhands.github.io/eb-staged-rebuild/explanation/forwarder.html) says what a forwarder does not reach.
 
+## Formal checks
+
+`zig build formal -Dtla2tools=/path/to/tla2tools.jar` checks the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
+It needs `lean` from elan and `java`.
+`-Dtla2tools=/path/to/tla2tools.jar` names `tla2tools.jar`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+elan reads that pin from `formal/`.
+The first Lean run needs the network to install that toolchain.
+
+```bash
+zig build formal -Dtla2tools=/path/to/tla2tools.jar
+```
+
 ## Changelog
 
 A change adds a news fragment, `changelog.d/+<name>.<type>.md`, with type `feature`, `bugfix`, `doc`, `removal` or `misc`. `towncrier build --draft --version X.Y.Z` prints the release notes the fragments make. A release writes them into [CHANGELOG.md](CHANGELOG.md), as [RELEASING.md](RELEASING.md) describes.
