@@ -379,7 +379,19 @@ fn lessName(_: void, x: []const u8, y: []const u8) bool {
 /// list_journals: the journals under the state root's runs directory, in
 /// name order; an entry without a regular journal.json is left out.
 pub fn listJournals(a: Allocator, state_root: []const u8) []const Py {
-    return journalsUnder(a, state_root, false);
+    return journalsOf(a, journalsUnder(a, state_root, .plain));
+}
+
+/// A journal with the name of the run directory that holds it.
+pub const Listed = struct { run: []const u8, journal: Py };
+
+/// The journals listJournals returns, each with its run directory's name,
+/// after the owner and mode checks of runJournals on every run directory and
+/// journal. The fields of a journal are not judged: a command that acts on
+/// one journal of the list passes that one to admin.checkRunJournal with its
+/// `run`, so a journal of another kind or an older layout does not stop it.
+pub fn ownedJournals(a: Allocator, state_root: []const u8) []const Listed {
+    return journalsUnder(a, state_root, .owned);
 }
 
 /// run_journals: the journals listJournals returns, each checked as
@@ -387,11 +399,19 @@ pub fn listJournals(a: Allocator, state_root: []const u8) []const Py {
 /// refuses them all if one names another run or state root or lacks a
 /// field, before it chooses.
 pub fn runJournals(a: Allocator, state_root: []const u8) []const Py {
-    return journalsUnder(a, state_root, true);
+    return journalsOf(a, journalsUnder(a, state_root, .checked));
 }
 
-fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py {
-    var found: std.ArrayList(Py) = .empty;
+fn journalsOf(a: Allocator, listed: []const Listed) []const Py {
+    const out = a.alloc(Py, listed.len) catch oom();
+    for (listed, out) |l, *o| o.* = l.journal;
+    return out;
+}
+
+const JournalCheck = enum { plain, owned, checked };
+
+fn journalsUnder(a: Allocator, state_root: []const u8, check: JournalCheck) []const Listed {
+    var found: std.ArrayList(Listed) = .empty;
     const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
     const fd = pathwalk.openDir(runs, false) catch |err| switch (err) {
         // A missing runs directory, or a file where that directory would be,
@@ -420,7 +440,7 @@ fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py
         defer sys.close(opened.fd);
         if (!opened.stat.isReg()) continue;
         const p = std.fs.path.join(a, &.{ runs, n, "journal.json" }) catch oom();
-        if (checked) {
+        if (check != .plain) {
             const dir_st = fsx.fstat(run_fd) catch |err| refuse("{s}", .{osError(a, err, n)});
             const euid = linux.geteuid();
             if (dir_st.uid != euid)
@@ -433,8 +453,8 @@ fn journalsUnder(a: Allocator, state_root: []const u8, checked: bool) []const Py
                 refuse("journal {s} has mode {o:0>4}, which lets group or others write it; it is not read. Check it, then remove that access with chmod go-w", .{ p, opened.stat.perm() });
         }
         const j = loadJournalFd(a, opened.fd, p);
-        if (checked) admin.checkRunJournal(a, state_root, n, j);
-        found.append(a, j) catch oom();
+        if (check == .checked) admin.checkRunJournal(a, state_root, n, j);
+        found.append(a, .{ .run = n, .journal = j }) catch oom();
     }
     return found.items;
 }
@@ -1656,4 +1676,35 @@ test "osError names a non-regular file without an errno" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("not a regular file: '/x'", osError(arena.allocator(), error.NotRegularFile, "/x"));
+}
+
+test "ownedJournals names each run directory, and listJournals reads a journal others may write" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-owned-journals");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    for ([_][]const u8{ "r1", "r2" }) |run| {
+        // makeRunDir gives runs and the run directory mode 0700 whatever
+        // the umask of the test process is.
+        try admin.makeRunDir(a, root, run);
+        const path = try std.fs.path.join(a, &.{ root, "runs", run, "journal.json" });
+        const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, try a.print("{{\"schema\": 2, \"run_id\": \"{s}\", \"state\": \"complete\", \"modules_plan\": []}}\n", .{run}));
+    }
+    const owned = ownedJournals(a, root);
+    try std.testing.expectEqual(@as(usize, 2), owned.len);
+    try std.testing.expectEqualStrings("r1", owned[0].run);
+    try std.testing.expectEqualStrings("r2", owned[1].run);
+    try std.testing.expectEqualStrings("r2", pyfmt.get(owned[1].journal, "run_id").?.str);
+
+    // A listing that only prints is not stopped by a journal that group or
+    // others may write; ownedJournals and runJournals refuse it.
+    const loose = try std.fs.path.join(a, &.{ root, "runs", "r2", "journal.json" });
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.chmod((try sys.z(&zb, loose)).ptr, 0o666)) == .SUCCESS);
+    const plain = listJournals(a, root);
+    try std.testing.expectEqual(@as(usize, 2), plain.len);
+    try std.testing.expectEqualStrings("r2", pyfmt.get(plain[1], "run_id").?.str);
 }

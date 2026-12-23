@@ -142,8 +142,10 @@ run's tree, by its completion marker, or the run's tree is at the retired name
 already, where an exchange the journal did not record put it. Otherwise it
 refuses, so a later run of the same installation is rolled back first.
 
-`gc` only removes the hidden retired sibling recorded in a journal. It never
-removes the stable path. The default grace, 144 hours, is an assumed longest
+`gc` reads a journal only when the journal and its run directory belong to
+the account that runs it and neither group nor others may write them; one
+that fails refuses the pass. `gc` only removes the hidden retired sibling
+recorded in a journal. It never removes the stable path. The default grace, 144 hours, is an assumed longest
 job of 120 hours plus a 24-hour margin. The 120 hours were not measured at a
 site; an operator sets the grace to the site's longest job plus a margin. Each
 run records its grace in the journal, and `gc` keeps the run's trees that

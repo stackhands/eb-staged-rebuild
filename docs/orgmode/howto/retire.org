@@ -105,6 +105,8 @@ total 4
 | =eb-staged-rebuild: PATH has no root assignment, so its software directory is unknown= | The module file has no Lua =local root= or Tcl =set root= line for the tool to read. | Move it by hand; =retire= only moves a module file whose software directory it can name. |
 | =eb-staged-rebuild: PATH and the state root are on different filesystems; ...=         | The move would not be one rename.                                                    | Give =--state-root= a directory on the module tree's filesystem.                         |
 | =eb-staged-rebuild: another eb-staged-rebuild holds the lock at ...=                   | A run, a rollback or =gc= is using the state root.                                   | Run it again when that is done, or give =--lock-timeout= seconds to wait.                |
+| =eb-staged-rebuild: journal PATH belongs to uid N, not to uid M, which runs this command; it is not read=, or the same for =run directory PATH= | A journal under =runs/= names the paths =retire= moves, and another user could have changed this one; nothing is moved. | Compare the journal with what the run was given; then =chown= it to the account that runs the tool, or =chmod go-w= it and its directory. |
+| =eb-staged-rebuild: journal PATH has mode MODE, which lets group or others write it; it is not read. ...=, or the same for =run directory PATH= | A journal under =runs/= names the paths =retire= moves, and another user could have changed this one; nothing is moved. | Compare the journal with what the run was given; then =chown= it to the account that runs the tool, or =chmod go-w= it and its directory. |
 
 ** Related
 

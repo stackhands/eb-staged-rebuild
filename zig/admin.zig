@@ -603,7 +603,13 @@ fn retireRecordsOrRefuse(
 const RetireFound = struct { run_id: []const u8, journal: Py, path: []const u8 };
 
 fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFound {
-    for (main_mod.listJournals(c.a, state_root)) |j| {
+    // A run directory or journal this account does not own, or one that
+    // others can write, is a refusal. The retire journal of this module also
+    // has to name its own run and this state root, since finishRetire acts
+    // on the paths and the ledger configuration it names. A journal of
+    // another kind is not judged here.
+    for (main_mod.ownedJournals(c.a, state_root)) |listed| {
+        const j = listed.journal;
         if (!eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
         const st = pyfmt.get(j, "state");
         if (!eqlStr(st, "retiring") and !eqlStr(st, "retired")) continue;
@@ -611,6 +617,7 @@ fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFoun
         if (!std.mem.eql(u8, recorded, module)) continue;
         const rid = str(pyfmt.get(j, "run_id")) orelse continue;
         if (!plainRunId(rid)) continue;
+        checkRunJournal(c.a, state_root, listed.run, j);
         return .{ .run_id = rid, .journal = j, .path = journalPath(c.a, state_root, rid) };
     }
     return null;
@@ -1535,7 +1542,16 @@ pub fn gc(
     const now = c.now_fn();
     const l = lock(c, state_root_in, lock_timeout);
     const state_root = abspath(a, state_root_in);
-    var journals = main_mod.listJournals(a, state_root);
+    // gc deletes the trees a journal names and rewrites the journal, so a
+    // run directory or journal that this account does not own, or that
+    // group or others may write, refuses the pass before anything is
+    // planned, as it refuses rollback --latest.
+    const listed = main_mod.ownedJournals(a, state_root);
+    var journals: []const Py = blk: {
+        const own = a.alloc(Py, listed.len) catch oom();
+        for (listed, own) |entry, *slot| slot.* = entry.journal;
+        break :blk own;
+    };
     const roots = liveRoots(c, journals);
     const ranked: std.StringHashMapUnmanaged(u64) = if (keep != null) ranks(a, journals) else .empty;
     // Each run's lines, the trees it would remove and its generation, decided
