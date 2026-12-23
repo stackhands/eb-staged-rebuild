@@ -46,9 +46,37 @@ pub fn main(init: std.process.Init) !void {
         ".zig-cache/tlc-reference-good", "-config", "formal/ReferenceScan.cfg", "formal/ReferenceScan.tla",
     }, root, "ReferenceScan.cfg");
 
-    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-exact", "formal/ReferenceScan-exact-broken.cfg", "ExactLimitFullyCovered");
-    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-partial", "formal/ReferenceScan-partial-broken.cfg", "OnePastIsPartial");
-    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-short", "formal/ReferenceScan-short-broken.cfg", "ShorterIsWhole");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-exact", "formal/ReferenceScan-exact-broken.cfg", "formal/ReferenceScan.tla", "ExactLimitFullyCovered");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-partial", "formal/ReferenceScan-partial-broken.cfg", "formal/ReferenceScan.tla", "OnePastIsPartial");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-short", "formal/ReferenceScan-short-broken.cfg", "formal/ReferenceScan.tla", "ShorterIsWhole");
+
+    try expectOk(gpa, io, &.{ "lean", "ModuleFile.lean" }, formal, "ModuleFile.lean");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-exact-broken.lean" }, formal, "acceptShort 0 moduleByteLimit moduleByteLimit = true");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-past-broken.lean" }, formal, "acceptLate moduleByteLimit 1 moduleByteLimit = false");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-land-broken.lean" }, formal, "acceptLand (moduleByteLimit - moduleChunk) moduleChunk moduleByteLimit = true");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-pass-broken.lean" }, formal, "acceptPass (moduleByteLimit - moduleChunk + 1) moduleChunk moduleByteLimit = false");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-hash-broken.lean" }, formal, "hashChunks concatHasher [] [[1], [2]] = concatHasher.update [] [1, 2]");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-scan-broken.lean" }, formal, "dropChunk [] [1, 2] = [] ++ [1, 2]");
+
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-good");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-exact");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-past");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-hash");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-scan");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-limit");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-type");
+
+    try expectOk(gpa, io, &.{
+        "java",                       "-cp",     jar,                     "tlc2.TLC",
+        "-workers",                   "1",       "-noGenerateSpecTE",     "-metadir",
+        ".zig-cache/tlc-module-good", "-config", "formal/ModuleFile.cfg", "formal/ModuleFile.tla",
+    }, root, "ModuleFile.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-exact", "formal/ModuleFile-exact-broken.cfg", "formal/ModuleFile.tla", "ExactLimitAccepted");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-past", "formal/ModuleFile-past-broken.cfg", "formal/ModuleFile.tla", "OnePastRefused");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-hash", "formal/ModuleFile-hash-broken.cfg", "formal/ModuleFile.tla", "HashedIsPrefix");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-scan", "formal/ModuleFile-scan-broken.cfg", "formal/ModuleFile.tla", "ScannedIsPrefix");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-limit", "formal/ModuleFile-limit-broken.cfg", "formal/ModuleFile.tla", "WithinLimit");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-type", "formal/ModuleFile-type-broken.cfg", "formal/ModuleFile.tla", "TypeOK");
     std.debug.print("formal checks passed\n", .{});
 }
 
@@ -99,11 +127,11 @@ fn expectFail(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, cwd: []c
     std.debug.print("{s} rejected\n", .{needle});
 }
 
-fn expectTlcFail(gpa: std.mem.Allocator, io: Io, jar: []const u8, cwd: []const u8, metadir: []const u8, cfg: []const u8, invariant: []const u8) !void {
+fn expectTlcFail(gpa: std.mem.Allocator, io: Io, jar: []const u8, cwd: []const u8, metadir: []const u8, cfg: []const u8, spec: []const u8, invariant: []const u8) !void {
     const res = try run(gpa, io, &.{
         "java",     "-cp",     jar,                 "tlc2.TLC",
         "-workers", "1",       "-noGenerateSpecTE", "-metadir",
-        metadir,    "-config", cfg,                 "formal/ReferenceScan.tla",
+        metadir,    "-config", cfg,                 spec,
     }, cwd);
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);

@@ -85,3 +85,57 @@ That run violates `ShorterIsWhole` after a shorter file is read.
 One `lean --version` run finishes before any Lean file is checked.
 That step also runs the model checker with `-noGenerateSpecTE`.
 The synced develop commit is `b244bbab6a6fc08ff309c4dd0d833002f86f67f0`.
+
+`formal/ModuleFile.lean` checks `readModuleChunks` in `zig/verify.zig`.
+The cap is 1073741824, which is 1 GiB.
+The chunk is 65536, which is 64 KiB.
+A total that lands on the cap is accepted.
+A total one byte past the cap is refused.
+The chunked digest equals the digest of the concatenation.
+The scanned bytes equal that concatenation.
+`formal/ModuleFile-exact-broken.lean` treats a total at the cap as past it.
+Lean rejects `exact_cap_is_accepted` because `acceptShort 0 moduleByteLimit moduleByteLimit = true` is false.
+`formal/ModuleFile-past-broken.lean` accepts one byte past the cap.
+Lean rejects `one_past_cap_is_refused` because `acceptLate moduleByteLimit 1 moduleByteLimit = false` is false.
+`formal/ModuleFile-land-broken.lean` refuses a chunk that lands on the cap.
+Lean rejects `chunk_that_lands_on_cap_is_accepted` because that chunk is treated as past the cap.
+`formal/ModuleFile-pass-broken.lean` accepts a chunk that passes the cap.
+Lean rejects `chunk_that_passes_cap_is_refused` because that chunk is treated as inside the cap.
+`formal/ModuleFile-hash-broken.lean` leaves a later chunk out of the digest.
+Lean rejects `chunked_hash_equals_concatenation` because the dropped chunk changes the digest.
+`formal/ModuleFile-scan-broken.lean` leaves a chunk out of the scanned bytes.
+Lean rejects `scanned_bytes_equal_concatenation` because `dropChunk [] [1, 2] = [] ++ [1, 2]` is false.
+`formal/ModuleFile.tla` models the chunked read in `readModuleChunks`.
+The model bound is `Limit = 4` and `Chunk = 2`, and file length runs from 0 through `Limit + 1`.
+The Zig cap is 1073741824 and the Zig chunk is 65536.
+The comparisons match `readModuleChunks`.
+`Stage.moduleFile` calls `Stage.moduleFileWithin` with `module_byte_limit`.
+`Stage.moduleFileWithin` passes that limit to `readModuleChunks`.
+`HashedIsPrefix` says the digest is the file prefix read so far.
+`ScannedIsPrefix` says the reference scan sees that same prefix.
+`WithinLimit` says an accepted total stays within the cap.
+`ExactLimitAccepted` says a finished file at the cap is fully hashed and scanned.
+`OnePastRefused` says a file one byte past the cap is refused.
+`formal/ModuleFile.cfg` sets `DropScan`, `RefuseExact`, `AcceptPast`, `IgnoreLimit`, `Reread` and `LosePhase` to false.
+`formal/ModuleFile-exact-broken.cfg` sets `RefuseExact` to true.
+That run violates `ExactLimitAccepted`.
+The trace is a file `<<1, 2, 3, 4>>`.
+State 3 is refused, and the hashed prefix is `<<1, 2>>`.
+`formal/ModuleFile-past-broken.cfg` sets `AcceptPast` to true.
+That run violates `OnePastRefused`.
+The trace is a file `<<1, 2, 3, 4, 5>>`.
+State 4 is done and the total is 4.
+`formal/ModuleFile-hash-broken.cfg` sets `Reread` to true.
+That run violates `HashedIsPrefix`.
+The trace is a file `<<1, 2, 3>>`.
+State 3 has hashed `<<1, 2, 1>>` because the second read took `<<1>>` from the start.
+`formal/ModuleFile-scan-broken.cfg` sets `DropScan` to true.
+That run violates `ScannedIsPrefix`.
+The trace is a file `<<1>>`.
+State 2 has scanned `<<>>` while `pos` is 1.
+`formal/ModuleFile-limit-broken.cfg` sets `IgnoreLimit` to true.
+That run violates `WithinLimit`.
+The trace is a file `<<1, 2, 3, 4, 5>>`.
+State 4 has total 5, which is past `Limit` 4.
+`formal/ModuleFile-type-broken.cfg` sets `LosePhase` to true.
+That run violates `TypeOK`.

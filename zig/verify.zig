@@ -42,6 +42,8 @@ const shown_limit = 50;
 const stamp = ".eb-staged-rebuild-complete";
 const scan_limit: u64 = 64 << 20;
 const scan_chunk: usize = 64 * 1024;
+const module_byte_limit: u64 = 1 << 30;
+const module_chunk: usize = 64 * 1024;
 
 fn referencePartial(size: u64, limit: u64) bool {
     return size > limit;
@@ -615,6 +617,36 @@ fn readInto(fd: sys.fd_t, off: u64, buf: []u8) sys.Error!usize {
     return got;
 }
 
+fn readModuleChunks(
+    a: Allocator,
+    fd: sys.fd_t,
+    limit: u64,
+    buf: []u8,
+    seeks: []Seek,
+    exempt: []const []const u8,
+    base: []const u8,
+) (sys.Error || error{StreamTooLong})![64]u8 {
+    std.debug.assert(buf.len > 0);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var scan = TokenScan{};
+    defer scan.deinit(a);
+    var off: u64 = 0;
+    while (true) {
+        const got = try readInto(fd, off, buf);
+        if (got == 0) break;
+        const n: u64 = got;
+        if (off > limit or n > limit - off) return error.StreamTooLong;
+        hasher.update(buf[0..got]);
+        if (!seeksFilled(seeks)) scan.feed(a, buf[0..got], seeks, exempt, base);
+        off += n;
+        if (got < buf.len) break;
+    }
+    if (!seeksFilled(seeks)) scan.finish(a, seeks, exempt, base);
+    var raw: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
 // ---- the stage ----------------------------------------------------------------
 
 /// One problem a check found: the check's index in `checks`, and the message.
@@ -901,6 +933,10 @@ const Stage = struct {
     }
 
     fn moduleFile(s: *Stage, m: Py) void {
+        s.moduleFileWithin(m, module_byte_limit);
+    }
+
+    fn moduleFileWithin(s: *Stage, m: Py, limit: u64) void {
         const rel = str(pyfmt.get(m, "rel"));
         const prepared = str(pyfmt.get(m, "prepared"));
         const f = pathwalk.openFile(prepared, true) catch |err| {
@@ -908,17 +944,19 @@ const Stage = struct {
             return;
         };
         defer sys.close(f.fd);
-        const data = fsx.readAll(s.a, f.fd, 1 << 30) catch |err| {
+        const base = pdirname(prepared);
+        const seeks = s.a.alloc(Seek, s.temporary.len) catch oom();
+        for (s.temporary, 0..) |root, i| seeks[i] = .{ .root = root, .eb_tmp = false, .site = s.exempt };
+        var buf: [module_chunk]u8 = undefined;
+        const got = readModuleChunks(s.a, f.fd, limit, &buf, seeks, s.exempt, base) catch |err| {
             s.add(references_check, "module file {s}: cannot be read: {s}", .{ rel, strerror(err) });
             return;
         };
-        const got = sha256Hex(data);
         const want = str(pyfmt.get(m, "new_hash"));
         if (want.len != got.len or !std.ascii.eqlIgnoreCase(want, got[0..]))
             s.add(references_check, "module file {s}: sha256 is {s}, journal new_hash is {s}", .{ rel, got[0..], want });
-        const base = pdirname(prepared);
-        for (s.temporary) |root| if (find(s.a, data, root, s.exempt, false, base, s.exempt)) |token| {
-            s.add(references_check, "module file {s}: names {s}, under {s}", .{ rel, token, root });
+        for (seeks) |seek| if (seek.hit) |token| {
+            s.add(references_check, "module file {s}: names {s}, under {s}", .{ rel, token, seek.root });
             return;
         };
     }
@@ -1675,6 +1713,170 @@ test "a measured file of 64 MiB is fully scanned and one byte past is partial" {
     const short = try scanFile(a, short_path, &roots);
     try std.testing.expect(std.mem.indexOf(u8, short, "exceeds") == null);
     try std.testing.expect(std.mem.indexOf(u8, short, inside) != null);
+}
+
+fn writeModule(path: []const u8, data: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, data);
+}
+
+fn expectModuleRead(a: Allocator, body: []const u8, chunk: usize, limit: u64, roots: []const []const u8, exempt: []const []const u8, base: []const u8) !void {
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-mod-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/m.lua", .{dir});
+    try writeModule(path, body);
+    const opened = try pathwalk.openFile(path, true);
+    defer sys.close(opened.fd);
+    const seeks = try a.alloc(Seek, roots.len);
+    for (roots, 0..) |root, i| seeks[i] = .{ .root = root, .eb_tmp = false, .site = exempt };
+    const buf = try a.alloc(u8, chunk);
+    const hash = try readModuleChunks(a, opened.fd, limit, buf, seeks, exempt, base);
+    try std.testing.expectEqualStrings(&sha256Hex(body), &hash);
+    for (roots, 0..) |root, i| {
+        const want = find(a, body, root, exempt, false, base, exempt);
+        if (want) |w| {
+            try std.testing.expectEqualStrings(w, seeks[i].hit orelse return error.TestExpectedEqual);
+        } else try std.testing.expect(seeks[i].hit == null);
+    }
+}
+
+test "a prepared module hashed in chunks matches the whole file" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024), module_chunk);
+    try std.testing.expectEqual(@as(u64, 1 << 30), module_byte_limit);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exempt = [_][]const u8{"/opt/state"};
+    const roots = [_][]const u8{ "/opt/build", "/tmp" };
+    const base = "/opt/mods/pkg";
+    const samples = [_][]const u8{
+        "",
+        "x",
+        "prepend /opt/build/src.c and /tmp/work/log",
+        "$ORIGIN/../../tmp/work",
+        " /opt/state/keep /opt/build/no",
+    };
+    for (samples) |sample| {
+        try expectModuleRead(a, sample, 1, module_byte_limit, &roots, &exempt, base);
+        try expectModuleRead(a, sample, 3, module_byte_limit, &roots, &exempt, base);
+        try expectModuleRead(a, sample, module_chunk, module_byte_limit, &roots, &exempt, base);
+    }
+    var split = try a.alloc(u8, module_chunk + 16);
+    @memset(split, 'a');
+    const marker = "/tmp/work/log";
+    const at = module_chunk - 3;
+    @memcpy(split[at..][0..marker.len], marker);
+    try expectModuleRead(a, split, module_chunk, module_byte_limit, &roots, &exempt, base);
+    try expectModuleRead(a, split, 5, module_byte_limit, &roots, &exempt, "");
+
+    const exact = "/opt/build";
+    try expectModuleRead(a, exact, 3, exact.len, &roots, &.{}, "");
+    const over = "/opt/build/x";
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-mod-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/over.lua", .{dir});
+    try writeModule(path, over);
+    const opened = try pathwalk.openFile(path, true);
+    defer sys.close(opened.fd);
+    var seek = [_]Seek{.{ .root = "/opt/build", .eb_tmp = false, .site = &.{} }};
+    var small: [4]u8 = undefined;
+    try std.testing.expectError(error.StreamTooLong, readModuleChunks(a, opened.fd, exact.len, &small, &seek, &.{}, ""));
+    try std.testing.expectEqualStrings("StreamTooLong", strerror(error.StreamTooLong));
+}
+
+test "a prepared module through Stage.moduleFile keeps the independent digest and the reference" {
+    const kib: usize = 64 * 1024;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-modmsg-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const lengths = [_]usize{ 0, 1, kib - 1, kib, kib + 1, kib * 2 };
+    for (lengths) |n| {
+        const body = try a.alloc(u8, n);
+        for (body, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+        const path = try std.fmt.allocPrint(a, "{s}/n{d}.lua", .{ dir, n });
+        try writeModule(path, body);
+        const digest = sha256Hex(body);
+        const entries = try a.dupe(Py.Entry, &.{
+            .{ .key = "rel", .value = Py.s("demo/1.lua") },
+            .{ .key = "prepared", .value = Py.s(path) },
+            .{ .key = "new_hash", .value = Py.s(&digest) },
+        });
+        var stage = bareStage(a, &.{}, &.{});
+        stage.moduleFile(.{ .dict = entries });
+        try std.testing.expectEqual(@as(usize, 0), stage.problems.items.len);
+    }
+
+    var body = try a.alloc(u8, kib + 32);
+    @memset(body, ' ');
+    const token = "/tmp/eb-ab_12xyz/mod";
+    const at = kib - 4;
+    @memcpy(body[at..][0..token.len], token);
+    const prepared = try std.fs.path.join(a, &.{ dir, "cross.lua" });
+    try writeModule(prepared, body);
+    const digest = sha256Hex(body);
+    const want_hit = find(a, body, "/tmp", &.{}, false, "", &.{});
+    try std.testing.expectEqualStrings(token, want_hit.?);
+    const entries = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(prepared) },
+        .{ .key = "new_hash", .value = Py.s(&digest) },
+    });
+    const tmp_roots = [_][]const u8{"/tmp"};
+    var stage = bareStage(a, &.{}, &tmp_roots);
+    stage.moduleFile(.{ .dict = entries });
+    try std.testing.expectEqual(@as(usize, 1), stage.problems.items.len);
+    const named = try std.fmt.allocPrint(a, "module file demo/1.lua: names {s}, under /tmp", .{token});
+    try std.testing.expectEqualStrings(named, stage.problems.items[0].message);
+
+    const bad_entries = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(prepared) },
+        .{ .key = "new_hash", .value = Py.s("00") },
+    });
+    var bad = bareStage(a, &.{}, &tmp_roots);
+    bad.moduleFile(.{ .dict = bad_entries });
+    try std.testing.expectEqual(@as(usize, 2), bad.problems.items.len);
+    const mismatch = try std.fmt.allocPrint(a, "module file demo/1.lua: sha256 is {s}, journal new_hash is 00", .{digest});
+    try std.testing.expectEqualStrings(mismatch, bad.problems.items[0].message);
+    try std.testing.expectEqualStrings(named, bad.problems.items[1].message);
+
+    const missing = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(try std.fs.path.join(a, &.{ dir, "missing.lua" })) },
+        .{ .key = "new_hash", .value = Py.s(&digest) },
+    });
+    var gone = bareStage(a, &.{}, &tmp_roots);
+    gone.moduleFile(.{ .dict = missing });
+    try std.testing.expectEqual(@as(usize, 1), gone.problems.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, gone.problems.items[0].message, "module file demo/1.lua: cannot be read: "));
+}
+
+test "a prepared module past a small limit is refused through Stage.moduleFileWithin" {
+    const body = "01234567";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-capmsg-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const path = try std.fs.path.join(a, &.{ dir, "small.lua" });
+    try writeModule(path, body);
+    const digest = sha256Hex(body);
+    const entries = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(path) },
+        .{ .key = "new_hash", .value = Py.s(&digest) },
+    });
+    var at = bareStage(a, &.{}, &.{});
+    at.moduleFileWithin(.{ .dict = entries }, body.len);
+    try std.testing.expectEqual(@as(usize, 0), at.problems.items.len);
+    var past = bareStage(a, &.{}, &.{});
+    past.moduleFileWithin(.{ .dict = entries }, body.len - 1);
+    try std.testing.expectEqual(@as(usize, 1), past.problems.items.len);
+    const refusal = try std.fmt.allocPrint(a, "module file demo/1.lua: cannot be read: {s}", .{strerror(error.StreamTooLong)});
+    try std.testing.expectEqualStrings(refusal, past.problems.items[0].message);
 }
 
 test "an Lmod assignment is NAME=VALUE; on its own line" {
