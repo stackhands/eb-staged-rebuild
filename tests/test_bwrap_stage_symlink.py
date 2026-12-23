@@ -606,6 +606,10 @@ if not os.path.islink(parent):
             "demo/1",
             "demo-1.eb",
         ]
+        if nest:
+            # A run exchanges only the installations it names, so the
+            # deeper tree the module file points at is a module of the run.
+            command[-1:-1] = ["--module", f"{nest}/demo/1"]
         proc = subprocess.Popen(command, env=paused, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             reached = wait_for_pause(proc, fifo)

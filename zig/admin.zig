@@ -49,7 +49,7 @@ const UsageCheck = struct {
 fn checkUsageLog(c: *Ctx, prefix: []const u8, usage_log: ?[]const u8, eb_keep_logs: []const u8) UsageCheck {
     const log_path = usage_log orelse return .{ .in_use = false, .detail = "" };
     const argv = [_][]const u8{ eb_keep_logs, "used", "--prefix", prefix, "--require-none", log_path };
-    const exe = if (eb_keep_logs.len > 0 and eb_keep_logs[0] == '/') eb_keep_logs else (proc.which(c.a, eb_keep_logs, c.env.get("PATH") orelse "/bin:/usr/bin") catch null) orelse
+    const exe = if (eb_keep_logs.len > 0 and eb_keep_logs[0] == '/') eb_keep_logs else (proc.which(c.a, eb_keep_logs, probe.searchPath(c.a, c.env)) catch null) orelse
         refuse("cannot run {s} used: [Errno 2] No such file or directory: '{s}'", .{ eb_keep_logs, eb_keep_logs });
     const r = proc.run(c.a, exe, &argv, c.env.envp, .{
         .stdout_limit = 16 << 20,
@@ -603,7 +603,13 @@ fn retireRecordsOrRefuse(
 const RetireFound = struct { run_id: []const u8, journal: Py, path: []const u8 };
 
 fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFound {
-    for (main_mod.listJournals(c.a, state_root)) |j| {
+    // A run directory or journal this account does not own, or one that
+    // others can write, is a refusal. The retire journal of this module also
+    // has to name its own run and this state root, since finishRetire acts
+    // on the paths and the ledger configuration it names. A journal of
+    // another kind is not judged here.
+    for (main_mod.ownedJournals(c.a, state_root)) |listed| {
+        const j = listed.journal;
         if (!eqlStr(pyfmt.get(j, "kind"), "retire")) continue;
         const st = pyfmt.get(j, "state");
         if (!eqlStr(st, "retiring") and !eqlStr(st, "retired")) continue;
@@ -611,6 +617,7 @@ fn retireResume(c: *Ctx, state_root: []const u8, module: []const u8) ?RetireFoun
         if (!std.mem.eql(u8, recorded, module)) continue;
         const rid = str(pyfmt.get(j, "run_id")) orelse continue;
         if (!plainRunId(rid)) continue;
+        checkRunJournal(c.a, state_root, listed.run, j);
         return .{ .run_id = rid, .journal = j, .path = journalPath(c.a, state_root, rid) };
     }
     return null;
@@ -1470,6 +1477,17 @@ fn sameInode(left: []const u8, right: []const u8) bool {
     return a.dev == b.dev and a.ino == b.ino;
 }
 
+/// The state root `journal` records, when it records one as non-empty text
+/// that is not `state_root`; both are compared absolute and normalized, as
+/// checkRunJournal compares them. Null for a journal that records none,
+/// which gc accepts.
+fn otherStateRoot(a: Allocator, state_root: []const u8, journal: Py) ?[]const u8 {
+    const recorded = str(pyfmt.get(journal, "state_root")) orelse return null;
+    if (recorded.len == 0) return null;
+    if (std.mem.eql(u8, abspath(a, recorded), abspath(a, state_root))) return null;
+    return recorded;
+}
+
 /// Directory names of the journals `listJournals` returns, in that order.
 fn journalDirNames(a: Allocator, state_root: []const u8) []const []const u8 {
     const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
@@ -1535,7 +1553,20 @@ pub fn gc(
     const now = c.now_fn();
     const l = lock(c, state_root_in, lock_timeout);
     const state_root = abspath(a, state_root_in);
-    var journals = main_mod.listJournals(a, state_root);
+    // gc deletes the trees a journal names and rewrites the journal, so a
+    // run directory or journal that this account does not own, or that
+    // group or others may write, refuses the pass before anything is
+    // planned, as it refuses rollback --latest.
+    const listed = main_mod.ownedJournals(a, state_root);
+    var journals: []const Py = blk: {
+        const own = a.alloc(Py, listed.len) catch oom();
+        for (listed, own) |entry, *slot| slot.* = entry.journal;
+        break :blk own;
+    };
+    // A journal that records another state root describes the trees of
+    // that one: nothing it names is removed from here.
+    for (journals) |j| if (otherStateRoot(a, state_root, j)) |recorded|
+        refuse("journal state root {s} is not {s}", .{ recorded, abspath(a, state_root) });
     const roots = liveRoots(c, journals);
     const ranked: std.StringHashMapUnmanaged(u64) = if (keep != null) ranks(a, journals) else .empty;
     // Each run's lines, the trees it would remove and its generation, decided
@@ -1788,6 +1819,25 @@ pub fn gc(
         for (actions.items) |act| cli.out("{s}: {s} ({s})\n", .{ act.action, act.path, act.reason });
     }
     return 0;
+}
+
+test "otherStateRoot names a recorded state root that is not the one given" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct {
+        fn journal(al: Allocator, value: Py) Py {
+            return .{ .dict = al.dupe(Py.Entry, &.{.{ .key = "state_root", .value = value }}) catch oom() };
+        }
+    };
+    const root = "/apps/demo/state";
+    try std.testing.expect(otherStateRoot(a, root, T.journal(a, Py.s(root))) == null);
+    try std.testing.expect(otherStateRoot(a, root ++ "/", T.journal(a, Py.s("/apps/demo/./state"))) == null);
+    try std.testing.expect(otherStateRoot(a, root, T.journal(a, Py.s(""))) == null);
+    try std.testing.expect(otherStateRoot(a, root, T.journal(a, .null)) == null);
+    try std.testing.expect(otherStateRoot(a, root, .{ .dict = &.{} }) == null);
+    try std.testing.expectEqualStrings("/apps/demo/other", otherStateRoot(a, root, T.journal(a, Py.s("/apps/demo/other"))).?);
+    try std.testing.expectEqualStrings(root ++ "/runs", otherStateRoot(a, root, T.journal(a, Py.s(root ++ "/runs"))).?);
 }
 
 test "runGrace uses the hours a run recorded, when they are a number at least 0" {

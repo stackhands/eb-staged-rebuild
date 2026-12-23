@@ -151,7 +151,7 @@ fn join(a: Allocator, parts: []const []const u8) []const u8 {
 }
 
 fn which(a: Allocator, env: probe.Env, name: []const u8) ?[]const u8 {
-    return common.proc.which(a, name, env.get("PATH") orelse "/bin:/usr/bin") catch null;
+    return common.proc.which(a, name, probe.searchPath(a, env)) catch null;
 }
 
 const selfExe = probe.selfExe;

@@ -66,7 +66,14 @@ and the run removes them after the build while they are empty.
 ## Publish path
 
 The planner requires an existing non-symlink live `Name/version` directory for
-each module. The planner verifies that the staged install is complete. The
+each module. The `root` of a staged module file selects that directory, so a
+root that is the stage or the live software tree itself is refused: the live
+directory of a plan is always under the software root and never the root.
+It also has to be the install path of one of the modules the run recorded
+when it started (`module_rels`: the `--module` values and the modules the
+dry run listed for the build); a staged module file that names any other
+directory, such as another installed package, fails the run before a swap.
+The planner verifies that the staged install is complete. The
 planner writes a run marker into the staged install; a sealed install gets
 owner write on its top directory for that one write and has its mode back
 after it. The planner prepares a module file whose root is the stable live
@@ -142,8 +149,11 @@ run's tree, by its completion marker, or the run's tree is at the retired name
 already, where an exchange the journal did not record put it. Otherwise it
 refuses, so a later run of the same installation is rolled back first.
 
-`gc` only removes the hidden retired sibling recorded in a journal. It never
-removes the stable path. The default grace, 144 hours, is an assumed longest
+`gc` reads a journal only when the journal and its run directory belong to
+the account that runs it and neither group nor others may write them; one
+that fails refuses the pass, and so does a journal that records another
+state root than the one `gc` was given. `gc` only removes the hidden retired sibling
+recorded in a journal. It never removes the stable path. The default grace, 144 hours, is an assumed longest
 job of 120 hours plus a 24-hour margin. The 120 hours were not measured at a
 site; an operator sets the grace to the site's longest job plus a margin. Each
 run records its grace in the journal, and `gc` keeps the run's trees that

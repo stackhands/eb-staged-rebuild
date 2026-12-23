@@ -399,7 +399,7 @@ fn envpOf(r: *R, b: *common.env.Builder) E!common.proc.Envp {
 
 fn resolveExe(a: Allocator, env: probe.Env, name: []const u8) ?[]const u8 {
     if (std.mem.findScalar(u8, name, '/') != null) return admin.abspath(a, name);
-    return common.proc.which(a, name, env.get("PATH") orelse "/bin:/usr/bin") catch null;
+    return common.proc.which(a, name, probe.searchPath(a, env)) catch null;
 }
 
 // ---- learning the module list ----------------------------------------------
@@ -1553,6 +1553,38 @@ fn chmod(p: []const u8, mode: u32) sys.Error!void {
     return chmodAt(linux.AT.FDCWD, p, mode);
 }
 
+/// Whether `path` is under the directory `top` and is not `top` itself. A
+/// swap exchanges the live directory with a staged one and leaves the old
+/// one beside it, so the software root is never the live directory of a
+/// plan: every installed package is under it.
+fn strictlyInside(a: Allocator, path: []const u8, top: []const u8) bool {
+    if (std.mem.eql(u8, admin.abspath(a, path), admin.abspath(a, top))) return false;
+    return admin.isWithin(a, path, top);
+}
+
+/// Whether `live` is the install path of one of the module relations
+/// `rels` of a run: `software` joined to a relation, compared after both
+/// are made absolute and normalized. An entry that is not text names
+/// nothing, and an empty list matches nothing.
+fn liveAmongRels(a: Allocator, live: []const u8, software: []const u8, rels: []const Py) bool {
+    const want = admin.abspath(a, live);
+    for (rels) |rel| {
+        if (rel != .str or rel.str.len == 0) continue;
+        const path = std.fs.path.join(a, &.{ software, rel.str }) catch oom();
+        if (!strictlyInside(a, path, software)) continue;
+        if (std.mem.eql(u8, admin.abspath(a, path), want)) return true;
+    }
+    return false;
+}
+
+/// The module relations `rels` as a refusal lists them, or `none recorded`.
+fn relsText(a: Allocator, rels: []const Py) []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (rels) |rel| if (rel == .str and rel.str.len != 0) names.append(a, rel.str) catch oom();
+    if (names.items.len == 0) return "none recorded";
+    return std.mem.join(a, ", ", names.items) catch oom();
+}
+
 fn plan(r: *R) E!void {
     const a = r.a;
     const gen = r.str("generation_root");
@@ -1581,6 +1613,16 @@ fn plan(r: *R) E!void {
         if (!forwarder and !isKind(inst.live, "dir")) return r.refuse("staged rebuild target must already be a real directory: {s}", .{inst.live});
         const retired = try std.fs.path.join(a, &.{ std.fs.path.dirname(inst.live) orelse "/", try a.print(".{s}.{s}", .{ std.fs.path.basename(inst.live), run_id }) });
         if (!admin.isWithin(a, inst.live, r.spec.software)) return r.refuse("live software escapes the software root: {s}", .{inst.live});
+        if (!strictlyInside(a, inst.live, r.spec.software)) return r.refuse("live software is the software root itself, which is never a swap target: {s}", .{inst.live});
+        // The root text of a staged module file selects the live directory.
+        // A run replaces only the installations its journal records as
+        // module_rels, so a module file that names any other directory
+        // under the software root, such as another installed package, is
+        // refused before a swap is planned.
+        if (!liveAmongRels(a, inst.live, r.spec.software, r.list("module_rels"))) {
+            const named = modulefile.relpath(a, admin.abspath(a, inst.live), admin.abspath(a, r.spec.software));
+            return r.refuse("module file {s} names {s}, which is not one of the modules of this run ({s}); nothing is exchanged. If this build is meant to replace it, start a new run that names it with --module {s}", .{ rel, inst.live, relsText(a, r.list("module_rels")), named });
+        }
         if (!admin.isWithin(a, retired, r.spec.software)) return r.refuse("retired path escapes the software root: {s}", .{retired});
         if (!isKind(retired, "missing")) return r.refuse("retired path already exists: {s}", .{retired});
         const live_module = try std.fs.path.join(a, &.{ r.spec.modules, rel });
@@ -4060,6 +4102,42 @@ test "relsFromDryRun reads a wrapped entry whole" {
     const rels = relsFromDryRun(arena_state.allocator(), text);
     try std.testing.expectEqual(@as(usize, 1), rels.len);
     try std.testing.expectEqualStrings("pigz/2.8-GCCcore-15.2.0", rels[0]);
+}
+
+test "strictlyInside leaves out the top directory itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const top = "/apps/demo/software";
+    for ([_][]const u8{ top, top ++ "/", top ++ "/.", top ++ "/zlib/..", "/apps/demo/./software", "/apps/demo", "/apps/demo/softwarex", top ++ "/../other", "/" }) |path| {
+        try std.testing.expect(!strictlyInside(a, path, top));
+        try std.testing.expect(!strictlyInside(a, path, top ++ "/"));
+    }
+    for ([_][]const u8{ top ++ "/zlib", top ++ "/zlib/1", top ++ "/zlib/./1/" }) |path| {
+        try std.testing.expect(strictlyInside(a, path, top));
+        try std.testing.expect(strictlyInside(a, path, top ++ "/"));
+    }
+    try std.testing.expect(!strictlyInside(a, "/", "/"));
+    try std.testing.expect(strictlyInside(a, "/apps", "/"));
+}
+
+test "liveAmongRels matches only the install path of a recorded module" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const software = "/apps/demo/software";
+    const rels = [_]Py{ Py.s("zlib/1.3.1"), Py.s("demo/1/"), .null, Py.s(""), Py.s("."), Py.s("../other/1") };
+    try std.testing.expect(liveAmongRels(a, software ++ "/zlib/1.3.1", software, &rels));
+    try std.testing.expect(liveAmongRels(a, software ++ "/zlib/./1.3.1/", software ++ "/", &rels));
+    try std.testing.expect(liveAmongRels(a, software ++ "/demo/1", software, &rels));
+    try std.testing.expect(!liveAmongRels(a, software ++ "/other/2", software, &rels));
+    try std.testing.expect(!liveAmongRels(a, software ++ "/zlib", software, &rels));
+    try std.testing.expect(!liveAmongRels(a, software ++ "/zlib/1.3.1/lib", software, &rels));
+    try std.testing.expect(!liveAmongRels(a, software, software, &rels));
+    try std.testing.expect(!liveAmongRels(a, "/apps/demo/other/1", software, &rels));
+    try std.testing.expect(!liveAmongRels(a, software ++ "/zlib/1.3.1", software, &.{}));
+    try std.testing.expectEqualStrings("zlib/1.3.1, demo/1/, ., ../other/1", relsText(a, &rels));
+    try std.testing.expectEqualStrings("none recorded", relsText(a, &.{}));
 }
 
 test "relsFromDryRun leaves out installed dependencies" {
@@ -6798,6 +6876,7 @@ test "a sealed completion stamp keeps the directory mode" {
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "module_rels", .value = .{ .list = try a.dupe(Py, &.{Py.s("demo/1")}) } },
         .{ .key = "run_id", .value = Py.s("r1") },
     }) });
     r.spec.software = live_root;
@@ -6843,6 +6922,7 @@ test "a sealed completion stamp flushes the directory only after its mode return
     var ctx: admin.Ctx = .{ .a = a, .env = testEnv(), .pause = .{ .env = testEnv() } };
     var r = freshRun(a, &ctx, .{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "generation_root", .value = Py.s(gen) },
+        .{ .key = "module_rels", .value = .{ .list = try a.dupe(Py, &.{Py.s("demo/1")}) } },
         .{ .key = "run_id", .value = Py.s("r1") },
     }) });
     r.spec.software = live_root;

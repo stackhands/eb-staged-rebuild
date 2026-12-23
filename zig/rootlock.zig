@@ -1,9 +1,10 @@
 //! The state-root lock, with the checks the kernel call does not make.
 //! A symlink component is refused before the directory is created through
-//! it. `.lock` is refused unless it is a regular file with one hard link,
-//! so the pid write cannot truncate some other inode. Both lock files are
-//! then owner-only: another user who can traverse the directory must not
-//! be able to open them and take the flock.
+//! it. `.lock` is refused unless it is a regular file with one hard link
+//! that belongs to the effective user, so the pid write cannot truncate
+//! some other inode and the file is not one another user made. Both lock
+//! files are then owner-only: another user who can traverse the directory
+//! must not be able to open them and take the flock.
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("zig_common");
@@ -16,7 +17,7 @@ const oom = @import("oom.zig").oom;
 
 /// The lock's own errors, Unsafe for a symbolic link in the state root's
 /// path, and Gate for a `.lock` that is not a regular file with one hard
-/// link.
+/// link that belongs to the effective user.
 pub const Error = state.RootLock.AcquireError || error{ Unsafe, Gate } || common.anchor.Error;
 
 /// Join `state_root` and `name` the way Python's `os.path.join` does:
@@ -47,9 +48,18 @@ fn offendingComponent(path: []const u8) ?[]const u8 {
     return null;
 }
 
+/// A lock file this account may use: a regular file with one hard link
+/// that belongs to `euid`. The owner of a file sets its mode, so a file
+/// another user made under the name of a lock file is one that user can
+/// open at any time, and so take the lock on; fchmod on it by this account
+/// fails.
+fn privateStat(st: fsx.Stat, euid: linux.uid_t) bool {
+    return st.isReg() and st.nlink == 1 and st.uid == euid;
+}
+
 fn privateFileAt(dir: fsx.fd_t, name: []const u8) bool {
     const st = fsx.statAt(dir, name, false) catch |err| return err == error.NotFound;
-    return st.isReg() and st.nlink == 1;
+    return privateStat(st, linux.geteuid());
 }
 
 fn tighten(fd: fsx.fd_t) bool {
@@ -193,6 +203,31 @@ test "a hard-linked gate is not truncated and a symlink root is refused" {
     defer a.free(pipe);
     try std.testing.expect(linux.errno(linux.mknodat(linux.AT.FDCWD, (try sys.z(&zb, pipe)).ptr, linux.S.IFIFO | 0o644, 0)) == .SUCCESS);
     try std.testing.expectError(error.Gate, acquire(a, fifo, 0, &detail));
+}
+
+test "a lock file that belongs to another user is not private" {
+    const a = std.testing.allocator;
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/rootlock-owner-{d}", .{linux.getpid()});
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, root)).ptr, 0o700);
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const gate = try std.fmt.allocPrint(a, "{s}/.lock", .{root});
+    defer a.free(gate);
+    sys.close(try sys.openat(fsx.cwd, gate, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600));
+    const st = try fsx.statAt(fsx.cwd, gate, false);
+    const euid = linux.geteuid();
+    try std.testing.expectEqual(euid, st.uid);
+    try std.testing.expect(privateStat(st, euid));
+    try std.testing.expect(!privateStat(st, euid +% 1));
+    var foreign = st;
+    foreign.uid = euid +% 1;
+    try std.testing.expect(!privateStat(foreign, euid));
+    var linked = st;
+    linked.nlink = 2;
+    try std.testing.expect(!privateStat(linked, euid));
+    const dir = try fsx.statAt(fsx.cwd, root, false);
+    try std.testing.expect(!privateStat(dir, euid));
 }
 
 fn eioFcntl(_: fsx.fd_t, _: i32, _: usize) usize {

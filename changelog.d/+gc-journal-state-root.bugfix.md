@@ -1,0 +1,1 @@
+`gc` refuses the pass with `journal state root PATH is not STATE_ROOT` when a journal under `runs/` records a state root other than the one `gc` was given, before a tree is removed; a journal that records no state root is read as before.
