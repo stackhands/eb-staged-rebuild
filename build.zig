@@ -106,14 +106,20 @@ pub fn build(b: *std.Build) void {
     const lean_pin = b.addSystemCommand(&.{ "lean", "--version" });
     lean_pin.setCwd(b.path("formal"));
     lean_pin.has_side_effects = true;
+    lean_pin.expectStdOutMatch("Lean (version 4.34.1,");
     formal.dependOn(&lean_pin.step);
     addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed.lean", false);
     addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-retained-broken.lean", true);
     addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-limit-broken.lean", true);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-unkept-broken.lean", true);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-chunked-broken.lean", true);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-cap-broken.lean", true);
     const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed.cfg", ".zig-cache/tlc-readhashed", 0, "");
-    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-broken.cfg", ".zig-cache/tlc-readhashed-broken", 12, "Invariant RetainedEqualsHashed is violated");
-    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-nolimit.cfg", ".zig-cache/tlc-readhashed-nolimit", 12, "Invariant WithinLimit is violated");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-broken.cfg", ".zig-cache/tlc-readhashed-broken", 12, "Invariant RetainedEqualsHashed is violated.");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-nolimit.cfg", ".zig-cache/tlc-readhashed-nolimit", 12, "Invariant WithinLimit is violated.");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-keepsunkept.cfg", ".zig-cache/tlc-readhashed-keepsunkept", 12, "Invariant DroppedWhenNotKept is violated.");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-reread.cfg", ".zig-cache/tlc-readhashed-reread", 12, "Invariant HashedIsPrefix is violated.");
 
     const unit = b.addTest(.{ .root_module = mod });
     b.step("test", "Run the Zig unit tests").dependOn(&b.addRunArtifact(unit).step);

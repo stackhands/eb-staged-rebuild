@@ -2,7 +2,7 @@
 \* Models readHashed in zig/run.zig.
 EXTENDS Integers, Sequences
 
-CONSTANTS KeepSameBytes, EnforceLimit
+CONSTANTS KeepSameBytes, EnforceLimit, DropUnkept, ReadInOrder
 
 VARIABLES
     keep,
@@ -32,7 +32,7 @@ ReadChunk ==
     /\ phase = "reading"
     /\ pos < Len(file)
     /\ LET n == IF Len(file) - pos < Chunk THEN Len(file) - pos ELSE Chunk
-            chunk == SubSeq(file, pos + 1, pos + n)
+            chunk == IF ReadInOrder THEN SubSeq(file, pos + 1, pos + n) ELSE SubSeq(file, 1, n)
         IN IF EnforceLimit /\ total + n > Limit
            THEN /\ phase' = "refused"
                 /\ UNCHANGED <<keep, file, pos, total, hashed, retained>>
@@ -40,7 +40,7 @@ ReadChunk ==
                 /\ pos' = pos + n
                 /\ total' = total + n
                 /\ hashed' = hashed \o chunk
-                /\ retained' = IF ~keep THEN retained
+                /\ retained' = IF ~keep THEN (IF DropUnkept THEN retained ELSE retained \o chunk)
                                ELSE IF KeepSameBytes THEN retained \o chunk
                                ELSE retained
                 /\ UNCHANGED <<keep, file>>

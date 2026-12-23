@@ -4698,6 +4698,7 @@ test "a module file is hashed in chunks and a short limit is refused" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-hash-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
     const body = try a.alloc(u8, 70 * 1024);
     for (body, 0..) |*b, i| b.* = @truncate(i);
     const path = try std.fs.path.join(a, &.{ dir, "mod.lua" });
@@ -4767,6 +4768,7 @@ test "kept bytes match the hashed bytes and a chunk past the limit is refused" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-keep-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
     const env = testEnv();
     var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
     var r = testRun(a, &ctx, env, .{ .dict = &.{} });
@@ -4838,6 +4840,7 @@ test "a hash-only read allocates only the digest" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-drop-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
     const body = try a.alloc(u8, hash_chunk_len * 3 + 5);
     fillPattern(body);
     const path = try std.fs.path.join(a, &.{ dir, "drop.lua" });
