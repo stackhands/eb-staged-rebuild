@@ -49,7 +49,7 @@ const UsageCheck = struct {
 fn checkUsageLog(c: *Ctx, prefix: []const u8, usage_log: ?[]const u8, eb_keep_logs: []const u8) UsageCheck {
     const log_path = usage_log orelse return .{ .in_use = false, .detail = "" };
     const argv = [_][]const u8{ eb_keep_logs, "used", "--prefix", prefix, "--require-none", log_path };
-    const exe = if (eb_keep_logs.len > 0 and eb_keep_logs[0] == '/') eb_keep_logs else (proc.which(c.a, eb_keep_logs, c.env.get("PATH") orelse "/bin:/usr/bin") catch null) orelse
+    const exe = if (eb_keep_logs.len > 0 and eb_keep_logs[0] == '/') eb_keep_logs else (proc.which(c.a, eb_keep_logs, probe.searchPath(c.a, c.env)) catch null) orelse
         refuse("cannot run {s} used: [Errno 2] No such file or directory: '{s}'", .{ eb_keep_logs, eb_keep_logs });
     const r = proc.run(c.a, exe, &argv, c.env.envp, .{
         .stdout_limit = 16 << 20,

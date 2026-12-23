@@ -981,7 +981,7 @@ fn unquote(value: []const u8) []const u8 {
 /// name looked up on PATH.
 fn resolve(a: Allocator, env: probe.Env, name: []const u8) ?[]const u8 {
     if (std.mem.findScalar(u8, name, '/') != null) return admin.abspath(a, name);
-    return proc.which(a, name, env.get("PATH") orelse "") catch oom();
+    return proc.which(a, name, probe.absoluteEntries(a, env.get("PATH") orelse "")) catch oom();
 }
 
 fn beside(a: Allocator, loader: []const u8) []const []const u8 {

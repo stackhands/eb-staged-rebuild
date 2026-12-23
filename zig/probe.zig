@@ -52,15 +52,34 @@ fn put(a: Allocator, d: *D, k: []const u8, v: Py) void {
     d.append(a, .{ .key = k, .value = v }) catch oom();
 }
 
-fn pathEnv(env: Env) []const u8 {
-    return env.get("PATH") orelse "/bin:/usr/bin";
+/// The absolute entries of a PATH value, in order, joined by ':'. An empty
+/// entry and a relative entry both name a directory under the working
+/// directory, which someone other than the operator may be able to write
+/// to; no program is taken from there.
+pub fn absoluteEntries(a: Allocator, path: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, path, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0 or dir[0] != '/') continue;
+        if (out.items.len > 0) out.append(a, ':') catch oom();
+        out.appendSlice(a, dir) catch oom();
+    }
+    return out.items;
 }
 
-/// execvp-style lookup of a bare name. A name that already contains '/' is
-/// a path, not a PATH search, and is returned unchanged.
+/// The directories a bare program name is looked up in: the absolute
+/// entries of PATH, or `/bin:/usr/bin` when PATH is unset.
+pub fn searchPath(a: Allocator, env: Env) []const u8 {
+    const path = env.get("PATH") orelse return "/bin:/usr/bin";
+    return absoluteEntries(a, path);
+}
+
+/// execvp-style lookup of a bare name on the absolute entries of PATH. A
+/// name that already contains '/' is a path, not a PATH search, and is
+/// returned unchanged.
 fn whichExec(a: Allocator, env: Env, name: []const u8) ?[]const u8 {
     if (std.mem.findScalar(u8, name, '/') != null) return name;
-    return proc.which(a, name, pathEnv(env)) catch null;
+    return proc.which(a, name, searchPath(a, env)) catch null;
 }
 
 fn executableRegular(path: []const u8) bool {
@@ -71,38 +90,21 @@ fn executableRegular(path: []const u8) bool {
     return st.isReg();
 }
 
-/// The path `shutil.which` reports. `proc.which` in zig-common 0.10.0 finds
-/// the same file and then makes the path absolute, so a relative directory
-/// or an empty entry (the current directory) would not match. An unset PATH
-/// uses `/bin:/usr/bin`. An empty PATH returns null.
+/// The path a probe reports for a bare program name: the first absolute
+/// PATH entry joined to the name that is an executable regular file, as
+/// `shutil.which` spells it. An empty entry and a relative entry are
+/// skipped, so a file named `eb`, `bwrap` or `unshare` in the working
+/// directory is never the program a probe runs. An unset PATH uses
+/// `/bin:/usr/bin`. A PATH with no absolute entry returns null.
 fn whichProbe(a: Allocator, env: Env, name: []const u8) ?[]const u8 {
     if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null) return null;
     const path = env.get("PATH") orelse return proc.which(a, name, "/bin:/usr/bin") catch null;
-    if (path.len == 0) return null;
     var it = std.mem.splitScalar(u8, path, ':');
-    while (it.next()) |dir_raw| {
-        // An empty PATH entry is the working directory. shutil.which reports
-        // the relative name it found; the file is still checked as the
-        // absolute path that name names from here.
-        const cand = if (dir_raw.len == 0) a.dupe(u8, name) catch return null else std.fs.path.join(a, &.{ dir_raw, name }) catch return null;
-        const abs = if (cand.len > 0 and cand[0] == '/') cand else blk: {
-            var rb: [sys.path_max]u8 = undefined;
-            const cwd = fsx.realpath(fsx.cwd, ".", &rb) catch {
-                a.free(cand);
-                continue;
-            };
-            break :blk std.fs.path.join(a, &.{ cwd, cand }) catch {
-                a.free(cand);
-                continue;
-            };
-        };
-        if (abs.len == 0 or abs[0] != '/' or !executableRegular(abs)) {
-            if (abs.ptr != cand.ptr) a.free(abs);
-            a.free(cand);
-            continue;
-        }
-        if (abs.ptr != cand.ptr) a.free(abs);
-        return cand;
+    while (it.next()) |dir| {
+        if (dir.len == 0 or dir[0] != '/') continue;
+        const cand = std.fs.path.join(a, &.{ dir, name }) catch return null;
+        if (executableRegular(cand)) return cand;
+        a.free(cand);
     }
     return null;
 }
@@ -489,6 +491,25 @@ fn parseFrameworkVersion(t: []const u8) ?[3]i64 {
     return null;
 }
 
+/// The program `importBwrapKeys` gives to `python -c`. `-c` puts the working
+/// directory first on sys.path as '', so a `json.py` or an `easybuild`
+/// package in the directory the operator stands in would be imported, as
+/// the account that runs the probe, in place of the real one. The code
+/// takes '' and '.' off sys.path before any import that reads sys.path,
+/// then every entry that names the working directory. `sys` is built in,
+/// and `os` is loaded during interpreter startup, before sys.path holds
+/// ''. PYTHONPATH stays in effect, since EasyBuild is often found through
+/// it; `-I` would drop it, and `-P` needs Python 3.11.
+const bwrap_keys_code =
+    "import sys\n" ++
+    "sys.path[:] = [p for p in sys.path if p not in ('', '.')]\n" ++
+    "import os\n" ++
+    "here = os.path.realpath(os.getcwd())\n" ++
+    "sys.path[:] = [p for p in sys.path if os.path.realpath(p) != here]\n" ++
+    "import json\n" ++
+    "import easybuild.tools.bwrap as b\n" ++
+    "print(json.dumps(sorted(b._bwrap_info)))\n";
+
 fn importBwrapKeys(a: Allocator, env: Env, eb_path: []const u8) ?[]const Py {
     var rb: [sys.path_max]u8 = undefined;
     const real = fsx.realpath(fsx.cwd, eb_path, &rb) catch return null;
@@ -496,8 +517,7 @@ fn importBwrapKeys(a: Allocator, env: Env, eb_path: []const u8) ?[]const Py {
     var python = std.fs.path.join(a, &.{ dir, "python3" }) catch return null;
     if (!isFileFollow(python)) python = std.fs.path.join(a, &.{ dir, "python" }) catch return null;
     if (!isFileFollow(python)) return null;
-    const code = "import json\nimport easybuild.tools.bwrap as b\nprint(json.dumps(sorted(b._bwrap_info)))\n";
-    const r = switch (run(a, env, &.{ python, "-c", code }, capability_timeout_ms)) {
+    const r = switch (run(a, env, &.{ python, "-c", bwrap_keys_code }, capability_timeout_ms)) {
         .done => |x| x,
         .failed => return null,
     };
@@ -937,6 +957,61 @@ test "osText matches Python's OSError text" {
     const a = arena_state.allocator();
     try std.testing.expectEqualStrings("[Errno 17] File exists: '/tmp/left'", osText(a, error.Exists, "/tmp/left"));
     try std.testing.expectEqualStrings("[Errno 2] No such file or directory: \"/tmp/a'b\"", osText(a, error.NotFound, "/tmp/a'b"));
+}
+
+test "absoluteEntries keeps the absolute PATH entries in order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("/usr/bin:/bin", absoluteEntries(a, "/usr/bin:/bin"));
+    try std.testing.expectEqualStrings("/usr/bin:/bin", absoluteEntries(a, ":bin:/usr/bin:.::../x:/bin:"));
+    try std.testing.expectEqualStrings("", absoluteEntries(a, ""));
+    try std.testing.expectEqualStrings("", absoluteEntries(a, ".:bin:"));
+    try std.testing.expectEqualStrings("/apps/demo/bin", searchPath(a, .{ .envp = &[_:null]?[*:0]const u8{"PATH=bin:/apps/demo/bin:"} }));
+    try std.testing.expectEqualStrings("", searchPath(a, .{ .envp = &[_:null]?[*:0]const u8{"PATH=bin"} }));
+    try std.testing.expectEqualStrings("/bin:/usr/bin", searchPath(a, .{ .envp = &[_:null]?[*:0]const u8{"HOME=/home/alice"} }));
+}
+
+test "whichProbe and whichExec take no program from a relative PATH entry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base = try @import("scratch_test.zig").alloc(a, "esr-probe-which");
+    const bindir = try std.fs.path.join(a, &.{ base, "bin" });
+    try makedirs(a, bindir);
+    defer fsx.deleteTree(a, fsx.cwd, base) catch {};
+    const tool = try std.fs.path.join(a, &.{ bindir, "esr-probe-tool" });
+    try writeFile(tool, "#!/bin/sh\nexit 0\n");
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expect(linux.errno(linux.chmod((try sys.z(&zb, tool)).ptr, 0o755)) == .SUCCESS);
+
+    // The same directory spelled relative to the working directory: one
+    // `..` for each component of the working directory, then the path.
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    var relative: std.ArrayList(u8) = .empty;
+    var parts = std.mem.tokenizeScalar(u8, cwd, '/');
+    while (parts.next()) |_| try relative.appendSlice(a, "../");
+    try relative.appendSlice(a, std.mem.trimStart(u8, bindir, "/"));
+    try std.testing.expect(executableRegular(try std.fs.path.join(a, &.{ relative.items, "esr-probe-tool" })));
+
+    const absolute = try std.fmt.allocPrintSentinel(a, "PATH={s}", .{bindir}, 0);
+    const found: Env = .{ .envp = &[_:null]?[*:0]const u8{absolute.ptr} };
+    try std.testing.expectEqualStrings(tool, whichProbe(a, found, "esr-probe-tool").?);
+    try std.testing.expectEqualStrings(tool, whichExec(a, found, "esr-probe-tool").?);
+
+    const rel_line = try std.fmt.allocPrintSentinel(a, "PATH={s}:", .{relative.items}, 0);
+    const skipped: Env = .{ .envp = &[_:null]?[*:0]const u8{rel_line.ptr} };
+    try std.testing.expect(whichProbe(a, skipped, "esr-probe-tool") == null);
+    try std.testing.expect(whichExec(a, skipped, "esr-probe-tool") == null);
+}
+
+test "the bwrap key import clears the working directory from sys.path first" {
+    const code = bwrap_keys_code;
+    try std.testing.expect(std.mem.startsWith(u8, code, "import sys\nsys.path[:] = [p for p in sys.path if p not in ('', '.')]\n"));
+    const filtered = std.mem.indexOf(u8, code, "!= here]\n").?;
+    try std.testing.expect(std.mem.indexOf(u8, code, "import json").? > filtered);
+    try std.testing.expect(std.mem.indexOf(u8, code, "import easybuild").? > filtered);
 }
 
 test "parentId reads a uid_map" {

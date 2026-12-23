@@ -399,7 +399,7 @@ fn envpOf(r: *R, b: *common.env.Builder) E!common.proc.Envp {
 
 fn resolveExe(a: Allocator, env: probe.Env, name: []const u8) ?[]const u8 {
     if (std.mem.findScalar(u8, name, '/') != null) return admin.abspath(a, name);
-    return common.proc.which(a, name, env.get("PATH") orelse "/bin:/usr/bin") catch null;
+    return common.proc.which(a, name, probe.searchPath(a, env)) catch null;
 }
 
 // ---- learning the module list ----------------------------------------------

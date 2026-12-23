@@ -13,6 +13,13 @@ Security fixes apply to the latest tagged release (`vX.Y.Z`) on `main`.
   environment.
 - Treat release checksums, GitHub build provenance attestations, and lockfiles
   (`build.zig.zon`, `pixi.lock`) as part of the security surface.
+- The directory a command is started in is not trusted. A bare program name
+  (`eb`, `bwrap`, `unshare`, `eb-keep-logs`, and `eb-staged-rebuild` for the
+  Python package) is looked up on the absolute entries of `PATH` only; an
+  empty or relative entry is skipped. The Python snippet `probe` runs to read
+  EasyBuild's bwrap keys removes the current directory from `sys.path` before
+  it imports anything. A relative path given on purpose, such as
+  `--eb ./eb`, is run as given.
 - `eb-staged-rebuild` publishes installation trees and module files. Callers
   must keep directory-descriptor anchoring and refuse a path that leaves the
   generation being published.

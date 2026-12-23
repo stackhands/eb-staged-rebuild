@@ -50,7 +50,7 @@ python3 -m pip install .
 eb-staged-rebuild --version
 ```
 
-From Python, `eb_staged_rebuild.binary_path()` names the bundled binary (else the first `eb-staged-rebuild` on `PATH`), `eb_staged_rebuild.run(*args)` runs it, and `eb_staged_rebuild.run_json("status", "--state-root", DIR)` parses the document of a command that takes `--json`.
+From Python, `eb_staged_rebuild.binary_path()` names the bundled binary (else the first `eb-staged-rebuild` on an absolute `PATH` entry), `eb_staged_rebuild.run(*args)` runs it, and `eb_staged_rebuild.run_json("status", "--state-root", DIR)` parses the document of a command that takes `--json`.
 
 ## Usage
 
