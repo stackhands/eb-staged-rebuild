@@ -204,16 +204,36 @@ pub fn stagedInstallPath(a: Allocator, text: []const u8, stage_software: []const
     const root_abs = admin.abspath(a, r.path);
     const stage_abs = admin.abspath(a, stage_software);
     const live_abs = admin.abspath(a, live_software);
+    // The root text of a staged module file selects the live directory
+    // that is exchanged. A root that is the stage or the live software
+    // tree itself would make the whole software tree the swap target, so it
+    // is refused: an installation is a directory under the tree.
+    if (std.mem.eql(u8, root_abs, stage_abs) or std.mem.eql(u8, root_abs, live_abs)) {
+        why.* = try a.print("module root {s} is the software tree itself, not an installation under it; the software root is never a swap target", .{root_abs});
+        return error.Refused;
+    }
     if (admin.isWithin(a, root_abs, stage_abs)) {
-        return .{ .staged = root_abs, .relative = modulefile.relpath(a, root_abs, stage_abs) };
+        return .{ .staged = root_abs, .relative = try underTree(a, root_abs, stage_abs, why) };
     }
     if (admin.isWithin(a, root_abs, live_abs)) {
-        const relative = modulefile.relpath(a, root_abs, live_abs);
-        const staged = if (std.mem.eql(u8, relative, ".")) stage_abs else try std.fs.path.join(a, &.{ stage_abs, relative });
-        return .{ .staged = staged, .relative = relative };
+        const relative = try underTree(a, root_abs, live_abs, why);
+        return .{ .staged = try std.fs.path.join(a, &.{ stage_abs, relative }), .relative = relative };
     }
     why.* = try a.print("module root {s} is outside both the stage software tree {s} and the live software tree {s}", .{ root_abs, stage_abs, live_abs });
     return error.Refused;
+}
+
+/// The path of `root_abs` under `tree_abs`, for a root inside that tree.
+/// `.` would name the tree itself and a leading `..` a path outside it;
+/// neither is an installation, whatever spelling of the two paths led
+/// there.
+fn underTree(a: Allocator, root_abs: []const u8, tree_abs: []const u8, why: *[]const u8) Error![]const u8 {
+    const relative = modulefile.relpath(a, root_abs, tree_abs);
+    if (relative.len == 0 or std.mem.eql(u8, relative, ".") or std.mem.eql(u8, relative, "..") or std.mem.startsWith(u8, relative, "../") or relative[0] == '/') {
+        why.* = try a.print("module root {s} is not an installation under the software tree {s}; the software root is never a swap target", .{ root_abs, tree_abs });
+        return error.Refused;
+    }
+    return relative;
 }
 
 fn refuseEscape(a: Allocator, staged: []const u8, why: *[]const u8) Error {
@@ -285,7 +305,10 @@ pub fn swapInstallFor(a: Allocator, text: []const u8, stage_software: []const u8
     const staged = found.staged;
     const relative = found.relative;
     const live_abs = admin.abspath(a, live_software);
-    const live = if (std.mem.eql(u8, relative, ".")) live_abs else try std.fs.path.join(a, &.{ live_abs, relative });
+    // stagedInstallPath refuses a root that is a software tree itself, so
+    // `relative` names a directory under the tree and `live` is never the
+    // software root.
+    const live = try std.fs.path.join(a, &.{ live_abs, relative });
     if (!std.mem.eql(u8, main_mod.lstatKind(staged), "dir")) {
         why.* = try a.print("staged installation is not a real directory: {s}", .{staged});
         return error.Refused;
@@ -417,4 +440,42 @@ test "ordering puts dependencies first and maps links" {
     try std.testing.expect(std.mem.endsWith(u8, w, " is not UTF-8 text"));
     try std.testing.expectEqualStrings("/live/all/x", mapLinkTarget(a, "/stage/all/x", "/stage", "/live"));
     try std.testing.expectEqualStrings("rel/x", mapLinkTarget(a, "rel/x", "/stage", "/live"));
+}
+
+test "a module root that is the software tree itself is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const stage = "/apps/demo/state/generations/r1/software";
+    const live = "/apps/demo/software";
+    const roots = [_][]const u8{
+        live,
+        live ++ "/",
+        live ++ "/.",
+        live ++ "/zlib/..",
+        "/apps/demo/./software",
+        stage,
+        stage ++ "/",
+        stage ++ "/zlib/1/../..",
+    };
+    for (roots) |root| {
+        const text = try a.print("local root = \"{s}\"\n", .{root});
+        var why: []const u8 = "";
+        try std.testing.expectError(error.Refused, stagedInstallPath(a, text, stage, live, &why));
+        try std.testing.expect(std.mem.endsWith(u8, why, "the software root is never a swap target"));
+        why = "";
+        try std.testing.expectError(error.Refused, swapInstallFor(a, text, stage, live, &why));
+        try std.testing.expect(std.mem.endsWith(u8, why, "the software root is never a swap target"));
+    }
+    // A trailing slash on the tree arguments names the same tree.
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, stagedInstallPath(a, "local root = \"" ++ live ++ "\"\n", stage ++ "/", live ++ "/", &why));
+
+    const from_live = try stagedInstallPath(a, "local root = \"" ++ live ++ "/zlib/1\"\n", stage, live, &why);
+    try std.testing.expectEqualStrings(stage ++ "/zlib/1", from_live.staged);
+    try std.testing.expectEqualStrings("zlib/1", from_live.relative);
+    const from_stage = try stagedInstallPath(a, "local root = \"" ++ stage ++ "/zlib/1\"\n", stage, live, &why);
+    try std.testing.expectEqualStrings(stage ++ "/zlib/1", from_stage.staged);
+    try std.testing.expectEqualStrings("zlib/1", from_stage.relative);
+    try std.testing.expectError(error.Refused, stagedInstallPath(a, "local root = \"/apps/demo/softwarex/zlib/1\"\n", stage, live, &why));
 }

@@ -1553,6 +1553,15 @@ fn chmod(p: []const u8, mode: u32) sys.Error!void {
     return chmodAt(linux.AT.FDCWD, p, mode);
 }
 
+/// Whether `path` is under the directory `top` and is not `top` itself. A
+/// swap exchanges the live directory with a staged one and leaves the old
+/// one beside it, so the software root is never the live directory of a
+/// plan: every installed package is under it.
+fn strictlyInside(a: Allocator, path: []const u8, top: []const u8) bool {
+    if (std.mem.eql(u8, admin.abspath(a, path), admin.abspath(a, top))) return false;
+    return admin.isWithin(a, path, top);
+}
+
 fn plan(r: *R) E!void {
     const a = r.a;
     const gen = r.str("generation_root");
@@ -1581,6 +1590,7 @@ fn plan(r: *R) E!void {
         if (!forwarder and !isKind(inst.live, "dir")) return r.refuse("staged rebuild target must already be a real directory: {s}", .{inst.live});
         const retired = try std.fs.path.join(a, &.{ std.fs.path.dirname(inst.live) orelse "/", try a.print(".{s}.{s}", .{ std.fs.path.basename(inst.live), run_id }) });
         if (!admin.isWithin(a, inst.live, r.spec.software)) return r.refuse("live software escapes the software root: {s}", .{inst.live});
+        if (!strictlyInside(a, inst.live, r.spec.software)) return r.refuse("live software is the software root itself, which is never a swap target: {s}", .{inst.live});
         if (!admin.isWithin(a, retired, r.spec.software)) return r.refuse("retired path escapes the software root: {s}", .{retired});
         if (!isKind(retired, "missing")) return r.refuse("retired path already exists: {s}", .{retired});
         const live_module = try std.fs.path.join(a, &.{ r.spec.modules, rel });
@@ -4060,6 +4070,23 @@ test "relsFromDryRun reads a wrapped entry whole" {
     const rels = relsFromDryRun(arena_state.allocator(), text);
     try std.testing.expectEqual(@as(usize, 1), rels.len);
     try std.testing.expectEqualStrings("pigz/2.8-GCCcore-15.2.0", rels[0]);
+}
+
+test "strictlyInside leaves out the top directory itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const top = "/apps/demo/software";
+    for ([_][]const u8{ top, top ++ "/", top ++ "/.", top ++ "/zlib/..", "/apps/demo/./software", "/apps/demo", "/apps/demo/softwarex", top ++ "/../other", "/" }) |path| {
+        try std.testing.expect(!strictlyInside(a, path, top));
+        try std.testing.expect(!strictlyInside(a, path, top ++ "/"));
+    }
+    for ([_][]const u8{ top ++ "/zlib", top ++ "/zlib/1", top ++ "/zlib/./1/" }) |path| {
+        try std.testing.expect(strictlyInside(a, path, top));
+        try std.testing.expect(strictlyInside(a, path, top ++ "/"));
+    }
+    try std.testing.expect(!strictlyInside(a, "/", "/"));
+    try std.testing.expect(strictlyInside(a, "/apps", "/"));
 }
 
 test "relsFromDryRun leaves out installed dependencies" {

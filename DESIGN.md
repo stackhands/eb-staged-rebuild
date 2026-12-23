@@ -66,7 +66,10 @@ and the run removes them after the build while they are empty.
 ## Publish path
 
 The planner requires an existing non-symlink live `Name/version` directory for
-each module. The planner verifies that the staged install is complete. The
+each module. The `root` of a staged module file selects that directory, so a
+root that is the stage or the live software tree itself is refused: the live
+directory of a plan is always under the software root and never the root.
+The planner verifies that the staged install is complete. The
 planner writes a run marker into the staged install; a sealed install gets
 owner write on its top directory for that one write and has its mode back
 after it. The planner prepares a module file whose root is the stable live
