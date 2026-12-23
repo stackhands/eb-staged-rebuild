@@ -1477,6 +1477,17 @@ fn sameInode(left: []const u8, right: []const u8) bool {
     return a.dev == b.dev and a.ino == b.ino;
 }
 
+/// The state root `journal` records, when it records one as non-empty text
+/// that is not `state_root`; both are compared absolute and normalized, as
+/// checkRunJournal compares them. Null for a journal that records none,
+/// which gc accepts.
+fn otherStateRoot(a: Allocator, state_root: []const u8, journal: Py) ?[]const u8 {
+    const recorded = str(pyfmt.get(journal, "state_root")) orelse return null;
+    if (recorded.len == 0) return null;
+    if (std.mem.eql(u8, abspath(a, recorded), abspath(a, state_root))) return null;
+    return recorded;
+}
+
 /// Directory names of the journals `listJournals` returns, in that order.
 fn journalDirNames(a: Allocator, state_root: []const u8) []const []const u8 {
     const runs = std.fs.path.join(a, &.{ state_root, "runs" }) catch oom();
@@ -1552,6 +1563,10 @@ pub fn gc(
         for (listed, own) |entry, *slot| slot.* = entry.journal;
         break :blk own;
     };
+    // A journal that records another state root describes the trees of
+    // that one: nothing it names is removed from here.
+    for (journals) |j| if (otherStateRoot(a, state_root, j)) |recorded|
+        refuse("journal state root {s} is not {s}", .{ recorded, abspath(a, state_root) });
     const roots = liveRoots(c, journals);
     const ranked: std.StringHashMapUnmanaged(u64) = if (keep != null) ranks(a, journals) else .empty;
     // Each run's lines, the trees it would remove and its generation, decided
@@ -1804,6 +1819,25 @@ pub fn gc(
         for (actions.items) |act| cli.out("{s}: {s} ({s})\n", .{ act.action, act.path, act.reason });
     }
     return 0;
+}
+
+test "otherStateRoot names a recorded state root that is not the one given" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct {
+        fn journal(al: Allocator, value: Py) Py {
+            return .{ .dict = al.dupe(Py.Entry, &.{.{ .key = "state_root", .value = value }}) catch oom() };
+        }
+    };
+    const root = "/apps/demo/state";
+    try std.testing.expect(otherStateRoot(a, root, T.journal(a, Py.s(root))) == null);
+    try std.testing.expect(otherStateRoot(a, root ++ "/", T.journal(a, Py.s("/apps/demo/./state"))) == null);
+    try std.testing.expect(otherStateRoot(a, root, T.journal(a, Py.s(""))) == null);
+    try std.testing.expect(otherStateRoot(a, root, T.journal(a, .null)) == null);
+    try std.testing.expect(otherStateRoot(a, root, .{ .dict = &.{} }) == null);
+    try std.testing.expectEqualStrings("/apps/demo/other", otherStateRoot(a, root, T.journal(a, Py.s("/apps/demo/other"))).?);
+    try std.testing.expectEqualStrings(root ++ "/runs", otherStateRoot(a, root, T.journal(a, Py.s(root ++ "/runs"))).?);
 }
 
 test "runGrace uses the hours a run recorded, when they are a number at least 0" {

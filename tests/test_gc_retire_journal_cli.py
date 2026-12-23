@@ -87,6 +87,24 @@ class GcJournalCliTests(unittest.TestCase):
         self.assertIn(f"remove: {retired} ", done.stdout)
         self.assertFalse(os.path.exists(retired))
 
+    def test_a_journal_that_records_another_state_root(self):
+        site = self.published()
+        retired = site.journal("r1")["modules_plan"][0]["retired"]
+        other = os.path.join(site.root, "elsewhere")
+        for run_id in ("r1", "r2"):
+            with self.subTest(run=run_id):
+                original = site.journal(run_id)
+                self.assertEqual(original["state_root"], site.state)
+                changed = {**original, "state_root": other}
+                write(site.journal_path(run_id), json.dumps(changed, indent=2, sort_keys=True) + "\n")
+                self.assert_refused(site, f"journal state root {other} is not {site.state}")
+                write(site.journal_path(run_id), json.dumps(original, indent=2, sort_keys=True) + "\n")
+        self.assertTrue(os.path.isdir(retired))
+        done = site.cli("gc", "--state-root", site.state, "--grace-hours", "0")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"remove: {retired} ", done.stdout)
+        self.assertFalse(os.path.exists(retired))
+
     def test_list_and_status_still_print_a_journal_others_may_write(self):
         site = self.published()
         os.chmod(site.journal_path("r2"), 0o666)
