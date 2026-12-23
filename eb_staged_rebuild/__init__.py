@@ -49,7 +49,8 @@ def binary_path() -> str:
 
     Returns the ELF bundled inside the installed wheel when present, or the
     first ELF named ``eb-staged-rebuild`` on an absolute ``PATH`` entry.
-    Empty ``PATH`` entries are skipped.
+    Empty and relative ``PATH`` entries are skipped, so a file of that name
+    under the current directory is never the one that runs.
 
     Returns
     -------
@@ -65,10 +66,11 @@ def binary_path() -> str:
     if _is_elf(str(bundled)) and os.access(bundled, os.X_OK):
         return str(bundled)
     for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry:
+        # An empty entry and a relative entry name a directory under the
+        # current directory; no binary is taken from there.
+        if not os.path.isabs(entry):
             continue
-        directory = entry if os.path.isabs(entry) else os.path.abspath(entry)
-        candidate = os.path.join(directory, BINARY_NAME)
+        candidate = os.path.join(entry, BINARY_NAME)
         if _is_elf(candidate) and os.access(candidate, os.X_OK):
             return os.path.abspath(candidate)
     raise FileNotFoundError(

@@ -437,14 +437,29 @@ fn stringList(a: Allocator, items: []const []const u8) Py {
 /// The library digests recorded for the base tree that a take over replaced.
 const Baseline = struct { libs: Py, run_id: []const u8 };
 
+/// The journals a give back takes its baseline from. The recorded digests
+/// decide whether --expect-lib-change refuses the give back, so a forward
+/// that changes the tree reads them only from run directories and journals
+/// that belong to the caller with no write access for group or others, and
+/// refuses otherwise: a journal another user could write could record
+/// other digests and let the give back through. A dry run changes nothing
+/// and reads every journal, as the other reports do.
+fn baselineJournals(a: Allocator, state_root: []const u8, dry_run: bool) []const Py {
+    if (dry_run) return main_mod.listJournals(a, state_root);
+    const listed = main_mod.ownedJournals(a, state_root);
+    const out = a.alloc(Py, listed.len) catch oom();
+    for (listed, out) |entry, *slot| slot.* = entry.journal;
+    return out;
+}
+
 /// The digests of the libraries of the base tree `tree` as the take over that
 /// made `generation` found them, from its record; when that record has none,
 /// the digests the newest complete forward recorded for `tree`.
-fn baselineLibs(c: *admin.Ctx, state_root: []const u8, live: []const u8, generation: []const u8, tree: []const u8) ?Baseline {
+fn baselineLibs(c: *admin.Ctx, state_root: []const u8, live: []const u8, generation: []const u8, tree: []const u8, dry_run: bool) ?Baseline {
     const a = c.a;
     var adopt: ?Baseline = null;
     var adopt_at: f64 = -1;
-    for (main_mod.listJournals(a, state_root)) |j| {
+    for (baselineJournals(a, state_root, dry_run)) |j| {
         if (!std.mem.eql(u8, text(pyfmt.get(j, "state")), "complete")) continue;
         const done = when(pyfmt.get(j, "completed_at")) orelse 0;
         if (admin.eqlStr(pyfmt.get(j, "kind"), "forward")) {
@@ -626,7 +641,7 @@ fn inspect(c: *admin.Ctx, o: Options, state_root: []const u8) Plan {
     const had: []const soname.Digest = if (current_exists) (soname.digests(a, live) catch oom()) else &.{};
     const give_back = old_generation != null and !isGeneration(live, tree) and !unchanged;
     var base_changed: ?bool = null;
-    if (give_back) if (baselineLibs(c, state_root, live, old_generation.?, tree)) |b| if (b.libs == .dict and b.libs.dict.len > 0) {
+    if (give_back) if (baselineLibs(c, state_root, live, old_generation.?, tree, o.dry_run)) |b| if (b.libs == .dict and b.libs.dict.len > 0) {
         const same = sameLibs(b.libs, have);
         base_changed = !same;
         if (same) {

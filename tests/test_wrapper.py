@@ -57,6 +57,40 @@ class LocatorTests(unittest.TestCase):
         finally:
             os.environ["PATH"] = saved
 
+    def test_a_relative_path_entry_is_not_searched(self):
+        if BUNDLED.exists():
+            self.skipTest("the package carries a binary")
+        directory = self.path_with_binary()
+        saved_path = os.environ["PATH"]
+        saved_cwd = os.getcwd()
+        os.chdir(os.path.dirname(directory))
+        try:
+            for relative in (os.path.basename(directory), os.path.join(".", os.path.basename(directory))):
+                os.environ["PATH"] = relative
+                with self.assertRaises(FileNotFoundError):
+                    eb_staged_rebuild.binary_path()
+            os.environ["PATH"] = os.path.basename(directory) + os.pathsep + directory
+            self.assertEqual(eb_staged_rebuild.binary_path(), os.path.join(directory, "eb-staged-rebuild"))
+        finally:
+            os.chdir(saved_cwd)
+            os.environ["PATH"] = saved_path
+
+    def test_an_empty_path_entry_is_not_the_current_directory(self):
+        if BUNDLED.exists():
+            self.skipTest("the package carries a binary")
+        directory = self.path_with_binary()
+        saved_path = os.environ["PATH"]
+        saved_cwd = os.getcwd()
+        os.chdir(directory)
+        try:
+            for value in (os.pathsep, "." + os.pathsep):
+                os.environ["PATH"] = value
+                with self.assertRaises(FileNotFoundError):
+                    eb_staged_rebuild.binary_path()
+        finally:
+            os.chdir(saved_cwd)
+            os.environ["PATH"] = saved_path
+
 
 class ExecTests(unittest.TestCase):
     def setUp(self):

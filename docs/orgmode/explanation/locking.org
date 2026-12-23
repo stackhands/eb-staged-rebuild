@@ -23,7 +23,7 @@ The lock is two locks, taken in this order:
 2. a POSIX record lock on =<state-root>/.lock.posix=, which keeps out processes on other machines as well, where the filesystem makes record locks hold across machines.
 
 The second file is opened only while the first lock is held, and closed before it is released, because closing any descriptor of that file drops the process's record locks.
-Both files are made with mode =0600=, so that another user who can enter the directory cannot take the lock; a lock file that is a hard link, a FIFO or anything but a regular file is refused before it is opened, and so is a state root with a symbolic link in its path.
+Both files are made with mode =0600=, so that another user who can enter the directory cannot take the lock; a lock file that is a hard link, a FIFO or anything but a regular file, or that belongs to another user than the one who runs the command, is refused before it is opened, and so is a state root with a symbolic link in its path.
 The files stay after a run: a lock file on its own holds nothing, since the kernel drops the locks when the process ends.
 
 A command that finds the lock taken waits for it, or for =--lock-timeout= seconds and then stops with =another eb-staged-rebuild holds the lock at PATH= and exit status 2; =retire= waits only when =--lock-timeout= says so.

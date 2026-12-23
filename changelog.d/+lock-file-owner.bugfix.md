@@ -1,0 +1,1 @@
+Refuse a state root whose `.lock` or `.lock.posix` belongs to another user than the one who runs the command, with `lock file must be a private regular file` or `record lock requires a private regular file`: the owner of a lock file can open it and hold the lock whatever its mode.
