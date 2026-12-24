@@ -32,6 +32,10 @@
 (require 'org)
 (require 'ox-publish)
 
+;; Concurrent manual builds keep independent publication caches.
+(setq org-publish-timestamp-directory
+      (expand-file-name "build/org-timestamps/" (file-name-directory load-file-name)))
+
 (defconst stackhands-ox-rst-revision
   "b73eff187eebac24b457688bfd27f09eff434860")
 (defconst stackhands-ox-rst-sha256
