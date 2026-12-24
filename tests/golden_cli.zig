@@ -2195,8 +2195,10 @@ pub fn main(init: std.process.Init) u8 {
         xs.append(g.a, "demo-1.eb") catch g.die("out of memory");
         compareAdmin(&g, "run --verify, Lmod missing", xs.items);
     }
-    compareAdmin(&g, "verify with Lmod", &.{ "env", cat(&g, &.{ "LMOD_CMD=", g.repo, "/tests/fake_lmod.py" }), "@CMD@", "verify", "--state-root", "@ROOT@/state", "v2" });
-    compareAdmin(&g, "resume the verified stage", &.{ "env", cat(&g, &.{ "LMOD_CMD=", g.repo, "/tests/fake_lmod.py" }), "@CMD@", "resume", "--state-root", "@ROOT@/state", "v2" });
+    // The emitted tool lives in the cache. The Lmod double has to sit beside it.
+    installDouble(&g, cat(&g, &.{ std.fs.path.dirname(g.tool) orelse ".", "/fake-lmod" }), "fake-lmod");
+    compareAdmin(&g, "verify with Lmod", &.{ "env", cat(&g, &.{ "LMOD_CMD=", std.fs.path.dirname(g.tool) orelse ".", "/fake-lmod" }), "@CMD@", "verify", "--state-root", "@ROOT@/state", "v2" });
+    compareAdmin(&g, "resume the verified stage", &.{ "env", cat(&g, &.{ "LMOD_CMD=", std.fs.path.dirname(g.tool) orelse ".", "/fake-lmod" }), "@CMD@", "resume", "--state-root", "@ROOT@/state", "v2" });
     compareAdmin(&g, "rollback the verified run", &.{ "rollback", "--state-root", "@ROOT@/state", "v2" });
     compareAdmin(&g, "list every generation", &.{ "list", "--state-root", "@ROOT@/state" });
     g.chmod(cat(&g, &.{ g.site, "/software/demo/1" }), 0o755);

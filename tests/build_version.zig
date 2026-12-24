@@ -2,6 +2,7 @@
 //! -Dcommit names.
 //! The check copies the Zig source, writes another version, and builds
 //! that copy with -Dcommit.
+//! The copy includes the builders child and the Lmod double, which the default build compiles.
 //!
 //!   zig build build-version
 
@@ -101,9 +102,10 @@ pub fn main(init: std.process.Init) u8 {
     const work = std.fmt.allocPrint(a, "{s}/esr-version.{x}{x}", .{ tmp, @as(u64, @intCast(linux.getpid())), @as(u64, @intCast(ts.nsec)) }) catch return 1;
     Io.Dir.cwd().createDirPath(io, work) catch return 1;
     defer Io.Dir.cwd().deleteTree(io, work) catch {};
-    for ([_][]const u8{ "build.zig", "build.zig.zon" }) |file| {
+    for ([_][]const u8{ "build.zig", "build.zig.zon", "tests/builders_child.zig", "tests/fake_lmod.zig" }) |file| {
         const from = std.fmt.allocPrint(a, "{s}/{s}", .{ repo, file }) catch return 1;
         const to = std.fmt.allocPrint(a, "{s}/{s}", .{ work, file }) catch return 1;
+        if (std.fs.path.dirname(to)) |parent| Io.Dir.cwd().createDirPath(io, parent) catch return 1;
         Io.Dir.copyFileAbsolute(from, to, io, .{ .replace = true }) catch return 1;
     }
     for ([_][]const u8{ "zig", "share", "eb_staged_rebuild" }) |dir| {

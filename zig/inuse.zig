@@ -1559,93 +1559,103 @@ test "a maps line names the file after its first five fields" {
     try std.testing.expect(mapped("") == null);
 }
 
-/// Python, whose working directory is inside the tree and too long for
-/// readlink(2). A shell's `cd` refuses that path. It writes "ready" and waits.
-const long_cwd_script =
-    \\import errno, os, sys, time
-    \\os.chdir(sys.argv[1])
-    \\name = "d" * 180
-    \\for _ in range(25):
-    \\    os.mkdir(name)
-    \\    os.chdir(name)
-    \\try:
-    \\    os.readlink("/proc/self/cwd")
-    \\except OSError as err:
-    \\    if err.errno != errno.ENAMETOOLONG:
-    \\        raise
-    \\else:
-    \\    sys.exit(2)
-    \\sys.stdout.write("ready\n")
-    \\sys.stdout.flush()
-    \\time.sleep(60)
-;
+fn childFail(code: u8) noreturn {
+    linux.exit_group(code);
+}
 
+fn childWrite(fd: linux.fd_t, bytes: []const u8) void {
+    sys.writeAll(fd, bytes) catch childFail(1);
+}
+
+fn descendLong(root: [*:0]const u8) void {
+    if (linux.errno(linux.chdir(root)) != .SUCCESS) childFail(2);
+    var name: [181:0]u8 = undefined;
+    @memset(name[0..180], 'd');
+    name[180] = 0;
+    var k: usize = 0;
+    while (k < 25) : (k += 1) {
+        if (linux.errno(linux.mkdirat(linux.AT.FDCWD, &name, 0o755)) != .SUCCESS) childFail(2);
+        if (linux.errno(linux.chdir(&name)) != .SUCCESS) childFail(2);
+    }
+    if (!procPathTooLong("/proc/self/cwd")) childFail(2);
+}
+
+fn procPathTooLong(path: [*:0]const u8) bool {
+    var storage: [sys.path_max]u8 = undefined;
+    const n = linux.readlinkat(linux.AT.FDCWD, path, &storage, storage.len);
+    const e = linux.errno(n);
+    if (e == .NAMETOOLONG) return true;
+    return e == .SUCCESS and n >= storage.len;
+}
+
+fn linkTooLong(fd: linux.fd_t) bool {
+    var buf: [sys.path_max:0]u8 = undefined;
+    var tmp: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&tmp, "/proc/self/fd/{d}", .{fd}) catch return false;
+    const path = sys.z(&buf, text) catch return false;
+    return procPathTooLong(path.ptr);
+}
+
+fn sleepForever() noreturn {
+    while (true) {
+        var req: linux.timespec = .{ .sec = 60, .nsec = 0 };
+        _ = linux.nanosleep(&req, null);
+    }
+}
+
+/// The working directory is inside the tree and too long for readlink(2).
+/// A shell's `cd` refuses that path, so this child descends in Zig.
+/// It writes "ready" and waits.
 fn holdLongCwd(tree: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
     _ = linux.dup2(wr, 1);
     _ = linux.close(wr);
     _ = linux.close(rd);
-    const argv = [_:null]?[*:0]const u8{ "python3", "-c", long_cwd_script, tree };
-    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
-    _ = linux.execve("/usr/bin/python3", &argv, &envp);
-    linux.exit_group(127);
+    descendLong(tree);
+    childWrite(1, "ready\n");
+    sleepForever();
 }
 
-/// Python opens a regular file under the first tree and execs a binary under
-/// the second, both longer than one page, then leaves the working directory
-/// at `/`. `sys.argv[3]` is the execveat syscall number. It writes "ready"
-/// before the exec.
-const long_file_script =
-    \\import ctypes, errno, os, shutil, sys
-    \\nr = int(sys.argv[3])
-    \\name = "d" * 180
-    \\def deep(root):
-    \\    os.chdir(root)
-    \\    for _ in range(25):
-    \\        os.mkdir(name)
-    \\        os.chdir(name)
-    \\    try:
-    \\        os.readlink("/proc/self/cwd")
-    \\    except OSError as err:
-    \\        if err.errno != errno.ENAMETOOLONG:
-    \\            raise
-    \\    else:
-    \\        sys.exit(2)
-    \\deep(sys.argv[1])
-    \\fd = os.open("held", os.O_CREAT | os.O_RDWR, 0o644)
-    \\os.set_inheritable(fd, True)
-    \\os.write(fd, b"x")
-    \\deep(sys.argv[2])
-    \\shutil.copy("/bin/sleep", "heldbin")
-    \\os.chmod("heldbin", 0o755)
-    \\binfd = os.open("heldbin", os.O_PATH | os.O_CLOEXEC)
-    \\os.chdir("/")
-    \\try:
-    \\    os.readlink("/proc/self/fd/%d" % fd)
-    \\except OSError as err:
-    \\    if err.errno != errno.ENAMETOOLONG:
-    \\        raise
-    \\else:
-    \\    sys.exit(3)
-    \\if os.readlink("/proc/self/cwd") != "/":
-    \\    sys.exit(4)
-    \\sys.stdout.write("ready\n")
-    \\sys.stdout.flush()
-    \\libc = ctypes.CDLL(None, use_errno=True)
-    \\libc.syscall.restype = ctypes.c_long
-    \\argv = (ctypes.c_char_p * 3)(b"heldbin", b"60", None)
-    \\envp = (ctypes.c_char_p * 2)(b"PATH=/usr/bin:/bin", None)
-    \\libc.syscall(nr, binfd, b"", argv, envp, 0x1000)
-    \\sys.exit(127)
-;
-
-fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, nr: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+/// Opens a regular file under the first tree and execs a binary under the
+/// second, both longer than one page, then leaves the working directory at `/`.
+/// It writes "ready" before the exec.
+fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
     _ = linux.dup2(wr, 1);
     _ = linux.close(wr);
     _ = linux.close(rd);
-    const argv = [_:null]?[*:0]const u8{ "python3", "-c", long_file_script, file_tree, exe_tree, nr };
+    descendLong(file_tree);
+    const held = linux.openat(linux.AT.FDCWD, "held", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    if (linux.errno(held) != .SUCCESS) childFail(3);
+    const fd: linux.fd_t = @intCast(held);
+    childWrite(fd, "x");
+    descendLong(exe_tree);
+    const src = linux.openat(linux.AT.FDCWD, "/bin/sleep", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(src) != .SUCCESS) childFail(3);
+    const dst = linux.openat(linux.AT.FDCWD, "heldbin", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o755);
+    if (linux.errno(dst) != .SUCCESS) childFail(3);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.read(@intCast(src), &buf, buf.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) childFail(3);
+        if (n == 0) break;
+        childWrite(@intCast(dst), buf[0..n]);
+    }
+    _ = linux.close(@intCast(src));
+    if (linux.errno(linux.fchmod(@intCast(dst), 0o755)) != .SUCCESS) childFail(3);
+    _ = linux.close(@intCast(dst));
+    const binfd = linux.openat(linux.AT.FDCWD, "heldbin", .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(binfd) != .SUCCESS) childFail(3);
+    if (linux.errno(linux.chdir("/")) != .SUCCESS) childFail(4);
+    if (!linkTooLong(fd)) childFail(3);
+    var cwd_buf: [8]u8 = undefined;
+    const cwd_n = linux.readlinkat(linux.AT.FDCWD, "/proc/self/cwd", &cwd_buf, cwd_buf.len);
+    if (linux.errno(cwd_n) != .SUCCESS or cwd_n != 1 or cwd_buf[0] != '/') childFail(4);
+    childWrite(1, "ready\n");
+    const argv = [_:null]?[*:0]const u8{ "heldbin", "60" };
     const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
-    _ = linux.execve("/usr/bin/python3", &argv, &envp);
-    linux.exit_group(127);
+    // EMPTY_PATH runs the O_PATH file. The real path is longer than PATH_MAX.
+    _ = linux.execveat(@intCast(binfd), "", &argv, &envp, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+    childFail(127);
 }
 
 fn procLinkTooLong(pid: linux.pid_t, what: []const u8) bool {
@@ -1727,13 +1737,11 @@ test "an open file and an executable longer than one memory page still mark thei
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
     defer sys.close(ends[0]);
     defer sys.close(ends[1]);
-    var nr_buf: [16]u8 = undefined;
-    const nr = std.mem.printSentinel(&nr_buf, "{d}", .{@backingInt(linux.SYS.execveat)}, 0) catch unreachable;
     var file_z: [sys.path_max:0]u8 = undefined;
     var exe_z: [sys.path_max:0]u8 = undefined;
     const raw = linux.fork();
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
-    if (raw == 0) holdLongFile((try sys.z(&file_z, file_tree)).ptr, (try sys.z(&exe_z, exe_tree)).ptr, nr.ptr, ends[1], ends[0]);
+    if (raw == 0) holdLongFile((try sys.z(&file_z, file_tree)).ptr, (try sys.z(&exe_z, exe_tree)).ptr, ends[1], ends[0]);
     child = @intCast(raw);
     sys.close(ends[1]);
     ends[1] = -1;
@@ -1746,7 +1754,7 @@ test "an open file and an executable longer than one memory page still mark thei
     }
     try std.testing.expectEqualStrings("ready\n", &got);
     // The working directory is already `/`. Wait until the exec'd binary's
-    // path is the long one, so the scan is not looking at Python.
+    // path is the long one, so the scan is not looking at the process before exec.
     var spins: usize = 0;
     while (!procLinkTooLong(child, "exe")) : (spins += 1) {
         var st: i32 = 0;
@@ -1793,48 +1801,71 @@ test "a truncated path to an open file marks that tree and leaves another unused
     try std.testing.expect(found[1] == null);
 }
 
-/// Private tmpfs on argv[1], then an open file longer than one page. cwd is `/`.
+fn xdevDenied(e: linux.E) bool {
+    return e == .PERM or e == .ACCES;
+}
+
+fn xdevGiveUp(e: linux.E, code: u8) noreturn {
+    if (xdevDenied(e) or (code == 2 and e == .NOSPC)) childFail(77);
+    childFail(code);
+}
+
+fn xdevWriteId(path: [*:0]const u8, text: []const u8) void {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) childFail(if (xdevDenied(e)) 77 else 8);
+    const fd: linux.fd_t = @intCast(rc);
+    var rest = text;
+    while (rest.len > 0) {
+        const n = linux.write(fd, rest.ptr, rest.len);
+        const we = linux.errno(n);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) childFail(if (xdevDenied(we)) 77 else 8);
+        rest = rest[n..];
+    }
+    _ = linux.close(fd);
+}
+
+/// Private tmpfs on `mnt`, then an open file longer than one page. The working directory is `/`.
 /// A refused user or mount namespace exits 77 before "ready": EPERM or EACCES
 /// from unshare, setgroups, uid_map, gid_map, or mount, and ENOSPC from
 /// unshare of a user namespace when that limit is zero. Any other setup
 /// error keeps its own status.
-const xdev_script =
-    \\import ctypes, errno, os, sys, time
-    \\c = ctypes.CDLL(None, use_errno=True)
-    \\u, g, m = sys.argv[2], sys.argv[3], sys.argv[1]
-    \\def denied(err):
-    \\    return err in (errno.EPERM, errno.EACCES)
-    \\def give_up(code):
-    \\    err = ctypes.get_errno()
-    \\    if denied(err) or (code == 2 and err == errno.ENOSPC):
-    \\        sys.exit(77)
-    \\    sys.exit(code)
-    \\def write_id(path, text):
-    \\    try:
-    \\        f = open(path, "w")
-    \\        f.write(text)
-    \\        f.close()
-    \\    except OSError as err:
-    \\        sys.exit(77 if denied(err.errno) else 8)
-    \\if c.unshare(0x10000000): give_up(2)
-    \\write_id("/proc/self/setgroups", "deny")
-    \\write_id("/proc/self/uid_map", "0 %s 1\n" % u)
-    \\write_id("/proc/self/gid_map", "0 %s 1\n" % g)
-    \\if c.unshare(0x20000): give_up(3)
-    \\if c.mount(b"none", b"/", None, 16384 | (1 << 18), None): give_up(4)
-    \\if c.mount(b"tmpfs", m.encode(), b"tmpfs", 0, None): give_up(5)
-    \\os.chdir(m)
-    \\n = "d" * 180
-    \\for _ in range(25):
-    \\    os.mkdir(n); os.chdir(n)
-    \\fd = os.open("held", os.O_CREAT | os.O_RDWR, 0o644)
-    \\os.chdir("/")
-    \\try: os.readlink("/proc/self/fd/%d" % fd)
-    \\except OSError as e:
-    \\    if e.errno != errno.ENAMETOOLONG: sys.exit(6)
-    \\else: sys.exit(6)
-    \\sys.stdout.write("ready\n"); sys.stdout.flush(); time.sleep(60)
-;
+fn holdXdev(mnt: [*:0]const u8, uid: [*:0]const u8, gid: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    _ = linux.dup2(wr, 1);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    const us = linux.errno(linux.unshare(linux.CLONE.NEWUSER));
+    if (us != .SUCCESS) xdevGiveUp(us, 2);
+    xdevWriteId("/proc/self/setgroups", "deny");
+    var map_buf: [64]u8 = undefined;
+    const uid_map = std.fmt.bufPrint(&map_buf, "0 {s} 1\n", .{std.mem.span(uid)}) catch childFail(8);
+    xdevWriteId("/proc/self/uid_map", uid_map);
+    var gid_buf: [64]u8 = undefined;
+    const gid_map = std.fmt.bufPrint(&gid_buf, "0 {s} 1\n", .{std.mem.span(gid)}) catch childFail(8);
+    xdevWriteId("/proc/self/gid_map", gid_map);
+    const ms = linux.errno(linux.unshare(linux.CLONE.NEWNS));
+    if (ms != .SUCCESS) xdevGiveUp(ms, 3);
+    const priv = linux.errno(linux.mount("none", "/", null, linux.MS.REC | linux.MS.PRIVATE, 0));
+    if (priv != .SUCCESS) xdevGiveUp(priv, 4);
+    const tmpfs = linux.errno(linux.mount("tmpfs", mnt, "tmpfs", 0, 0));
+    if (tmpfs != .SUCCESS) xdevGiveUp(tmpfs, 5);
+    if (linux.errno(linux.chdir(mnt)) != .SUCCESS) childFail(5);
+    var name: [181:0]u8 = undefined;
+    @memset(name[0..180], 'd');
+    name[180] = 0;
+    var k: usize = 0;
+    while (k < 25) : (k += 1) {
+        if (linux.errno(linux.mkdirat(linux.AT.FDCWD, &name, 0o755)) != .SUCCESS) childFail(5);
+        if (linux.errno(linux.chdir(&name)) != .SUCCESS) childFail(5);
+    }
+    const held = linux.openat(linux.AT.FDCWD, "held", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    if (linux.errno(held) != .SUCCESS) childFail(6);
+    if (linux.errno(linux.chdir("/")) != .SUCCESS) childFail(6);
+    if (!linkTooLong(@intCast(held))) childFail(6);
+    childWrite(1, "ready\n");
+    sleepForever();
+}
 
 /// Helper status when namespace setup was refused. Every other status fails.
 const xdev_refused: u8 = 77;
@@ -1849,16 +1880,6 @@ fn exitedCode(pid: linux.pid_t) !?u8 {
         if (!linux.W.IFEXITED(bits)) return null;
         return linux.W.EXITSTATUS(bits);
     }
-}
-
-fn holdXdev(mnt: [*:0]const u8, uid: [*:0]const u8, gid: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
-    _ = linux.dup2(wr, 1);
-    _ = linux.close(wr);
-    _ = linux.close(rd);
-    const argv = [_:null]?[*:0]const u8{ "python3", "-c", xdev_script, mnt, uid, gid };
-    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
-    _ = linux.execve("/usr/bin/python3", &argv, &envp);
-    linux.exit_group(127);
 }
 
 fn makeDir(path: []const u8) !void {

@@ -499,3 +499,103 @@ That run violates `SuccessfulChmodSetsMode`.
 `TypeOK` says the outcomes, the index, the exit, the modes, the changed flags, the failed flag and the done flag stay inside the model.
 `formal/PrepareContext-broken-type.cfg` sets `LoseExit` to true.
 That run violates `TypeOK`.
+
+`formal/StagedRuntime.lean` covers the runtime launches in `zig/builders.zig`, `zig/inuse.zig` and `zig/verify.zig`.
+`verify` passes `python` to `LMOD_CMD`, and the model of `parsePython` reads `os.environ` assignments.
+A bash assignment leaves `_LMFILES_` unset.
+The builders child, the inuse holder and the Lmod double are Zig programs.
+`descendLong` makes 25 directories of 180 bytes, and each step also adds the slash before that name.
+`path_max` is 4096.
+The names alone after 25 steps are past that page.
+Zero steps stay inside the page.
+`verify` accepts a load only when Lmod exited 0 and the parsed `_LMFILES_` value is the staged module file.
+A failed exit, another module file, a bash line, or a deletion of `_LMFILES_` is refused.
+`formal/StagedRuntime-broken-dialect.lean` asks Lmod through its bash output, and its parser keeps a bash assignment.
+Lean rejects `verify_asks_lmod_in_python` because `lmodDialect = Dialect.python` is false.
+`formal/StagedRuntime-broken-child.lean` starts Python for the inuse holder.
+Lean rejects `inuse_holder_is_native` because `startsInterpreter Child.inuse = false` is false.
+`formal/StagedRuntime-broken-load.lean` accepts a load without looking at the module file it named.
+Lean rejects `other_module_file_is_refused` because `loadAccepted true [Stmt.set lmfiles otherFile] = false` is false.
+`formal/StagedRuntime-broken-ready.lean` treats every length as past the page.
+Lean rejects `no_ready_before_long_path` because `holderReady 0 = false` is false.
+`formal/StagedRuntime-broken-builders.lean` starts Python for the builders child.
+That model contradicts `builders_child_is_native`.
+`formal/StagedRuntime-broken-lmod.lean` starts Python for the Lmod double.
+That model contradicts `lmod_double_is_native`.
+`formal/StagedRuntime-broken-short.lean` holds for zero steps.
+That model contradicts `ready_after_long_path`.
+`formal/StagedRuntime-broken-refused.lean` refuses every load.
+That model contradicts `staged_load_is_accepted`.
+`formal/StagedRuntime-broken-failed.lean` accepts a load whose exit status failed.
+That model contradicts `failed_load_is_refused`.
+The theorems in each broken file are the theorems of `formal/StagedRuntime.lean`, including `by decide`.
+`formal/StagedRuntime.tla` is the Temporal Logic of Actions model of the same launches.
+Launch, descent, the ready signal and the load are separate actions.
+`PythonDialect` says the load word stays python.
+`NativeChildren` says none of those launches is an interpreter.
+`ReadyNeedsLongPath` says a ready signal has a path of at least 4096 bytes.
+`ReadyAfterHold` says a signal after 25 steps is ready.
+`AcceptedIsStaged` says an accepted load exited 0, named the staged file, and used the python dialect.
+`formal/StagedRuntime.cfg` keeps those invariants.
+`formal/StagedRuntime-broken-dialect.cfg` sets `BashDialect`.
+The run violates `PythonDialect`.
+`formal/StagedRuntime-broken-child.cfg` sets `InterpreterChild`.
+The run violates `NativeChildren` when the inuse holder is launched.
+`formal/StagedRuntime-broken-load.cfg` sets `AcceptOther`.
+The run violates `AcceptedIsStaged`.
+`formal/StagedRuntime-broken-ready.cfg` sets `ReadyEarly`.
+The run violates `ReadyNeedsLongPath`.
+`formal/StagedRuntime-broken-hold.cfg` sets `SkipReady`.
+The run violates `ReadyAfterHold`.
+`formal/StagedRuntime-broken-type.cfg` sets `LoseChild`.
+The run violates `TypeOK`.
+
+`formal/LuaQuote.lean` covers the Lua `%q` encoding that `tests/fake_lmod.zig` writes for every inserted name, value, module path and module name.
+`common.lmod.parsePython` decodes that encoding back to the inserted bytes.
+A quote, a backslash and a newline each take a backslash before them.
+Other control bytes take a decimal escape, with three digits when the next byte is a digit.
+`formal/LuaQuote-broken-quote.lean` writes a quote raw.
+Lean rejects `quote_backslash_and_control_round_trip` because `decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) = some ([113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102], [])` is false.
+`formal/LuaQuote-broken-slash.lean` writes a backslash raw.
+Lean rejects `quote_backslash_and_control_round_trip` because `decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) = some ([113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102], [])` is false.
+`formal/LuaQuote-broken-decimal.lean` writes a short decimal escape before a digit.
+Lean rejects `control_before_digit_takes_three_digits` because `encode [2, 49] = [92, 48, 48, 50, 49]` is false.
+`formal/LuaQuote-broken-head.lean` writes a digit before every encoded byte.
+That model contradicts `encode_head`.
+`formal/LuaQuote-broken-stop.lean` reads every following byte as part of a decimal escape.
+That model contradicts `digits_stop`.
+`formal/LuaQuote-broken-three.lean` reads four digits of a decimal escape.
+That model contradicts `digits_three`.
+`formal/LuaQuote-broken-escape.lean` drops the byte after a backslash.
+That model contradicts `decodeBody_escape`.
+`formal/LuaQuote-broken-plain.lean` drops a plain byte.
+That model contradicts `decodeBody_plain`.
+`formal/LuaQuote-broken-close.lean` refuses the closing quote.
+That model contradicts `decodeBody_close`.
+`formal/LuaQuote-broken-decode.lean` refuses every quoted string.
+That model contradicts `lua_quote_round_trips`.
+`formal/LuaQuote-broken-letter.lean` writes three digits for a control byte before a letter.
+That model contradicts `control_before_letter_takes_short_escape`.
+`formal/LuaQuote-broken-newline.lean` writes a newline as a decimal escape.
+That model contradicts `newline_is_backslash_newline`.
+The theorems in each broken file are the theorems of `formal/LuaQuote.lean`, including `by decide`.
+`formal/LuaQuote.tla` is the Temporal Logic of Actions model of the same encoding.
+`RoundTrip` says the decoded bytes are the inserted bytes.
+`formal/LuaQuote.cfg` keeps `TypeOK` and `RoundTrip`.
+`formal/LuaQuote-broken-quote.cfg` sets `RawQuote`.
+The run violates `RoundTrip`.
+`formal/LuaQuote-broken-slash.cfg` sets `RawSlash`.
+The run violates `RoundTrip`.
+`formal/LuaQuote-broken-decimal.cfg` sets `ShortDecimal`.
+The run violates `RoundTrip`.
+
+`formal/LuaQuote.lean` also reads a module-file literal with `readModule`, writes the bytes with Lua `%q`, and reads that output with `decode`.
+`module_escapes_survive` says a quote, a backslash, a decimal escape, a newline escape and a tab escape in that literal survive into the decoded output.
+`formal/LuaQuote-broken-module.lean` stops `readModule` at the first quote.
+Lean rejects `module_escapes_survive` because `relay moduleLiteral = some ([113, 34, 98, 92, 99, 1, 100, 2, 49, 101, 10, 102, 9, 103], [])` is false.
+`formal/LuaQuote.tla` quotes each source of length at most three, reads that quote with `ReadModule`, and checks `ModuleSurvives`.
+`ModuleSurvives` says the decoded output equals that source.
+`formal/LuaQuote-broken-module.cfg` sets `StopAtQuote`.
+The run violates `ModuleSurvives`.
+`formal/LuaQuote-broken-type.cfg` sets `LosePhase`.
+The run violates `TypeOK`.

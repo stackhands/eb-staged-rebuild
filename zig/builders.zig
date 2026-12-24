@@ -249,9 +249,10 @@ test "runCommand returns the exit code and stops the group" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const envp: common.proc.Envp = &[_:null]?[*:0]const u8{};
-    try std.testing.expectEqual(@as(u8, 3), try runCommand(a, "/bin/sh", &.{ "sh", "-c", "exit 3" }, envp, .{}, "build"));
+    const child = @import("build_options").builders_child;
+    try std.testing.expectEqual(@as(u8, 3), try runCommand(a, child, &.{ child, "exit-3" }, envp, .{}, "build"));
     // A background worker left in the group is killed before the return.
-    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, "/bin/sh", &.{ "sh", "-c", "sleep 30 & exit 0" }, envp, .{}, "build"));
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, child, &.{ child, "leave-worker" }, envp, .{}, "build"));
 }
 
 test "runCommand reports a command that cannot be executed" {
@@ -272,5 +273,6 @@ test "a command killed by a signal has a shell exit status" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const envp: common.proc.Envp = &[_:null]?[*:0]const u8{};
-    try std.testing.expectEqual(@as(u8, 128 + 15), try runCommand(a, "/bin/sh", &.{ "sh", "-c", "kill -TERM $$" }, envp, .{}, "child.signal"));
+    const child = @import("build_options").builders_child;
+    try std.testing.expectEqual(@as(u8, 128 + 15), try runCommand(a, child, &.{ child, "term" }, envp, .{}, "child.signal"));
 }
