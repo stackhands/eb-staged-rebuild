@@ -30,10 +30,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("lean --version ok\n", .{});
 
     try expectOk(gpa, io, &.{ "lean", "ReferenceScan.lean" }, formal, "ReferenceScan.lean");
-    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-exact-broken.lean" }, formal, "referencePartialAt scanLimit scanLimit = false");
-    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-covered-broken.lean" }, formal, "referenceCoveredShort scanLimit scanLimit = scanLimit");
-    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-one-past-broken.lean" }, formal, "referencePartialLate (scanLimit + 1) scanLimit = true");
-    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-short-broken.lean" }, formal, "referenceCoveredClip 1 scanLimit = 1");
+    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-exact-broken.lean" }, formal, "referencePartial scanLimit scanLimit = false");
+    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-covered-broken.lean" }, formal, "referenceCovered scanLimit scanLimit = scanLimit");
+    try expectFail(gpa, io, &.{ "lean", "ReferenceScan-one-past-broken.lean" }, formal, "referencePartial (scanLimit + 1) scanLimit = true");
+    try expectFailGoal(gpa, io, &.{ "lean", "ReferenceScan-short-broken.lean" }, formal, "min n scanLimit = n");
 
     try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-reference-good");
     try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-reference-exact");
@@ -51,12 +51,12 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-short", "formal/ReferenceScan-short-broken.cfg", "formal/ReferenceScan.tla", "ShorterIsWhole");
 
     try expectOk(gpa, io, &.{ "lean", "ModuleFile.lean" }, formal, "ModuleFile.lean");
-    try expectFail(gpa, io, &.{ "lean", "ModuleFile-exact-broken.lean" }, formal, "acceptShort 0 moduleByteLimit moduleByteLimit = true");
-    try expectFail(gpa, io, &.{ "lean", "ModuleFile-past-broken.lean" }, formal, "acceptLate moduleByteLimit 1 moduleByteLimit = false");
-    try expectFail(gpa, io, &.{ "lean", "ModuleFile-land-broken.lean" }, formal, "acceptLand (moduleByteLimit - moduleChunk) moduleChunk moduleByteLimit = true");
-    try expectFail(gpa, io, &.{ "lean", "ModuleFile-pass-broken.lean" }, formal, "acceptPass (moduleByteLimit - moduleChunk + 1) moduleChunk moduleByteLimit = false");
-    try expectFail(gpa, io, &.{ "lean", "ModuleFile-hash-broken.lean" }, formal, "hashChunks concatHasher [] [[1], [2]] = concatHasher.update [] [1, 2]");
-    try expectFail(gpa, io, &.{ "lean", "ModuleFile-scan-broken.lean" }, formal, "dropChunk [] [1, 2] = [] ++ [1, 2]");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-exact-broken.lean" }, formal, "accept 0 moduleByteLimit moduleByteLimit = true");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-past-broken.lean" }, formal, "accept moduleByteLimit 1 moduleByteLimit = false");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-land-broken.lean" }, formal, "accept (moduleByteLimit - moduleChunk) moduleChunk moduleByteLimit = true");
+    try expectFail(gpa, io, &.{ "lean", "ModuleFile-pass-broken.lean" }, formal, "accept (moduleByteLimit - moduleChunk + 1) moduleChunk moduleByteLimit = false");
+    try expectFailGoal(gpa, io, &.{ "lean", "ModuleFile-hash-broken.lean" }, formal, "h.update s cs.flatten = h.update s (c ++ cs.flatten)");
+    try expectFailGoal(gpa, io, &.{ "lean", "ModuleFile-scan-broken.lean" }, formal, "c = []");
 
     try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-good");
     try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-module-exact");
@@ -77,6 +77,133 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-scan", "formal/ModuleFile-scan-broken.cfg", "formal/ModuleFile.tla", "ScannedIsPrefix");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-limit", "formal/ModuleFile-limit-broken.cfg", "formal/ModuleFile.tla", "WithinLimit");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-type", "formal/ModuleFile-type-broken.cfg", "formal/ModuleFile.tla", "TypeOK");
+
+    try expectOk(gpa, io, &.{ "lean", "RollbackPreview.lean" }, formal, "RollbackPreview.lean");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-exit-broken.lean" }, formal, "exitCode true true = 2");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-write-broken.lean" }, formal, "previewWrites false = false");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-name-broken.lean" }, formal, "namesRestore false = true");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-lock-broken.lean" }, formal, "lockDisk true = Disk.untouched");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-commit-lock-broken.lean" }, formal, "lockDisk false = Disk.written");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-hold-broken.lean" }, formal, "recoveredLive Hold.liveMissing true");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-other-broken.lean" }, formal, "recoveredOther Hold.otherMissing true");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-outbox-broken.lean" }, formal, "previewStatus Outbox.pending = Outbox.acknowledged");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-busy-broken.lean" }, formal, "lockRefusal true true = 2");
+    try expectFailGoal(gpa, io, &.{ "lean", "RollbackPreview-chain-broken.lean" }, formal, "⊢ (if 1 < pairs then \"live\" else if pairs = 3 then \"live\" else \"hold\") = \"hold\"");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-broken.lean" }, formal, "chainIntent 2 Intent.unreadable false = 2");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-clear-broken.lean" }, formal, "chainIntentWith 1 [Intent.directory, Intent.absent, Intent.absent] false false = 2");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-done-broken.lean" }, formal, "chainDone Intent.unreadable false = 0");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-hold-broken.lean" }, formal, "heldEntry Seat.hold = \"hold\"");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-exchange-broken.lean" }, formal, "exchangedEntry true = \"exchanged\"");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-disk-broken.lean" }, formal, "intentEntry true Seat.hold = \"exchanged\"");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-undo-broken.lean" }, formal, "chainUndo (chainIntent 2 Intent.unreadable false) = false");
+    try expectFailGoal(gpa, io, &.{ "lean", "RollbackPreview-match-broken.lean" }, formal, "Intent.directory ∈ List.drop done intents");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-intent-writes-broken.lean" }, formal, "chainIntentWrites true = false");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-restored-broken.lean" }, formal, "restoredIntent Intent.directory false = 2");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-refusal-broken.lean" }, formal, "previewRefusal true Intent.directory false = rollbackRefusal true Intent.directory");
+    try expectFail(gpa, io, &.{ "lean", "RollbackPreview-stuck-broken.lean" }, formal, "previewStuck true true false = rollbackStuck true true");
+    try expectOk(gpa, io, &.{ "lean", "UnlinkIntent.lean" }, formal, "UnlinkIntent.lean");
+    try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-broken.lean" }, formal, "= unlinkErrno p n");
+    try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-parent-broken.lean" }, formal, "case left");
+    try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-missing-broken.lean" }, formal, "⊢ False");
+    try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-rofs-broken.lean" }, formal, "p : Parent\n⊢ False");
+    try expectOk(gpa, io, &.{ "lean", "ClosedParent.lean" }, formal, "ClosedParent.lean");
+    try expectFailGoal(gpa, io, &.{ "lean", "ClosedParent-broken.lean" }, formal, "0 = rollbackErrno writable op");
+    try expectFail(gpa, io, &.{ "lean", "ClosedParent-lock-broken.lean" }, formal, "lockLeft false true false = false");
+    try expectFail(gpa, io, &.{ "lean", "ClosedParent-restore-broken.lean" }, formal, "previewRefusal true false false true false = Refusal.restore");
+
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-good");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-write");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-accept");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-skip");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-commit");
+
+    try expectOk(gpa, io, &.{
+        "java",                         "-cp",     jar,                          "tlc2.TLC",
+        "-workers",                     "1",       "-noGenerateSpecTE",          "-metadir",
+        ".zig-cache/tlc-rollback-good", "-config", "formal/RollbackPreview.cfg", "formal/RollbackPreview.tla",
+    }, root, "RollbackPreview.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-write", "formal/RollbackPreview-write.cfg", "formal/RollbackPreview.tla", "PreviewChangesNothing");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-accept", "formal/RollbackPreview-accept.cfg", "formal/RollbackPreview.tla", "PreviewMatchesRefusal");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-skip", "formal/RollbackPreview-skip.cfg", "formal/RollbackPreview.tla", "PreviewNamesRestore");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-commit", "formal/RollbackPreview-commit.cfg", "formal/RollbackPreview.tla", "CommitStillRollsBack");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-lock");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-hold");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-pending");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-lock", "formal/RollbackPreview-lock.cfg", "formal/RollbackPreview.tla", "PreviewKeepsLockFile");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-hold", "formal/RollbackPreview-hold.cfg", "formal/RollbackPreview.tla", "PreviewRecoversHold");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-pending", "formal/RollbackPreview-pending.cfg", "formal/RollbackPreview.tla", "PreviewAssumesDelivery");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-chain");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-chain-skip");
+    try expectOk(gpa, io, &.{
+        "java",                          "-cp",     jar,                        "tlc2.TLC",
+        "-workers",                      "1",       "-noGenerateSpecTE",        "-metadir",
+        ".zig-cache/tlc-rollback-chain", "-config", "formal/RollbackChain.cfg", "formal/RollbackChain.tla",
+    }, root, "RollbackChain.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-chain-skip", "formal/RollbackChain-skip.cfg", "formal/RollbackChain.tla", "ChainPreviewRecoversLive");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-skip");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-clear");
+    try expectOk(gpa, io, &.{
+        "java",                           "-cp",     jar,                         "tlc2.TLC",
+        "-workers",                       "1",       "-noGenerateSpecTE",         "-metadir",
+        ".zig-cache/tlc-rollback-intent", "-config", "formal/RollbackIntent.cfg", "formal/RollbackIntent.tla",
+    }, root, "RollbackIntent.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-skip", "formal/RollbackIntent-skip.cfg", "formal/RollbackIntent.tla", "ChainPreviewRefusesUnreadableIntent");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-clear", "formal/RollbackIntent-clear.cfg", "formal/RollbackIntent.tla", "ChainPreviewRefusesUnclearableIntent");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-done");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-hold");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-exchange");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-undo");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-done", "formal/RollbackIntent-done.cfg", "formal/RollbackIntent.tla", "ChainPreviewClearsUnreadableDoneIntent");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-hold", "formal/RollbackIntent-hold.cfg", "formal/RollbackIntent.tla", "ChainPreviewReadsHold");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-exchange", "formal/RollbackIntent-exchange.cfg", "formal/RollbackIntent.tla", "ChainPreviewReadsExchanged");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-undo", "formal/RollbackIntent-undo.cfg", "formal/RollbackIntent.tla", "ChainPreviewRefusalNamesNoUndo");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-match");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-rollback-intent-writes");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-match", "formal/RollbackIntent-match.cfg", "formal/RollbackIntent.tla", "ChainPreviewMatchesRollback");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-rollback-intent-writes", "formal/RollbackIntent-writes.cfg", "formal/RollbackIntent.tla", "ChainPreviewIntentWritesNothing");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-restored-intent");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-restored-intent-broken");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-restored-intent-message");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-restored-intent-stuck");
+    try expectOk(gpa, io, &.{
+        "java",                           "-cp",     jar,                         "tlc2.TLC",
+        "-workers",                       "1",       "-noGenerateSpecTE",         "-metadir",
+        ".zig-cache/tlc-restored-intent", "-config", "formal/RestoredIntent.cfg", "formal/RestoredIntent.tla",
+    }, root, "RestoredIntent.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-restored-intent-broken", "formal/RestoredIntent-broken.cfg", "formal/RestoredIntent.tla", "RestoredPreviewRefusesDirectoryIntent");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-restored-intent-message", "formal/RestoredIntent-message.cfg", "formal/RestoredIntent.tla", "OneRunPreviewMatchesRollback");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-restored-intent-stuck", "formal/RestoredIntent-stuck.cfg", "formal/RestoredIntent.tla", "OneRunPreviewMatchesRollback");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unlink-intent");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unlink-intent-broken");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unlink-intent-parent");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unlink-intent-rofs");
+    try expectOk(gpa, io, &.{
+        "java",                         "-cp",     jar,                       "tlc2.TLC",
+        "-workers",                     "1",       "-noGenerateSpecTE",       "-metadir",
+        ".zig-cache/tlc-unlink-intent", "-config", "formal/UnlinkIntent.cfg", "formal/UnlinkIntent.tla",
+    }, root, "UnlinkIntent.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unlink-intent-broken", "formal/UnlinkIntent-broken.cfg", "formal/UnlinkIntent.tla", "PreviewUnlinkMatchesUnlinkat");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unlink-intent-parent", "formal/UnlinkIntent-parent.cfg", "formal/UnlinkIntent.tla", "MissingParentStaysSuccess");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unlink-intent-rofs", "formal/UnlinkIntent-rofs-broken.cfg", "formal/UnlinkIntent.tla", "ReadOnlyMissingIntentIsErofs");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unlink-intent-type");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unlink-intent-type", "formal/UnlinkIntent-type-broken.cfg", "formal/UnlinkIntent.tla", "TypeOK");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-closed-parent");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-closed-parent-broken");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-closed-parent-refuses");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-closed-parent-lock");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-closed-parent-restore");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-closed-parent-type");
+    try expectOk(gpa, io, &.{
+        "java",                         "-cp",     jar,                       "tlc2.TLC",
+        "-workers",                     "1",       "-noGenerateSpecTE",       "-metadir",
+        ".zig-cache/tlc-closed-parent", "-config", "formal/ClosedParent.cfg", "formal/ClosedParent.tla",
+    }, root, "ClosedParent.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-broken", "formal/ClosedParent-broken.cfg", "formal/ClosedParent.tla", "PreviewMatchesRollback");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-refuses", "formal/ClosedParent-refuses-broken.cfg", "formal/ClosedParent.tla", "ClosedParentRefuses");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-lock", "formal/ClosedParent-lock-broken.cfg", "formal/ClosedParent.tla", "MissingLockStaysMissing");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-restore", "formal/ClosedParent-restore-broken.cfg", "formal/ClosedParent.tla", "RestoreRefusalMatches");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-type", "formal/ClosedParent-type-broken.cfg", "formal/ClosedParent.tla", "TypeOK");
     std.debug.print("formal checks passed\n", .{});
 }
 
@@ -121,6 +248,24 @@ fn expectFail(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, cwd: []c
         return error.CheckFailed;
     }
     if (std.mem.indexOf(u8, text, needle) == null or std.mem.indexOf(u8, text, "is false") == null) {
+        std.debug.print("{s} failed without the refused claim:\n{s}\n", .{ needle, text });
+        return error.CheckFailed;
+    }
+    std.debug.print("{s} rejected\n", .{needle});
+}
+
+fn expectFailGoal(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, cwd: []const u8, needle: []const u8) !void {
+    const res = try run(gpa, io, argv, cwd);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    const text = try std.mem.concat(gpa, u8, &.{ res.stdout, res.stderr });
+    defer gpa.free(text);
+    if (res.term.success()) {
+        std.debug.print("{s} was accepted\n", .{needle});
+        return error.CheckFailed;
+    }
+    const unsolved = std.mem.indexOf(u8, text, "unsolved goals") != null or std.mem.indexOf(u8, text, "Tactic `rewrite` failed") != null or std.mem.indexOf(u8, text, "Type mismatch") != null;
+    if (std.mem.indexOf(u8, text, needle) == null or !unsolved) {
         std.debug.print("{s} failed without the refused claim:\n{s}\n", .{ needle, text });
         return error.CheckFailed;
     }

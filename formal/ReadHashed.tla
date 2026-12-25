@@ -2,7 +2,7 @@
 \* Models readHashed in zig/run.zig.
 EXTENDS Integers, Sequences
 
-CONSTANTS KeepSameBytes, EnforceLimit, DropUnkept, ReadInOrder
+CONSTANTS KeepSameBytes, EnforceLimit, DropUnkept, ReadInOrder, LosePhase
 
 VARIABLES
     keep,
@@ -48,7 +48,7 @@ ReadChunk ==
 EndOfFile ==
     /\ phase = "reading"
     /\ pos = Len(file)
-    /\ phase' = "done"
+    /\ phase' = IF LosePhase THEN "lost" ELSE "done"
     /\ UNCHANGED <<keep, file, pos, total, hashed, retained>>
 
 Done ==

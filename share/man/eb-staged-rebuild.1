@@ -210,7 +210,8 @@ the run id that names the stage
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild rollback'\/\fR
 usage: eb\-staged\-rebuild rollback [\-h] \-\-state\-root STATE_ROOT
-                                  [\-\-lock\-timeout LOCK_TIMEOUT] [\-\-to GEN]
+                                  [\-\-lock\-timeout LOCK_TIMEOUT] [\-\-dry\-run]
+                                  [\-\-to GEN]
                                   [\-\-latest]
                                   run_id
 
@@ -224,6 +225,10 @@ the run to roll back, unless \-\-latest or \-\-to is given
 
 .TP
 \fB\-\-lock\-timeout\fR \fI\,LOCK_TIMEOUT\/\fR
+
+.TP
+\fB\-\-dry\-run\fR
+print what would be undone and restored, and change nothing
 
 .TP
 \fB\-\-to\fR \fI\,GEN\/\fR

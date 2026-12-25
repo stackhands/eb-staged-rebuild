@@ -901,11 +901,33 @@ pub fn verify(c: *Ctx, state_root: []const u8, run_id: []const u8, lock_timeout:
 /// rollback: one run, the newest complete run with `latest`, or every run
 /// published over `to`, under one hold of the state root's lock. A run
 /// journal goes to run.zig's rollbackRun and `to` to its rollbackTo; a
-/// retire record's module file is moved back. Returns the exit status.
-pub fn rollback(c: *Ctx, state_root: []const u8, run_id: ?[]const u8, to: ?[]const u8, latest: bool, lock_timeout: ?f64) u8 {
+/// retire record's module file is moved back. With `dry_run`, the same
+/// choice and the same refusals are printed, and nothing is swapped or
+/// written. Returns the exit status.
+pub fn rollback(c: *Ctx, state_root: []const u8, run_id: ?[]const u8, to: ?[]const u8, latest: bool, lock_timeout: ?f64, dry_run: bool) u8 {
     if (@as(u8, @intFromBool(run_id != null)) + @intFromBool(to != null) + @intFromBool(latest) != 1)
         refuse("give one of a run id, --latest and --to GEN", .{});
     if (run_id orelse to) |rid| if (!plainRunId(rid)) refuse("run id is not a plain name: '{s}'", .{rid});
+    if (dry_run) {
+        const ms: ?u32 = if (lock_timeout) |wait| @intFromFloat(@min(@max(wait, 0) * 1000, 4.0e9)) else null;
+        var detail: []const u8 = state_root;
+        const held = rootlock.preview(c.a, state_root, ms, &detail) catch |err| switch (err) {
+            error.Busy => refuse("another eb-staged-rebuild holds the lock at {s}", .{rootlock.joinPath(c.a, state_root, ".lock")}),
+            error.NotPrivate => refuse("record lock requires a private regular file: {s}", .{rootlock.joinPath(c.a, state_root, ".lock.posix")}),
+            error.Gate => refuse("lock file must be a private regular file: {s}", .{rootlock.joinPath(c.a, state_root, ".lock")}),
+            error.Unsafe => refuse("state root is unsafe: {s} is a symlink", .{detail}),
+            else => refuse("{s}", .{main_mod.osError(c.a, err, state_root)}),
+        };
+        defer rootlock.releasePreview(held);
+        const run_mod = @import("run.zig");
+        var r: run_mod.R = .{ .a = c.a, .env = c.env, .ctx = c, .spec = .{ .software = "", .modules = "", .state_root = state_root, .eb_args = &.{} } };
+        if (to) |gen| return outcome(&r, run_mod.previewRollbackTo(&r, gen));
+        const id = run_id orelse run_mod.newestComplete(&r) catch |err| switch (err) {
+            error.OutOfMemory => refuse("out of memory", .{}),
+            else => refuse("{s}", .{r.why}),
+        };
+        return previewOne(c, &r, state_root, id);
+    }
     const l = lock(c, state_root, lock_timeout);
     defer release(l);
     const run_mod = @import("run.zig");
@@ -1068,6 +1090,89 @@ fn rollbackOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) 
         }
     }
     log("run {s} rolled back; {s} restored", .{ run_id, module });
+    return 0;
+}
+
+fn previewOne(c: *Ctx, r: anytype, state_root: []const u8, run_id: []const u8) u8 {
+    const a = c.a;
+    const loaded = loadRunJournal(a, state_root, run_id);
+    const journal = loaded.journal;
+    if (eqlStr(pyfmt.get(journal, "kind"), "forward")) {
+        return @import("forward.zig").previewRollback(c, state_root, run_id, loaded.path, journal);
+    }
+    if (!eqlStr(pyfmt.get(journal, "kind"), "retire")) {
+        r.journal = journal;
+        r.path = loaded.path;
+        return outcome(r, @import("run.zig").previewRollbackRun(r));
+    }
+    return previewRetire(c, state_root, run_id, loaded.path, journal);
+}
+
+// record and deliver write the outbox. A preview only reads it.
+fn previewRetire(c: *Ctx, state_root: []const u8, run_id: []const u8, path: []const u8, journal: Py) u8 {
+    const a = c.a;
+    const policy = retirePublisher(c, journal);
+    var finished: ?Py = null;
+    if (policy) |pol| {
+        var why: []const u8 = "";
+        const data = publish.previewLedger(a, retireRunDir(a, state_root, run_id), pol, &why) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+            else => refuse("{s}", .{why}),
+        };
+        for ((pyfmt.get(data, "events") orelse Py{ .list = &.{} }).list) |ev| {
+            const rec = pyfmt.get(ev, "record") orelse continue;
+            const stage = str(pyfmt.get(rec, "stage")) orelse "";
+            const act = str(pyfmt.get(rec, "action")) orelse "";
+            if (eqlStr(pyfmt.get(ev, "status"), "acknowledged") and std.mem.eql(u8, act, "retire") and std.mem.eql(u8, stage, "finished"))
+                finished = pyfmt.get(pyfmt.get(ev, "receipt") orelse Py{ .dict = &.{} }, "id");
+        }
+    }
+    if (eqlStr(pyfmt.get(journal, "state"), "rolled_back")) {
+        log("run {s} is already rolled back", .{run_id});
+        return 0;
+    }
+    if (policy != null and eqlStr(pyfmt.get(journal, "state"), "retired") and finished == null) {
+        log("run {s} stays retired; run retire again to finish its ledger record", .{run_id});
+        return 0;
+    }
+    const module = str(pyfmt.get(journal, "module_path")) orelse refuse("journal has no module_path", .{});
+    const retired = str(pyfmt.get(journal, "retired_path")) orelse refuse("journal has no retired_path", .{});
+    const want = str(pyfmt.get(journal, "module_hash")) orelse "";
+    const live_kind = main_mod.lstatKind(module);
+    const retired_kind = main_mod.lstatKind(retired);
+    var lines: std.ArrayList([]const u8) = .empty;
+    if (std.mem.eql(u8, retired_kind, "file")) {
+        if (!std.mem.eql(u8, sha256Hex(a, readFile(c, retired)), want)) refuse("{s} does not match the module file recorded for {s}", .{ retired, run_id });
+        if (!std.mem.eql(u8, live_kind, "missing")) refuse("{s} exists again; refusing to overwrite it with the retired copy", .{module});
+        if (@import("swap.zig").previewRenameAt(a, retired, module)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, retired)});
+        lines.append(a, a.print("would restore module {s} from {s}", .{ module, retired }) catch oom()) catch oom();
+    } else if (std.mem.eql(u8, live_kind, "file") and std.mem.eql(u8, sha256Hex(a, readFile(c, module)), want)) {
+        lines.append(a, a.print("would restore module {s}", .{module}) catch oom()) catch oom();
+    } else {
+        refuse("neither {s} nor {s} holds the retired module file", .{ module, retired });
+    }
+    const recorded = pyfmt.get(journal, "links_plan");
+    const links = if (recorded != null and recorded.? == .list) recorded.?.list else &.{};
+    var number = links.len;
+    while (number > 0) : (number -= 1) {
+        const link = links[number - 1];
+        const live = str(pyfmt.get(link, "live_path")) orelse refuse("journal link has no live_path", .{});
+        const kept = str(pyfmt.get(link, "retired_path")) orelse refuse("journal link has no retired_path", .{});
+        const target = str(pyfmt.get(link, "target")) orelse refuse("journal link has no target", .{});
+        if (std.mem.eql(u8, main_mod.lstatKind(kept), "symlink")) {
+            if (!std.mem.eql(u8, readLink(c, kept), target)) refuse("{s} does not match the link recorded for {s}", .{ kept, run_id });
+            if (!std.mem.eql(u8, main_mod.lstatKind(live), "missing")) refuse("{s} exists again; refusing to overwrite it with the retired link", .{live});
+            if (@import("swap.zig").previewRenameAt(a, kept, live)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, kept)});
+            lines.append(a, a.print("would restore link {s}", .{live}) catch oom()) catch oom();
+        } else if (!(std.mem.eql(u8, main_mod.lstatKind(live), "symlink") and std.mem.eql(u8, readLink(c, live), target))) {
+            refuse("neither {s} nor {s} holds the link recorded for {s}", .{ live, kept, run_id });
+        } else {
+            lines.append(a, a.print("would restore link {s}", .{live}) catch oom()) catch oom();
+        }
+    }
+    if (@import("swap.zig").previewCreateAt(a, path)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, path)});
+    log("would undo run {s}", .{run_id});
+    for (lines.items) |line| log("{s}", .{line});
     return 0;
 }
 
@@ -2401,4 +2506,80 @@ test "gc keeps a retired tree while landed_stopped is set" {
     defer sys.close(kept.fd);
     const text = try fsx.readAll(a, kept.fd, 32);
     try std.testing.expectEqualStrings("new\n", text);
+}
+
+const Refusal = struct { status: i32, text: []const u8 };
+
+/// The wait status and the stderr of `rollback` of run r1 in a child.
+fn childRefusal(a: Allocator, state_root: []const u8, dry_run: bool) !Refusal {
+    var pipe: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.Pipe;
+    defer sys.close(pipe[0]);
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.Fork;
+    if (pid_rc == 0) {
+        const null_fd = sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch linux.exit_group(3);
+        _ = linux.dup2(null_fd, 1);
+        _ = linux.dup2(pipe[1], 2);
+        const parent: common.proc.Envp = &[_:null]?[*:0]const u8{};
+        const env: probe.Env = .{ .envp = parent };
+        var c: Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+        linux.exit_group(rollback(&c, state_root, "r1", null, false, 0, dry_run));
+    }
+    sys.close(pipe[1]);
+    const text = try fsx.readAll(a, pipe[0], 4096);
+    var status: i32 = 0;
+    while (linux.errno(linux.waitpid(@intCast(pid_rc), &status, 0)) == .INTR) {}
+    return .{ .status = status, .text = text };
+}
+
+test "a retire and a forward preview refuse a run directory of mode 0555 as rollback does" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "retire", "forward" }) |action| {
+        const root = try a.print("/tmp/esr-closed-run-{d}-{s}", .{ linux.getpid(), action });
+        const state_root = try a.print("{s}/state", .{root});
+        const run_dir = try a.print("{s}/runs/r1", .{state_root});
+        const path = try a.print("{s}/journal.json", .{run_dir});
+        const module = try a.print("{s}/1.lua", .{root});
+        const retired = try a.print("{s}/retired.lua", .{root});
+        try atomic.makedirs(run_dir);
+        var zb: [sys.path_max:0]u8 = undefined;
+        defer {
+            _ = linux.fchmodat(fsx.cwd, (sys.z(&zb, run_dir) catch unreachable).ptr, 0o700);
+            fsx.deleteTree(a, fsx.cwd, root) catch {};
+        }
+        var fields: [plan_fields.len]Py.Entry = undefined;
+        for (&fields, plan_fields) |*entry, field| entry.* = .{ .key = field, .value = Py.s(module) };
+        const journal: Py = .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "schema", .value = .{ .int = 2 } },
+            .{ .key = "kind", .value = Py.s(action) },
+            .{ .key = "run_id", .value = Py.s("r1") },
+            .{ .key = "state_root", .value = Py.s(state_root) },
+            .{ .key = "software", .value = Py.s(root) },
+            .{ .key = "modules", .value = Py.s(root) },
+            .{ .key = "generation_root", .value = Py.s(root) },
+            .{ .key = "backend", .value = Py.s("installpath") },
+            .{ .key = "state", .value = Py.s(if (std.mem.eql(u8, action, "retire")) "retired" else "created") },
+            .{ .key = "modules_plan", .value = .{ .list = &.{.{ .dict = &fields }} } },
+            .{ .key = "module_path", .value = Py.s(module) },
+            .{ .key = "retired_path", .value = Py.s(retired) },
+            .{ .key = "module_hash", .value = Py.s(sha256Hex(a, "module\n")) },
+        }) };
+        var why: atomic.Why = .{};
+        try atomic.atomicWrite(a, retired, "module\n", .{}, &why);
+        try atomic.atomicWrite(a, path, try json.dumps(a, journal, 2, true), .{}, &why);
+        _ = linux.fchmodat(fsx.cwd, (try sys.z(&zb, run_dir)).ptr, 0o555);
+
+        const preview = try childRefusal(a, state_root, true);
+        try std.testing.expectEqualStrings("file", main_mod.lstatKind(retired));
+        const real = try childRefusal(a, state_root, false);
+        const want = try a.print("eb-staged-rebuild: [Errno 13] Permission denied: '{s}'\n", .{path});
+        try std.testing.expectEqualStrings(want, preview.text);
+        try std.testing.expectEqualStrings(want, real.text);
+        try std.testing.expectEqual(@as(i32, 2 << 8), preview.status);
+        try std.testing.expectEqual(preview.status, real.status);
+    }
 }
