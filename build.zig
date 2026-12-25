@@ -46,6 +46,38 @@ fn addReadHashedTlc(
     step.dependOn(&run.step);
 }
 
+fn addSpecTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    spec: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        spec,
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    if (exit_code != 0) run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
 /// The static binary, stripped unless built for debugging, with the
 /// commit -Dcommit names, or with -Dtest-ops the test artifact; and the
 /// steps docs, test and formal.
@@ -124,8 +156,111 @@ pub fn build(b: *std.Build) void {
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-reread.cfg", ".zig-cache/tlc-readhashed-reread", 12, "Invariant HashedIsPrefix is violated.");
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-type-broken.cfg", ".zig-cache/tlc-readhashed-type", 12, "Invariant TypeOK is violated.");
 
+    addReadHashedLean(b, formal, &lean_pin.step, "GoldenCli.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "GoldenCli-broken-label.lean", "goldenName \"status\" 2 = \"status-2\"");
+    addReadHashedLean(b, formal, &lean_pin.step, "GoldenCli-broken-version.lean", "versionAccepted true false = false");
+    addReadHashedLean(b, formal, &lean_pin.step, "GoldenCli-broken-diff.lean", "settled true 2 = 2");
+    addReadHashedLean(b, formal, &lean_pin.step, "GoldenCli-broken-bwrap.lean", "bwrapAnswer true true = (\"bubblewrap 0.11.0\\n\", 0)");
+    addReadHashedLean(b, formal, &lean_pin.step, "GoldenCli-broken-prepare.lean", "prepareExit \"prepare-fails\" = some 42");
+    addSpecTlc(b, formal, tla_jar, "formal/GoldenCli.cfg", ".zig-cache/tlc-golden-cli", "formal/GoldenCli.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-label.cfg", ".zig-cache/tlc-golden-cli-label", "formal/GoldenCli.tla", 12, "Invariant NameFollowsCount is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-version.cfg", ".zig-cache/tlc-golden-cli-version", "formal/GoldenCli.tla", 12, "Invariant VersionNeedsBoth is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-diff.cfg", ".zig-cache/tlc-golden-cli-diff", "formal/GoldenCli.tla", 12, "Invariant MatchKeepsCount is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-count.cfg", ".zig-cache/tlc-golden-cli-count", "formal/GoldenCli.tla", 12, "Invariant CountAdvances is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-type.cfg", ".zig-cache/tlc-golden-cli-type", "formal/GoldenCli.tla", 12, "Invariant TypeOK is violated.");
+
+    addReadHashedLean(b, formal, &lean_pin.step, "ToolPath.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-override.lean", "toolSource (some \"zig-out/bin/eb-staged-rebuild\") \".zig-cache/o/eb-staged-rebuild\" = \"zig-out/bin/eb-staged-rebuild\"");
+    addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-unset.lean", "toolSource none \".zig-cache/o/eb-staged-rebuild\" = \".zig-cache/o/eb-staged-rebuild\"");
+    addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-install.lean", "installedAfterGolden goldenDependsOnInstall \"release\" \"debug\" = \"release\"");
+    addSpecTlc(b, formal, tla_jar, "formal/ToolPath.cfg", ".zig-cache/tlc-tool-path", "formal/ToolPath.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-override.cfg", ".zig-cache/tlc-tool-path-override", "formal/ToolPath.tla", 12, "Invariant OverrideWins is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-unset.cfg", ".zig-cache/tlc-tool-path-unset", "formal/ToolPath.tla", 12, "Invariant UnsetUsesEmitted is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-install.cfg", ".zig-cache/tlc-tool-path-install", "formal/ToolPath.tla", 12, "Invariant InstalledStays is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-type.cfg", ".zig-cache/tlc-tool-path-type", "formal/ToolPath.tla", 12, "Invariant TypeOK is violated.");
+    addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath-broken-alias.lean", "heldText (afterPut false \"/esr-missing-absolute/tool-bin32\") = \"/esr-missing-absolute/tool-bin32\"");
+    addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath-broken-existing.lean", "(canonical true (absolute true \"/cwd\" (start \"/repo\"))).held = Cell.arena");
+    addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath.cfg", ".zig-cache/tlc-canonical-path", "formal/CanonicalPath.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-alias.cfg", ".zig-cache/tlc-canonical-path-alias", "formal/CanonicalPath.tla", 12, "Invariant MissingPathKeepsText is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-owner.cfg", ".zig-cache/tlc-canonical-path-owner", "formal/CanonicalPath.tla", 12, "Invariant MissingPathIsArenaOwned is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-existing.cfg", ".zig-cache/tlc-canonical-path-existing", "formal/CanonicalPath.tla", 12, "Invariant ExistingPathIsArenaOwned is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-type.cfg", ".zig-cache/tlc-canonical-path-type", "formal/CanonicalPath.tla", 12, "Invariant TypeOK is violated.");
+
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-tab.lean", "escape 9 = [92, 116]");
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-delete.lean", "escape 127 = [92, 117, 48, 48, 55, 102]");
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-latin.lean", "escape 233 = [92, 117, 48, 48, 101, 57]");
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-pair.lean", "escape 128512 = [92, 117, 100, 56, 51, 100, 92, 117, 100, 101, 48, 48]");
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-hex.lean", "escape 11 = [92, 117, 48, 48, 48, 98]");
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-byte.lean", "encodeBytes [255] = [34, 92, 117, 48, 48, 102, 102, 34]");
+    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-utf8.lean", "encodeBytes [195, 169] = [34] ++ escape 233 ++ [34]");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape.cfg", ".zig-cache/tlc-json-escape", "formal/JsonEscape.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-tab.cfg", ".zig-cache/tlc-json-escape-tab", "formal/JsonEscape.tla", 12, "Invariant ShortEscapes is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-delete.cfg", ".zig-cache/tlc-json-escape-delete", "formal/JsonEscape.tla", 12, "Invariant OtherControls is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-latin.cfg", ".zig-cache/tlc-json-escape-latin", "formal/JsonEscape.tla", 12, "Invariant NonAscii is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-pair.cfg", ".zig-cache/tlc-json-escape-pair", "formal/JsonEscape.tla", 12, "Invariant AstralPair is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-type.cfg", ".zig-cache/tlc-json-escape-type", "formal/JsonEscape.tla", 12, "Invariant TypeOK is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-hex.cfg", ".zig-cache/tlc-json-escape-hex", "formal/JsonEscape.tla", 12, "Invariant LowerHex is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-byte.cfg", ".zig-cache/tlc-json-escape-byte", "formal/JsonEscape.tla", 12, "Invariant InvalidBytes is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-utf8.cfg", ".zig-cache/tlc-json-escape-utf8", "formal/JsonEscape.tla", 12, "Invariant ByteWalk is violated.");
+
+    addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext-broken-failure.lean", "(prepareContext [(true, 493), (false, 493)]).exit = 1");
+    addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext-broken-mode.lean", "(prepareContext [(true, 493)]).modes = [488]");
+    addSpecTlc(b, formal, tla_jar, "formal/PrepareContext.cfg", ".zig-cache/tlc-prepare-context", "formal/PrepareContext.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-failure.cfg", ".zig-cache/tlc-prepare-context-failure", "formal/PrepareContext.tla", 12, "Invariant FailedChmodFails is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-mode.cfg", ".zig-cache/tlc-prepare-context-mode", "formal/PrepareContext.tla", 12, "Invariant SuccessfulChmodSetsMode is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-type.cfg", ".zig-cache/tlc-prepare-context-type", "formal/PrepareContext.tla", 12, "Invariant TypeOK is violated.");
+
     const unit = b.addTest(.{ .root_module = mod });
-    b.step("test", "Run the Zig unit tests").dependOn(&b.addRunArtifact(unit).step);
+    const test_step = b.step("test", "Run the Zig unit tests");
+    test_step.dependOn(&b.addRunArtifact(unit).step);
+
+    const golden_options = b.addOptions();
+    golden_options.addOption([]const u8, "repo_root", ".");
+    const double_mod = b.createModule(.{
+        .root_source_file = b.path("tests/golden_double.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const double_exe = b.addExecutable(.{ .name = "golden-double", .root_module = double_mod });
+    golden_options.addOptionPath("double_path", double_exe.getEmittedBin());
+    const tool_options = b.addOptions();
+    tool_options.addOptionPath("tool_path", exe.getEmittedBin());
+    const golden_mod = b.createModule(.{
+        .root_source_file = b.path("tests/golden_cli.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "build_options", .module = golden_options.createModule() },
+            .{ .name = "tool_options", .module = tool_options.createModule() },
+        },
+    });
+    const golden_exe = b.addExecutable(.{ .name = "golden-cli", .root_module = golden_mod });
+    const golden_run = b.addRunArtifact(golden_exe);
+    golden_run.setCwd(b.path("."));
+    golden_run.step.dependOn(&double_exe.step);
+    golden_run.has_side_effects = true;
+    b.step("golden-cli", "Compare eb-staged-rebuild with the golden command-line files").dependOn(&golden_run.step);
+    const golden_unit = b.addTest(.{ .root_module = golden_mod });
+    test_step.dependOn(&b.addRunArtifact(golden_unit).step);
+    const double_unit = b.addTest(.{ .root_module = double_mod });
+    test_step.dependOn(&b.addRunArtifact(double_unit).step);
+
+    const version_mod = b.createModule(.{
+        .root_source_file = b.path("tests/build_version.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "build_options", .module = golden_options.createModule() }},
+    });
+    const version_exe = b.addExecutable(.{ .name = "build-version", .root_module = version_mod });
+    const version_run = b.addRunArtifact(version_exe);
+    version_run.setCwd(b.path("."));
+    version_run.has_side_effects = true;
+    b.step("build-version", "Check that --version carries build.zig.zon's version and -Dcommit").dependOn(&version_run.step);
+    const version_unit = b.addTest(.{ .root_module = version_mod });
+    test_step.dependOn(&b.addRunArtifact(version_unit).step);
 
     const checker = b.addExecutable(.{
         .name = "formal-check",

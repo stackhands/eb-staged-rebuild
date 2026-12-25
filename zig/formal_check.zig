@@ -209,14 +209,14 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-type", "formal/ClosedParent-type-broken.cfg", "formal/ClosedParent.tla", "TypeOK");
 
     try expectOk(gpa, io, &.{ "lean", "Unpublished.lean" }, formal, "Unpublished.lean");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-listed-broken.lean" }, formal, "((listed sample).all fun g => unpublished g.state) = true");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-path-broken.lean" }, formal, "unpublishedPath workCwd");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-ctime-broken.lean" }, formal, "stateRecord");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-atime-broken.lean" }, formal, "stateRecord");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-prefix-broken.lean" }, formal, "listShowsNewOptions");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-option-prefix-broken.lean" }, formal, "ListTok.helpPrefix");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-root-broken.lean" }, formal, "unpublishedJournalDir");
-    try expectFail(gpa, io, &.{ "lean", "Unpublished-plain-broken.lean" }, formal, "plainListJournalDir");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-listed.lean" }, formal, "((listed sample).all fun g => unpublished g.state) = true");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-path.lean" }, formal, "unpublishedPath workCwd");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-ctime.lean" }, formal, "stateRecord");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-atime.lean" }, formal, "stateRecord");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-prefix.lean" }, formal, "listShowsNewOptions");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-option-prefix.lean" }, formal, "ListTok.helpPrefix");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-root.lean" }, formal, "unpublishedJournalDir");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-plain.lean" }, formal, "plainListJournalDir");
 
     try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-good");
     try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-write");
