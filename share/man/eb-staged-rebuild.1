@@ -480,11 +480,18 @@ usage: eb\-staged\-rebuild status [\-h] \-\-state\-root STATE_ROOT [\-\-json] [r
 print one JSON document
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild list'\/\fR
-usage: eb\-staged\-rebuild list [\-h] \-\-state\-root STATE_ROOT
+usage: eb\-staged\-rebuild list [\-h] \-\-state\-root STATE_ROOT [\-\-unpublished]
+                              [\-\-json]
 
 .SH OPTIONS \fI\,'eb\-staged\-rebuild list'\/\fR
 .TP
 \fB\-\-state\-root\fR \fI\,STATE_ROOT\/\fR
+.TP
+\fB\-\-unpublished\fR
+list each generation that was never published
+.TP
+\fB\-\-json\fR
+print that listing as one JSON document
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild resolve'\/\fR
 usage: eb\-staged\-rebuild resolve [\-h] module

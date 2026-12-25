@@ -1,3 +1,4 @@
+//! The static binary, and the docs, test and formal steps.
 const std = @import("std");
 const zon = @import("build.zig.zon");
 

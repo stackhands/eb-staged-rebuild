@@ -1,7 +1,10 @@
+//! Check the Lean 4 proofs and the Temporal Logic of Actions models.
 const std = @import("std");
 
 const Io = std.Io;
 
+/// Check the Lean 4 proofs and the Temporal Logic of Actions models.
+/// The argument is the path to tla2tools.jar.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -77,6 +80,69 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-scan", "formal/ModuleFile-scan-broken.cfg", "formal/ModuleFile.tla", "ScannedIsPrefix");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-limit", "formal/ModuleFile-limit-broken.cfg", "formal/ModuleFile.tla", "WithinLimit");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-type", "formal/ModuleFile-type-broken.cfg", "formal/ModuleFile.tla", "TypeOK");
+
+    try expectOk(gpa, io, &.{ "lean", "Unpublished.lean" }, formal, "Unpublished.lean");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-listed-broken.lean" }, formal, "((listed sample).all fun g => unpublished g.state) = true");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-path-broken.lean" }, formal, "unpublishedPath workCwd");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-ctime-broken.lean" }, formal, "stateRecord");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-atime-broken.lean" }, formal, "stateRecord");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-prefix-broken.lean" }, formal, "listShowsNewOptions");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-option-prefix-broken.lean" }, formal, "ListTok.helpPrefix");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-root-broken.lean" }, formal, "unpublishedJournalDir");
+    try expectFail(gpa, io, &.{ "lean", "Unpublished-plain-broken.lean" }, formal, "plainListJournalDir");
+
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-good");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-write");
+    try expectOk(gpa, io, &.{
+        "java",                            "-cp",     jar,                      "tlc2.TLC",
+        "-workers",                        "1",       "-noGenerateSpecTE",      "-metadir",
+        ".zig-cache/tlc-unpublished-good", "-config", "formal/Unpublished.cfg", "formal/Unpublished.tla",
+    }, root, "Unpublished.cfg");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-write", "formal/Unpublished-broken-write.cfg", "formal/Unpublished.tla", "WritesNothing");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-listed");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-listed", "formal/Unpublished-broken-listed.cfg", "formal/Unpublished.tla", "EveryListedIsUnpublished");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-type");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-type", "formal/Unpublished-broken-type.cfg", "formal/Unpublished.tla", "TypeOK");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-path");
+    try expectOk(gpa, io, &.{
+        "java",                            "-cp",     jar,                          "tlc2.TLC",
+        "-workers",                        "1",       "-noGenerateSpecTE",          "-metadir",
+        ".zig-cache/tlc-unpublished-path", "-config", "formal/UnpublishedPath.cfg", "formal/UnpublishedPath.tla",
+    }, root, "UnpublishedPath.cfg");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-path-relative");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-path-relative", "formal/UnpublishedPath-broken-relative.cfg", "formal/UnpublishedPath.tla", "UnpublishedPathIsAbsolute");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-record");
+    try expectOk(gpa, io, &.{
+        "java",                              "-cp",     jar,                            "tlc2.TLC",
+        "-workers",                          "1",       "-noGenerateSpecTE",            "-metadir",
+        ".zig-cache/tlc-unpublished-record", "-config", "formal/UnpublishedRecord.cfg", "formal/UnpublishedRecord.tla",
+    }, root, "UnpublishedRecord.cfg");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-record-ctime");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-record-ctime", "formal/UnpublishedRecord-broken-ctime.cfg", "formal/UnpublishedRecord.tla", "CtimeMovesRecord");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-record-atime");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-record-atime", "formal/UnpublishedRecord-broken-atime.cfg", "formal/UnpublishedRecord.tla", "AtimeLeavesRecord");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-prefix");
+    try expectOk(gpa, io, &.{
+        "java",                              "-cp",     jar,                            "tlc2.TLC",
+        "-workers",                          "1",       "-noGenerateSpecTE",            "-metadir",
+        ".zig-cache/tlc-unpublished-prefix", "-config", "formal/UnpublishedPrefix.cfg", "formal/UnpublishedPrefix.tla",
+    }, root, "UnpublishedPrefix.cfg");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-prefix-exact");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-prefix-exact", "formal/UnpublishedPrefix-broken-exact.cfg", "formal/UnpublishedPrefix.tla", "PrefixTakesNextToken");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-prefix-equals");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-prefix-equals", "formal/UnpublishedPrefix-broken-equals.cfg", "formal/UnpublishedPrefix.tla", "EqualsKeepsNextOption");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-prefix-option");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-prefix-option", "formal/UnpublishedPrefix-broken-option.cfg", "formal/UnpublishedPrefix.tla", "OptionPrefixShowsNew");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-root");
+    try expectOk(gpa, io, &.{
+        "java",                            "-cp",     jar,                          "tlc2.TLC",
+        "-workers",                        "1",       "-noGenerateSpecTE",          "-metadir",
+        ".zig-cache/tlc-unpublished-root", "-config", "formal/UnpublishedRoot.cfg", "formal/UnpublishedRoot.tla",
+    }, root, "UnpublishedRoot.cfg");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-root-given");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-root-given", "formal/UnpublishedRoot-broken-given.cfg", "formal/UnpublishedRoot.tla", "JournalsFromAbsoluteRoot");
+    try std.Io.Dir.cwd().createDirPath(io, ".zig-cache/tlc-unpublished-root-plain");
+    try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-unpublished-root-plain", "formal/UnpublishedRoot-broken-plain.cfg", "formal/UnpublishedRoot.tla", "PlainListKeepsGivenRoot");
     std.debug.print("formal checks passed\n", .{});
 }
 

@@ -81,6 +81,8 @@ _shtab_eb_staged_rebuild_gc_options=(
 _shtab_eb_staged_rebuild_list_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "--state-root[]:state_root:"
+  "--unpublished[list each generation that was never published]"
+  "--json[print that listing as one JSON document]"
 )
 
 _shtab_eb_staged_rebuild_probe_options=(
