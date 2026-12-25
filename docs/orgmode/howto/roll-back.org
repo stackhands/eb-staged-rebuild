@@ -15,6 +15,34 @@ Several rebuilds, or the latest one, can be undone the same way.
 - The previous tree still on disk, at =software/NAME/.VERSION.RUN_ID=: =gc= removes it once the grace period is over, unless =gc --keep= keeps it.
 - The run's tree still at the stable path: after a later run of the same installation, roll that one back first.
 
+** See the change before it is made
+
+=rollback --dry-run= prints the runs a rollback would undo and the trees and module files it would restore.
+It combines with a run name, with =--latest= and with =--to=.
+Nothing on disk changes: the trees stay where they are, the journal is not written, and no ledger record is added.
+The preview holds the state root's existing lock files without creating a state root or a lock file, and without changing their modes.
+A rollback that would be refused is refused with the same message and the same exit status.
+A swap intent that a one-run rollback cannot clear is refused with the same message and the same exit status, whether or not the tree is already restored.
+That message names the errno that =unlinkat= would return.
+A missing swap intent on a read-only mount is refused with Errno 30, because =unlinkat= checks the mount before it looks the name up.
+A directory that cannot accept a write the rollback would make, such as one of mode 0555, is refused with Errno 13 and exit status 2.
+That covers the parent of the tree, of the module file and of a module link, the run directory, and the state root when a lock file is missing.
+When a lock file is absent and the state root cannot create it, the preview names Errno 13 and exits 2.
+When that state root can accept the lock file, the preview leaves the lock file missing.
+When a state root is absent and its parent cannot create it, the preview names Errno 13 and exits 2.
+An interrupted fallback swap is read as the rollback would recover it, and the hold stays where it is.
+Undelivered ledger outbox events are read as delivered.
+
+#+begin_src bash
+eb-staged-rebuild rollback --state-root /opt/site/.eb-staged-rebuild --dry-run example-3
+#+end_src
+
+#+begin_example
+eb-staged-rebuild: would undo run example-3
+eb-staged-rebuild: would restore tree /opt/site/software/Example/1.0-GCCcore-15.2.0 from /opt/site/software/Example/.1.0-GCCcore-15.2.0.example-3
+eb-staged-rebuild: would restore module all/Example/1.0-GCCcore-15.2.0.lua
+#+end_example
+
 ** Steps
 
 1. Roll the run back:
@@ -135,7 +163,9 @@ eb-staged-rebuild: run example-3 is already rolled back
    eb-staged-rebuild: run example-5 is already live
    #+end_example
 
-A pass that stops before a swap exchange or a fallback rename lands leaves its runs =rolling_back=; run the same command again to finish it. A close or a flush that fails after a swap exchange or a fallback rename lands keeps the names, and =resume= and =rollback= exit 2 and stop.
+A pass that stops before a swap exchange or a fallback rename lands leaves its runs =rolling_back=.
+Run the same command again to finish it.
+A close or a flush that fails after a swap exchange or a fallback rename lands keeps the names, and =resume= and =rollback= exit 2 and stop.
 
 ** Roll back the latest rebuild
 

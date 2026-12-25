@@ -23,7 +23,7 @@ eb-staged-rebuild run [--software DIR] [--modules DIR] [--state-root DIR] [--eb 
                       [--require-exchange] -- EASYCONFIG [EB-ARGUMENT...]
 eb-staged-rebuild resume --state-root DIR [--lock-timeout SECONDS] [--verify] [--force] RUN_ID
 eb-staged-rebuild verify --state-root DIR [--lock-timeout SECONDS] STAGE
-eb-staged-rebuild rollback --state-root DIR [--lock-timeout SECONDS] (RUN_ID | --latest | --to GEN)
+eb-staged-rebuild rollback --state-root DIR [--lock-timeout SECONDS] [--dry-run] (RUN_ID | --latest | --to GEN)
 eb-staged-rebuild gc --state-root DIR [--grace-hours HOURS] [--dry-run]
                      [--keep N] [--check-in-use]
                      [--usage-log FILE] [--eb-keep-logs EB_KEEP_LOGS]
@@ -244,12 +244,25 @@ One of =RUN_ID=, =--latest= and =--to= is required.
 |------------------+-------------------------------------------------------------------------------------------------------------------|
 | =--state-root=   | The state root that holds the run; the default is =EB_STAGED_REBUILD_STATE_ROOT=, and one of the two is required. |
 | =--lock-timeout= | Seconds to wait for the state root's lock; without it the wait has no limit.                                      |
+| =--dry-run=      | Print the runs the rollback would undo and the trees and module files it would restore, and change nothing.       |
 | =--to=           | Roll back every run published over the run =GEN=, in one pass.                                                    |
 | =--latest=       | Roll back the newest =complete= run.                                                                              |
 
 The replacement stays at the hidden name =software/NAME/.VERSION.RUN_ID= until =gc= removes it.
 A run in any other state is refused, except one that is rolled back already: that prints so and exits 0.
 So is a run whose tree is no longer the one at the stable path, such as one a later run of the same installation replaced, before anything changes: roll back the later run first.
+
+With =--dry-run=, the command prints each run it would undo and each tree and module file it would restore.
+It changes nothing: no swap, no journal write, no ledger record and no lock file.
+The preview holds the existing lock files of the state root.
+A rollback that would be refused is refused with the same message and the same exit status.
+A swap intent that a one-run rollback cannot clear is refused the same way, and the message names the errno that =unlinkat= would return.
+A missing swap intent on a read-only mount is refused with Errno 30, because =unlinkat= checks the mount before it looks the name up.
+A directory that cannot accept a write the rollback would make, such as one of mode 0555, is refused with Errno 13 and exit status 2.
+When a lock file is absent and the state root cannot create it, the preview names Errno 13 and exits 2.
+When that state root can accept the lock file, the preview leaves the lock file missing.
+When a state root is absent and its parent cannot create it, the preview names Errno 13 and exits 2.
+=--dry-run= combines with =RUN_ID=, =--latest= and =--to=.
 
 With =--to=, each installation of =GEN= holds the tree =GEN= published again, and the tree of each run rolled back is at its own hidden name; when no run was published over =GEN=, it prints that =GEN= is already live.
 Any two of =RUN_ID=, =--latest= and =--to= together are refused.

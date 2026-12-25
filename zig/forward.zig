@@ -1995,6 +1995,141 @@ pub fn rollback(c: *admin.Ctx, state_root: []const u8, run_id: []const u8, path:
     return 0;
 }
 
+fn previewRestoreModule(c: *admin.Ctx, j: Py) void {
+    const a = c.a;
+    const m = entryOf(j);
+    const live_module = text(pyfmt.get(m, "live_module"));
+    const rel = text(pyfmt.get(m, "rel"));
+    const k = kindOf(live_module);
+    const new_hash = text(pyfmt.get(m, "new_hash"));
+    const old_hash = text(pyfmt.get(m, "old_hash"));
+    if (pyfmt.truthy(pyfmt.get(m, "existed"))) {
+        const backup = text(pyfmt.get(m, "backup"));
+        if (!std.mem.eql(u8, kindOf(backup), "file")) refuse("no backup to restore for {s}", .{rel});
+        const previous = readAll(c, backup);
+        if (!std.mem.eql(u8, sha256Hex(a, previous), old_hash)) refuse("backup for {s} changed", .{rel});
+        if (std.mem.eql(u8, k, "file")) {
+            const have = sha256Hex(a, readAll(c, live_module));
+            if (!std.mem.eql(u8, have, old_hash) and !std.mem.eql(u8, have, new_hash))
+                refuse("{s} is neither the old nor the new module file", .{live_module});
+            if (!std.mem.eql(u8, have, old_hash)) if (swap.previewCreateAt(a, live_module)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, live_module)});
+        } else refuse("{s} is {s}, not the module file this forward wrote", .{ live_module, k });
+        log("would restore module {s}", .{rel});
+        return;
+    }
+    if (std.mem.eql(u8, k, "missing")) {
+        log("would restore module {s}", .{rel});
+        return;
+    }
+    if (std.mem.eql(u8, k, "file") and std.mem.eql(u8, sha256Hex(a, readAll(c, live_module)), new_hash)) {
+        if (swap.previewUnlinkAt(a, live_module)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, live_module)});
+        log("would remove module {s}", .{rel});
+        return;
+    }
+    refuse("{s} is not the module file this forward created", .{live_module});
+}
+
+fn previewUndo(c: *admin.Ctx, j: Py) void {
+    const a = c.a;
+    const m = entryOf(j);
+    const live = text(pyfmt.get(m, "live_software"));
+    const hidden = text(pyfmt.get(m, "retired"));
+    const tree = text(pyfmt.get(j, "new_target"));
+    const old_kind = text(pyfmt.get(j, "old_kind"));
+    const old_target = text(pyfmt.get(j, "old_target"));
+    const run_id = text(pyfmt.get(j, "run_id"));
+    armPins(j);
+    var why: swap.Why = .{};
+    const pair = swap.previewRecover(a, live, hidden, &why) catch swapFailure(why);
+    const live_now = pair.live;
+    const hidden_now = pair.other;
+    const is_new = linksTo(a, live_now, tree);
+    if (std.mem.eql(u8, old_kind, "directory")) {
+        if (is_new) {
+            if (!std.mem.eql(u8, kindOf(hidden_now), "dir"))
+                refuse("forward {s} cannot be rolled back: the directory it replaced, {s}, is gone", .{ run_id, hidden });
+            _ = swap.previewSwap(a, live, hidden, live_now, hidden_now, allowExchange(j), true, &why) catch swapFailure(why);
+            log("would restore the directory {s}", .{live});
+        } else if (std.mem.eql(u8, kindOf(live_now), "dir") and (std.mem.eql(u8, kindOf(hidden_now), "missing") or linksTo(a, hidden_now, tree))) {
+            log("would restore the directory {s}", .{live});
+        } else if (!std.mem.eql(u8, kindOf(live_now), "dir")) {
+            refuse("{s} is {s}, not the link to {s} that forward {s} made; roll back the later change first", .{ live, kindOf(live_now), tree, run_id });
+        } else {
+            refuse("forward {s} cannot be rolled back: {s} is a directory but not the link to {s}, and the replaced directory is still at {s} ({s})", .{ run_id, live, tree, hidden, kindOf(hidden_now) });
+        }
+        if (linksTo(a, hidden_now, tree)) {
+            if (swap.previewUnlinkNameAt(a, hidden)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, hidden)});
+            log("would remove the link {s}", .{hidden});
+        }
+    } else if (std.mem.eql(u8, old_kind, "link")) {
+        if (is_new) {
+            if (!std.mem.eql(u8, kindOf(hidden_now), "missing") and !std.mem.eql(u8, kindOf(hidden_now), "symlink"))
+                refuse("{s} is {s}, not a link", .{ hidden, kindOf(hidden_now) });
+            if (std.mem.eql(u8, kindOf(hidden_now), "symlink")) {
+                if (swap.previewUnlinkNameAt(a, hidden)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, hidden)});
+            }
+            const resolved = resolveExisting(a, old_target) orelse refuse("cannot resolve the link target {s}", .{old_target});
+            if (!std.mem.eql(u8, resolved, old_target) or !std.mem.eql(u8, kindOf(resolved), "dir"))
+                refuse("refusing to link {s} to {s}: it is not the real directory that was checked", .{ hidden, old_target });
+            if (swap.previewCreateAt(a, hidden)) |e| refuse("cannot create the link {s}: {s}", .{ hidden, main_mod.errnoPath(a, e, hidden) });
+            if (swap.previewRenameAt(a, hidden, live)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, hidden)});
+            log("would restore the link {s} -> {s}", .{ live, old_target });
+        } else if (!linksTo(a, live_now, old_target)) {
+            refuse("{s} is not the link to {s} that forward {s} made; roll back the later change first", .{ live, tree, run_id });
+        } else log("would restore the link {s} -> {s}", .{ live, old_target });
+        if (linksTo(a, hidden_now, tree) or linksTo(a, hidden_now, old_target)) {
+            if (swap.previewUnlinkNameAt(a, hidden)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, hidden)});
+            log("would remove the link {s}", .{hidden});
+        }
+    } else {
+        if (is_new) {
+            if (swap.previewUnlinkNameAt(a, live)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, live)});
+            log("would remove the link {s}", .{live});
+        } else if (!std.mem.eql(u8, kindOf(live_now), "missing")) {
+            refuse("{s} is not the link to {s} that forward {s} made; roll back the later change first", .{ live, tree, run_id });
+        }
+        if (linksTo(a, hidden_now, tree)) {
+            if (swap.previewUnlinkNameAt(a, hidden)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, hidden)});
+            log("would remove the link {s}", .{hidden});
+        }
+    }
+    previewRestoreModule(c, j);
+}
+
+/// rollback --dry-run of a forward journal. The refusals match rollback, and
+/// the stable path, the module file and the journal stay as they are.
+pub fn previewRollback(c: *admin.Ctx, state_root: []const u8, run_id: []const u8, path: []const u8, j: Py) u8 {
+    const a = c.a;
+    const pol = admin.retirePublisher(c, j);
+    if (pol) |p| {
+        var why: []const u8 = "";
+        _ = publish.previewLedger(a, runDir(a, state_root, run_id), p, &why) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+            else => refuse("{s}", .{why}),
+        };
+    }
+    const state_name = text(pyfmt.get(j, "state"));
+    if (std.mem.eql(u8, state_name, "rolled_back")) {
+        log("run {s} is already rolled back", .{run_id});
+        return 0;
+    }
+    if (!std.mem.eql(u8, state_name, "created") and !std.mem.eql(u8, state_name, "publishing") and !std.mem.eql(u8, state_name, "complete"))
+        refuse("run {s} is {s}; only a forward that has started can roll back", .{ run_id, state_name });
+    if (swap.previewCreateAt(a, path)) |e| refuse("{s}", .{main_mod.errnoPath(a, e, path)});
+    if (!std.mem.eql(u8, state_name, "created")) {
+        const was_quiet = quiet;
+        quiet = true;
+        previewUndo(c, j);
+        quiet = was_quiet;
+        log("would undo run {s}", .{run_id});
+        previewUndo(c, j);
+    } else {
+        log("would undo run {s}", .{run_id});
+        log("would restore {s}", .{text(pyfmt.get(entryOf(j), "live_software"))});
+    }
+    return 0;
+}
+
 // ---- status ---------------------------------------------------------------
 
 /// What the stable path was before the forward, as one phrase.
