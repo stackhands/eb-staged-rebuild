@@ -328,3 +328,174 @@ That run violates `MissingLockStaysMissing`.
 That run violates `RestoreRefusalMatches`.
 `formal/ClosedParent-type-broken.cfg` sets `BadErrno` to true.
 That run violates `TypeOK`.
+
+`formal/GoldenCli.lean` covers `labelName` and `settle` in `tests/golden_cli.zig`, `versionShape` in that file, `carries` in `tests/build_version.zig`, and the prepare, bwrap and unshare answers in `tests/golden_double.zig`.
+A label is lowercased, and each run of other characters becomes one hyphen, with hyphens at either end removed.
+The first use of that name is the name itself.
+A later use appends a hyphen and the count, so the second use of `status` is `status-2`.
+`Status, four journals` names `status-four-journals`, and a second use names `status-four-journals-2`.
+`status --json, four journals` names `status-json-four-journals`.
+A comparison that matches the golden file leaves the difference count unchanged.
+A comparison that differs adds one.
+`versionShape` accepts a line that starts with `eb-staged-rebuild`, then three numeric components, a space, an opening parenthesis, and ends with a closing parenthesis.
+`carries` accepts `--version` only when the line starts with `eb-staged-rebuild 0.0.0-check (` and ends with `, 0123abc)`.
+`prepare-fails` and `prepare-later-fails` exit 42.
+`prepare-ok` and `prepare-later-ok` exit 0, and `prepare-ok` adds one to its count.
+`bwrap --version` prints `bubblewrap 0.11.0` and exits 0, and that answer wins when the failure flag is also set.
+A failing bwrap exits 1 with the user-namespace refusal.
+A failing unshare exits 1, and any other unshare is replaced by the real unshare.
+`formal/GoldenCli-broken-label.lean` keeps the slugged name and drops the count suffix.
+Lean rejects `second_label_is_numbered` because `goldenName "status" 2 = "status-2"` is false.
+`formal/GoldenCli-broken-version.lean` accepts a version line that omits the commit.
+Lean rejects `missing_commit_is_refused` because `versionAccepted true false = false` is false.
+`formal/GoldenCli-broken-diff.lean` counts a matching comparison as a difference.
+Lean rejects `a_match_keeps_the_count` because `settled true 2 = 2` is false.
+`formal/GoldenCli-broken-bwrap.lean` lets the failure flag win over `--version`.
+Lean rejects `bwrap_version_wins_over_failure` because that call is answered as a failure.
+`formal/GoldenCli-broken-prepare.lean` makes `prepare-fails` exit 0.
+Lean rejects `prepare_fails_exits_42` because `prepareExit "prepare-fails" = some 42` is false.
+The Temporal Logic of Actions model `formal/GoldenCli.tla` covers the same label count, the same version check, the same difference count, and the `prepare-ok` counter.
+`NameFollowsCount` says the stored name equals the number of times it has been settled.
+`VersionNeedsBoth` says an accepted version line carried both the rewritten version and the commit.
+`MatchKeepsCount` says a run of matching comparisons leaves the difference count at zero, and a run of differing comparisons makes the count equal the number of comparisons.
+`CountAdvances` says the `prepare-ok` count equals the number of times it ran.
+`formal/GoldenCli.cfg` sets `ReuseName`, `IgnoreCommit`, `AlwaysDiff`, `FreezeCount` and `LoseDiff` to false.
+`zig build formal` runs that config.
+`formal/GoldenCli-broken-label.cfg` sets `ReuseName` to true.
+That run violates `NameFollowsCount`.
+`formal/GoldenCli-broken-version.cfg` sets `IgnoreCommit` to true.
+That run violates `VersionNeedsBoth`.
+`formal/GoldenCli-broken-diff.cfg` sets `AlwaysDiff` to true.
+That run violates `MatchKeepsCount`.
+`formal/GoldenCli-broken-count.cfg` sets `FreezeCount` to true.
+That run violates `CountAdvances`.
+`TypeOK` says the label count, the stored name, the difference count, the version flags and the prepare counter stay inside the model.
+`formal/GoldenCli-broken-type.cfg` sets `LoseDiff` to true.
+That run violates `TypeOK`.
+
+`formal/ToolPath.lean` covers `toolSource` in `tests/golden_cli.zig` and the golden-cli step in `build.zig`.
+`toolSource` returns `TOOL_BIN` when that variable is set, including an empty value.
+When `TOOL_BIN` is unset, `toolSource` returns the emitted binary `tool_path`.
+The golden-cli step leaves the install step out, so `zig build golden-cli` leaves `zig-out/bin/eb-staged-rebuild` unchanged.
+`formal/ToolPath-broken-override.lean` ignores `TOOL_BIN` and returns the emitted binary.
+Lean rejects `override_is_the_tool` on that file.
+`formal/ToolPath-broken-unset.lean` sends an unset `TOOL_BIN` to `zig-out/bin/eb-staged-rebuild`.
+Lean rejects `unset_tool_is_the_emitted_binary` because that call returns `zig-out/bin/eb-staged-rebuild`.
+`formal/ToolPath-broken-install.lean` makes the golden-cli step depend on the install step.
+Lean rejects `golden_cli_leaves_the_installed_binary` because that step writes the emitted binary over the installed binary.
+The Temporal Logic of Actions model `formal/ToolPath.tla` covers a set `TOOL_BIN`, an unset `TOOL_BIN`, and the installed binary.
+`OverrideWins` says a set `TOOL_BIN` is the binary the golden command-line tests run.
+`UnsetUsesEmitted` says an unset `TOOL_BIN` runs the emitted binary.
+`InstalledStays` says the installed binary stays the release binary after the golden-cli step.
+`formal/ToolPath.cfg` sets `IgnoreOverride`, `FallbackInstalled`, `InstallOnGolden` and `LoseChosen` to false.
+`zig build formal` runs that config.
+`formal/ToolPath-broken-override.cfg` sets `IgnoreOverride` to true.
+That run violates `OverrideWins`.
+`formal/ToolPath-broken-unset.cfg` sets `FallbackInstalled` to true.
+That run violates `UnsetUsesEmitted`.
+`formal/ToolPath-broken-install.cfg` sets `InstallOnGolden` to true.
+That run violates `InstalledStays`.
+`TypeOK` says the override, the emitted binary, the installed binary, the chosen binary and the run counter stay inside the model.
+`formal/ToolPath-broken-type.cfg` sets `LoseChosen` to true.
+That run violates `TypeOK`.
+
+`formal/CanonicalPath.lean` covers `canonical` and `absolute` in `tests/golden_cli.zig` for `TOOL_BIN`, `GOLDEN_REPO` and `GOLDEN_DOUBLE`.
+When `Io.Dir.realPathFileAbsoluteAlloc` fails, `canonical` returns an arena duplicate of the caller's path.
+`Environ.Map.put` copies the new value and frees the old environment-map value, so a missing absolute path keeps its text after `TOOL_BIN`, `GOLDEN_REPO` or `GOLDEN_DOUBLE` is stored again.
+`formal/CanonicalPath-broken-alias.lean` returns the caller's slice when the path is missing.
+Lean rejects `missing_absolute_tool_bin_keeps_its_path` because that slice is freed when the environment map stores the path again.
+`formal/CanonicalPath-broken-existing.lean` leaves an existing path in the caller's cell.
+Lean rejects `existing_absolute_path_is_arena_owned` because that path stays in the environment cell.
+The Temporal Logic of Actions model `formal/CanonicalPath.tla` covers a missing absolute `TOOL_BIN`, `GOLDEN_REPO` and `GOLDEN_DOUBLE`.
+`MissingPathKeepsText` says a missing absolute path keeps its text after the environment map stores that path again.
+`MissingPathIsArenaOwned` says a missing absolute path is an arena allocation after `canonical`.
+`ExistingPathIsArenaOwned` says an existing absolute path is an arena allocation after `canonical`.
+`formal/CanonicalPath.cfg` sets `CopyMissing` and `CopyFound` to true and `LoseHeld` to false.
+`zig build formal` runs that config.
+`formal/CanonicalPath-broken-alias.cfg` sets `CopyMissing` to false and `CopyFound` to true.
+That run violates `MissingPathKeepsText`.
+`formal/CanonicalPath-broken-owner.cfg` sets `CopyMissing` to false and `CopyFound` to true.
+That run violates `MissingPathIsArenaOwned`.
+`formal/CanonicalPath-broken-existing.cfg` sets `CopyFound` to false and `CopyMissing` to true.
+That run violates `ExistingPathIsArenaOwned`.
+`TypeOK` says the phase, the name, the found flag, the held cell and the stored bytes stay inside the model.
+`formal/CanonicalPath-broken-type.cfg` sets `LoseHeld` to true.
+That run violates `TypeOK`.
+
+`formal/JsonEscape.lean` covers `dumpString` and `appendHex4` in `tests/golden_double.zig` and `jsonString` in `tests/golden_cli.zig`.
+`jsonString` calls `dumpString`.
+`escape` writes the bytes `dumpString` writes for one code point.
+`encodeBytes` walks a byte string the way `dumpString` does.
+A quote, a backslash, a backspace, a form feed, a newline, a carriage return and a tab take their two-byte escapes.
+Other controls below U+0020 and U+007F take `\u00XX`.
+A code point from U+0080 through U+FFFF takes `\uXXXX`.
+A code point above U+FFFF takes a surrogate pair.
+`formal/JsonEscape-broken-tab.lean` copies a tab through.
+Lean rejects `short_controls_use_their_letters` on that file.
+`formal/JsonEscape-broken-delete.lean` copies U+007F through.
+Lean rejects `other_controls_use_hex` on that file.
+`formal/JsonEscape-broken-latin.lean` copies a code point from U+0080 through U+FFFF unchanged.
+Lean rejects `non_ascii_uses_hex` on that file.
+`formal/JsonEscape-broken-pair.lean` writes one `\uXXXX` escape for a code point above U+FFFF.
+Lean rejects `above_ffff_is_a_surrogate_pair` on that file.
+`hex_digits_are_lowercase` says U+000B is `\u000b` and U+001F is `\u001f`.
+`formal/JsonEscape-broken-hex.lean` writes the four digits of a `\u` escape in decimal.
+Lean rejects `hex_digits_are_lowercase` on that file.
+`invalid_bytes_use_hex` says a byte that is not valid UTF-8 takes `\u00XX`.
+That byte is an invalid lead byte, a truncated sequence, or a sequence `utf8Decode` refuses.
+`formal/JsonEscape-broken-byte.lean` copies that byte through.
+Lean rejects `invalid_bytes_use_hex` on that file.
+`bytes_follow_escape` says a valid UTF-8 sequence takes the escape of its code point.
+`formal/JsonEscape-broken-utf8.lean` escapes each byte of a valid UTF-8 sequence on its own.
+Lean rejects `bytes_follow_escape` on that file.
+The Temporal Logic of Actions model `formal/JsonEscape.tla` covers the same escapes of `dumpString` and `jsonString`.
+`ShortEscapes` says a quote, a backslash and the five short controls take their two-byte escapes.
+`OtherControls` says other controls below U+0020 and U+007F take `\u00XX`.
+`NonAscii` says a code point from U+0080 through U+FFFF takes `\uXXXX`.
+`AstralPair` says a code point above U+FFFF takes a surrogate pair.
+`LowerHex` says U+000B is `\u000b` and U+001F is `\u001f`.
+`InvalidBytes` says a byte that is not valid UTF-8 takes `\u00XX`.
+`ByteWalk` says a valid UTF-8 sequence takes the escape of its code point.
+`formal/JsonEscape.cfg` sets `RawTab`, `RawDelete`, `RawLatin`, `OneEscape`, `LoseOut`, `DecimalHex`, `RawByte` and `SplitBytes` to false.
+`zig build formal` runs that config, which finds 114 initial states, 342 generated states and 228 distinct states.
+`formal/JsonEscape-broken-tab.cfg` sets `RawTab` to true.
+That run violates `ShortEscapes`.
+`formal/JsonEscape-broken-delete.cfg` sets `RawDelete` to true.
+That run violates `OtherControls`.
+`formal/JsonEscape-broken-latin.cfg` sets `RawLatin` to true.
+That run violates `NonAscii`.
+`formal/JsonEscape-broken-pair.cfg` sets `OneEscape` to true.
+That run violates `AstralPair`.
+`TypeOK` says the code point, the written bytes, the done flag, the input bytes and the encoded string stay inside the model.
+`formal/JsonEscape-broken-type.cfg` sets `LoseOut` to true.
+That run violates `TypeOK`.
+`formal/JsonEscape-broken-hex.cfg` sets `DecimalHex` to true.
+That run violates `LowerHex`.
+`formal/JsonEscape-broken-byte.cfg` sets `RawByte` to true.
+That run violates `InvalidBytes`.
+`formal/JsonEscape-broken-utf8.cfg` sets `SplitBytes` to true.
+That run violates `ByteWalk`.
+
+`formal/PrepareContext.lean` covers `preparePolicy` in `tests/golden_double.zig` when the double is `prepare-context`.
+Each entry of `prepareContext` is whether `linux.chmod` succeeded and the mode of that staged path before it.
+`stagedMode` is 488, which is mode 0750.
+A failed `linux.chmod` ends `prepareContext` with exit 1 and leaves that staged path and the later ones at their modes.
+A successful `linux.chmod` sets that staged path to 488.
+`failed_chmod_exits_1` says a failed `linux.chmod` after a successful one exits 1.
+`successful_chmod_sets_mode_0750` says a successful `linux.chmod` on a path at mode 0755 leaves it at 488.
+`formal/PrepareContext-broken-failure.lean` returns 0 after a failed `linux.chmod`.
+Lean rejects `failed_chmod_exits_1` because `(prepareContext [(true, 493), (false, 493)]).exit = 1` is false.
+`formal/PrepareContext-broken-mode.lean` keeps the mode a staged path had before a successful `linux.chmod`.
+Lean rejects `successful_chmod_sets_mode_0750` because `(prepareContext [(true, 493)]).modes = [488]` is false.
+The Temporal Logic of Actions model `formal/PrepareContext.tla` covers the same `prepare-context` walk over two staged paths.
+`FailedChmodFails` says a failed `linux.chmod` leaves the exit at 1.
+`SuccessfulChmodSetsMode` says each staged path whose `linux.chmod` succeeded is at 488, and a run with no failed `linux.chmod` exits 0.
+`formal/PrepareContext.cfg` sets `IgnoreFailure`, `KeepMode` and `LoseExit` to false.
+`zig build formal` runs that config, which finds 4 initial states, 14 generated states and 10 distinct states.
+`formal/PrepareContext-broken-failure.cfg` sets `IgnoreFailure` to true.
+That run violates `FailedChmodFails`.
+`formal/PrepareContext-broken-mode.cfg` sets `KeepMode` to true.
+That run violates `SuccessfulChmodSetsMode`.
+`TypeOK` says the outcomes, the index, the exit, the modes, the changed flags, the failed flag and the done flag stay inside the model.
+`formal/PrepareContext-broken-type.cfg` sets `LoseExit` to true.
+That run violates `TypeOK`.

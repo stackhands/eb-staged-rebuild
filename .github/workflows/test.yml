@@ -49,9 +49,9 @@ jobs:
         with:
           version: 0.17.1
           use-cache: true
-      - run: zig fmt --check build.zig build.zig.zon zig
+      - run: zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig
       - name: fuse3 before the zig tests that compile faultfs
-        run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config shellcheck bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config bubblewrap
       - name: user namespaces for the userns backend
         # Ubuntu's AppArmor refuses them to unconfined programs such as unshare.
         run: |
@@ -89,10 +89,9 @@ jobs:
           python -m pip install jsonschema
           EB_STAGED_REBUILD_REQUIRE_TESTS=1 TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python -m unittest discover -s tests -v
       - name: build.zig.zon's version and -Dcommit reach --version
-        run: bash tests/build_version.sh
-      - run: shellcheck -S warning tests/golden_cli.sh tests/build_version.sh
+        run: zig build build-version --summary all
       - name: commands against the golden files
-        run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" bash tests/golden_cli.sh
+        run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" zig build golden-cli --summary all
       - name: a run and a rollback killed at every step, then resumed, against the test artifact
         run: TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python tests/crash_matrix.py
       - name: a run signalled while its build command runs
