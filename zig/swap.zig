@@ -227,6 +227,470 @@ pub fn recoverEntries(a: Allocator, live_in: []const u8, other_in: []const u8, w
     if (!std.mem.eql(u8, kindAt(pin, baseName(hold)), "missing")) return entryFail(a, why, error.NeedsIntervention, "fallback recovery left its hold path behind: {s}", .{hold});
 }
 
+pub const PreviewPair = struct {
+    live: []const u8,
+    other: []const u8,
+};
+
+fn previewHold(a: Allocator, other: []const u8) Error![]const u8 {
+    return a.print("{s}" ++ fallback_hold_suffix, .{other}) catch error.Failed;
+}
+
+/// The refusal of the first rename that takes a pair back from its hold.
+/// `disk` is the name on `fd` that holds the entry the rename calls `from`.
+/// recoverInterrupted moves a plain pair and names only `from`; entryRename names both paths.
+fn previewHoldRename(a: Allocator, fd: sys.fd_t, disk: []const u8, from: []const u8, to: []const u8, plain: bool, why: *Why) Error!void {
+    if (ops.rename != stock_rename) return;
+    const e = renameErrno(fd, baseName(disk), "") orelse return;
+    if (plain) return entryFail(a, why, error.Failed, "{s}", .{main_mod.errnoPath(a, e, from)});
+    return entryFail(a, why, error.Failed, "cannot rename {s} to {s}: [Errno {d}] {s}", .{ from, to, @backingInt(e), sys.errnoText(e) orelse @tagName(e) });
+}
+
+/// previewRecover: the refusals of recoverEntries, without moving a hold.
+pub fn previewRecover(a: Allocator, live_in: []const u8, other_in: []const u8, why: *Why) Error!PreviewPair {
+    const live = common.fsx.absPath(a, live_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{live_in});
+    const other = common.fsx.absPath(a, other_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{other_in});
+    if (!sameParent(live, other)) return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    const parent = std.fs.path.dirname(live) orelse return entryFail(a, why, error.Refused, "cannot pin the parent of {s}", .{live});
+    if (std.mem.eql(u8, kindOf(parent), "missing")) return .{ .live = live, .other = other };
+    const hold = try previewHold(a, other);
+    if (!sameParent(other, hold)) return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    const pin = try pinPair(a, live, other, why);
+    defer sys.close(pin.fd);
+    const hk = kindAt(pin, baseName(hold));
+    if (std.mem.eql(u8, hk, "missing")) return .{ .live = live, .other = other };
+    const lk = kindAt(pin, baseName(live));
+    const ok = kindAt(pin, baseName(other));
+    const plain = (std.mem.eql(u8, lk, "dir") or std.mem.eql(u8, lk, "missing")) and
+        (std.mem.eql(u8, ok, "dir") or std.mem.eql(u8, ok, "missing")) and std.mem.eql(u8, hk, "dir");
+    if (plain) {
+        if (std.mem.eql(u8, lk, "missing") and std.mem.eql(u8, ok, "dir")) {
+            try previewHoldRename(a, pin.fd, hold, hold, live, true, why);
+            return .{ .live = hold, .other = other };
+        }
+        if (std.mem.eql(u8, lk, "dir") and std.mem.eql(u8, ok, "missing")) {
+            try previewHoldRename(a, pin.fd, live, live, other, true, why);
+            return .{ .live = hold, .other = live };
+        }
+        return entryFail(a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, staged={s}, hold={s}", .{ lk, ok, hk });
+    }
+    if (!isEntry(hk)) return entryFail(a, why, error.NeedsIntervention, "fallback recovery path is neither a directory nor a link: {s}", .{hold});
+    if (std.mem.eql(u8, lk, "missing") and isEntry(ok)) {
+        try previewHoldRename(a, pin.fd, hold, hold, live, false, why);
+        return .{ .live = hold, .other = other };
+    }
+    if (isEntry(lk) and std.mem.eql(u8, ok, "missing")) {
+        try previewHoldRename(a, pin.fd, live, live, other, false, why);
+        return .{ .live = hold, .other = live };
+    }
+    return entryFail(a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, other={s}, hold={s}", .{ lk, ok, hk });
+}
+
+const at_eaccess: u32 = 0x200;
+const st_rdonly: i64 = 0x1;
+// The kernel's STATX_ATTR bits. The fields of linux.STATX_ATTR in Zig 0.17.1 sit at other bits.
+const attr_immutable: u64 = 0x10;
+const attr_append: u64 = 0x20;
+const attr_mount_root: u64 = 0x2000;
+
+/// The capget and capset header for this process.
+/// linux.cap_user_header_t declares pid as usize, and the kernel reads an int.
+pub const CapHeader = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
+
+/// Whether this process may remove another user's name from a sticky directory.
+fn hasFowner() bool {
+    const header: CapHeader = .{};
+    var caps: [2]linux.cap_user_data_t = undefined;
+    if (linux.errno(linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&caps))) != .SUCCESS) return linux.geteuid() == 0;
+    return caps[0].effective & (1 << linux.CAP.FOWNER) != 0;
+}
+
+fn parentAccess(fd: sys.fd_t) linux.E {
+    const mode = linux.W_OK | linux.X_OK;
+    const e = linux.errno(linux.faccessat(fd, ".", mode, at_eaccess));
+    // Linux before 5.8 has no faccessat2, and a seccomp filter may answer it with EPERM.
+    if (e != .NOSYS and e != .PERM) return e;
+    return linux.errno(linux.faccessat(fd, ".", mode, 0));
+}
+
+/// The errno unlinkat would give for an existing name, checked in the kernel's order.
+fn unlinkErrno(fd: sys.fd_t, name: []const u8) ?linux.E {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return .NAMETOOLONG;
+    const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+    var child: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(fd, z.ptr, linux.AT.NO_AUTOMOUNT | linux.AT.SYMLINK_NOFOLLOW, mask, &child))) {
+        .SUCCESS => {},
+        .NOENT => return null,
+        else => |e| return e,
+    }
+    var parent: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &parent))) {
+        .SUCCESS => {},
+        else => |e| return e,
+    }
+    if (common.fsx.fstatfs(fd)) |fs| {
+        if (fs.flags & st_rdonly != 0) return .ROFS;
+    } else |_| {}
+    switch (parentAccess(fd)) {
+        .SUCCESS => {},
+        else => |e| return e,
+    }
+    const parent_attributes: u64 = @as(u64, @bitCast(parent.attributes)) & @as(u64, @bitCast(parent.attributes_mask));
+    if (parent_attributes & (attr_immutable | attr_append) != 0) return .PERM;
+    const me = linux.geteuid();
+    if (parent.mode & linux.S.ISVTX != 0 and me != parent.uid and me != child.uid and !hasFowner()) return .PERM;
+    const attributes: u64 = @as(u64, @bitCast(child.attributes)) & @as(u64, @bitCast(child.attributes_mask));
+    if (attributes & (attr_immutable | attr_append) != 0) return .PERM;
+    if (child.mode & linux.S.IFMT == linux.S.IFDIR) return .ISDIR;
+    if (attributes & attr_mount_root != 0) return .BUSY;
+    return null;
+}
+
+fn parentStat(fd: sys.fd_t, out: *linux.Statx) linux.E {
+    const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+    const empty: u32 = linux.AT.EMPTY_PATH;
+    return linux.errno(linux.statx(fd, "", empty, mask, out));
+}
+
+/// The errno openat(O_CREAT) would give for a new name in the directory `fd`.
+fn createErrno(fd: sys.fd_t) ?linux.E {
+    var parent: linux.Statx = undefined;
+    switch (parentStat(fd, &parent)) {
+        .SUCCESS => {},
+        else => |e| return e,
+    }
+    if (common.fsx.fstatfs(fd)) |fs| {
+        if (fs.flags & st_rdonly != 0) return .ROFS;
+    } else |_| {}
+    const parent_attributes: u64 = @as(u64, @bitCast(parent.attributes)) & @as(u64, @bitCast(parent.attributes_mask));
+    if (parent_attributes & attr_immutable != 0) return .PERM;
+    switch (parentAccess(fd)) {
+        .SUCCESS => return null,
+        else => |e| return e,
+    }
+}
+
+fn childErrno(fd: sys.fd_t, parent: linux.Statx, name: []const u8) ?linux.E {
+    if (name.len == 0) return null;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return .NAMETOOLONG;
+    const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+    var child: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(fd, z.ptr, linux.AT.NO_AUTOMOUNT | linux.AT.SYMLINK_NOFOLLOW, mask, &child))) {
+        .SUCCESS => {},
+        .NOENT => return null,
+        else => |e| return e,
+    }
+    const me = linux.geteuid();
+    if (parent.mode & linux.S.ISVTX != 0 and me != parent.uid and me != child.uid and !hasFowner()) return .PERM;
+    const attributes: u64 = @as(u64, @bitCast(child.attributes)) & @as(u64, @bitCast(child.attributes_mask));
+    if (attributes & (attr_immutable | attr_append) != 0) return .PERM;
+    if (attributes & attr_mount_root != 0) return .BUSY;
+    return null;
+}
+
+/// The errno renameat would give for moving `from` onto `to` in the directory `fd`.
+fn renameErrno(fd: sys.fd_t, from: []const u8, to: []const u8) ?linux.E {
+    if (createErrno(fd)) |e| return e;
+    var parent: linux.Statx = undefined;
+    switch (parentStat(fd, &parent)) {
+        .SUCCESS => {},
+        else => |e| return e,
+    }
+    const parent_attributes: u64 = @as(u64, @bitCast(parent.attributes)) & @as(u64, @bitCast(parent.attributes_mask));
+    if (parent_attributes & attr_append != 0) return .PERM;
+    if (childErrno(fd, parent, from)) |e| return e;
+    if (childErrno(fd, parent, to)) |e| return e;
+    return null;
+}
+
+fn pinOf(a: Allocator, path_in: []const u8) ?impl.PinnedParent {
+    const path = common.fsx.absPath(a, path_in) catch return null;
+    ensurePinOps();
+    return pinnedParentWrapper(path) catch null;
+}
+
+/// The errno creating a new sibling of `path` would give, or null when the parent accepts it.
+pub fn previewCreateAt(a: Allocator, path: []const u8) ?linux.E {
+    const pin = pinOf(a, path) orelse return null;
+    defer sys.close(pin.fd);
+    return createErrno(pin.fd);
+}
+
+/// The errno unlinkat would give for `path`, or null when it would remove that name or the name is missing.
+pub fn previewUnlinkAt(a: Allocator, path: []const u8) ?linux.E {
+    const pin = pinOf(a, path) orelse return null;
+    defer sys.close(pin.fd);
+    return unlinkErrno(pin.fd, pin.name);
+}
+
+/// The errno renameat would give for moving `from` to `to`, or null when both parents accept it.
+pub fn previewRenameAt(a: Allocator, from: []const u8, to: []const u8) ?linux.E {
+    const src = pinOf(a, from) orelse return null;
+    defer sys.close(src.fd);
+    const dst = pinOf(a, to) orelse return null;
+    defer sys.close(dst.fd);
+    if (renameErrno(src.fd, src.name, src.name)) |e| return e;
+    if (renameErrno(dst.fd, dst.name, dst.name)) |e| return e;
+    return null;
+}
+
+/// The errno unlinkat would give for a non-directory at `path`.
+pub fn previewUnlinkNameAt(a: Allocator, path: []const u8) ?linux.E {
+    const e = previewUnlinkAt(a, path) orelse return null;
+    return if (e == .ISDIR) null else e;
+}
+
+fn previewStoreIntent(a: Allocator, fd: sys.fd_t, other: []const u8, why: *Why) Error!void {
+    if (createErrno(fd)) |e| {
+        const name = a.print("{s}.swap-intent", .{baseName(other)}) catch return error.Failed;
+        return entryFail(a, why, error.Failed, "cannot create {s}: {s}", .{ name, main_mod.errnoPath(a, e, name) });
+    }
+}
+
+/// The errno unlinkat would give for the swap intent beside staged_in.
+/// The name stays where it is.
+pub fn previewUnlinkIntent(a: Allocator, staged_in: []const u8, why: *Why) Error!void {
+    const staged = common.fsx.absPath(a, staged_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{staged_in});
+    const path = a.print("{s}.swap-intent", .{staged}) catch return error.Failed;
+    ensurePinOps();
+    const pin = pinnedParentWrapper(path) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return entryFail(a, why, error.NeedsIntervention, "cannot pin swap intent {s}: {s}", .{ path, main_mod.osError(a, err, path) }),
+    };
+    defer sys.close(pin.fd);
+    // unlinkat checks whether the mount is writable before it looks the name up.
+    // A missing name on a read-only mount is still EROFS.
+    const read_only = if (common.fsx.fstatfs(pin.fd)) |fs| fs.flags & st_rdonly != 0 else |_| false;
+    const errno = if (read_only) linux.E.ROFS else unlinkErrno(pin.fd, pin.name);
+    if (errno) |e|
+        return entryFail(a, why, error.NeedsIntervention, "cannot clear swap intent {s}: {s}", .{ path, main_mod.errnoPath(a, e, path) });
+}
+
+/// The disk a preview of a chain of recoveries sees.
+/// Each name maps to the disk path that holds its simulated entry.
+/// An empty disk path means the simulated name is missing.
+pub const PreviewDisk = struct {
+    a: Allocator,
+    at: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    pub fn occupant(self: *const PreviewDisk, name: []const u8) []const u8 {
+        return self.at.get(name) orelse name;
+    }
+
+    fn place(self: *PreviewDisk, name: []const u8, disk: []const u8, why: *Why) Error!void {
+        self.at.put(self.a, name, disk) catch return entryFail(self.a, why, error.Failed, "out of memory", .{});
+    }
+
+    fn seen(pin: impl.PinnedParent, path: []const u8) []const u8 {
+        if (path.len == 0) return "missing";
+        return kindAt(pin, baseName(path));
+    }
+
+    /// recover: previewRecover of one pair, read through the
+    /// entries earlier recoveries of this preview left.
+    pub fn recover(self: *PreviewDisk, live_in: []const u8, other_in: []const u8, why: *Why) Error!void {
+        const live = common.fsx.absPath(self.a, live_in) catch return entryFail(self.a, why, error.Failed, "cannot resolve {s}", .{live_in});
+        const other = common.fsx.absPath(self.a, other_in) catch return entryFail(self.a, why, error.Failed, "cannot resolve {s}", .{other_in});
+        if (!sameParent(live, other)) return entryFail(self.a, why, error.Refused, "the live and staged entries must be siblings", .{});
+        const parent = std.fs.path.dirname(live) orelse return entryFail(self.a, why, error.Refused, "cannot pin the parent of {s}", .{live});
+        if (std.mem.eql(u8, kindOf(parent), "missing")) return;
+        const hold = try previewHold(self.a, other);
+        if (!sameParent(other, hold)) return entryFail(self.a, why, error.Refused, "the live and staged entries must be siblings", .{});
+        const pin = try pinPair(self.a, live, other, why);
+        defer sys.close(pin.fd);
+        const live_now = self.occupant(live);
+        const other_now = self.occupant(other);
+        const hold_now = self.occupant(hold);
+        const hk = seen(pin, hold_now);
+        if (std.mem.eql(u8, hk, "missing")) return;
+        const lk = seen(pin, live_now);
+        const ok = seen(pin, other_now);
+        const plain = (std.mem.eql(u8, lk, "dir") or std.mem.eql(u8, lk, "missing")) and
+            (std.mem.eql(u8, ok, "dir") or std.mem.eql(u8, ok, "missing")) and std.mem.eql(u8, hk, "dir");
+        if (plain) {
+            if (std.mem.eql(u8, lk, "missing") and std.mem.eql(u8, ok, "dir")) {
+                try previewHoldRename(self.a, pin.fd, hold_now, hold, live, true, why);
+                try self.place(live, hold_now, why);
+                try self.place(hold, "", why);
+                return;
+            }
+            if (std.mem.eql(u8, lk, "dir") and std.mem.eql(u8, ok, "missing")) {
+                try previewHoldRename(self.a, pin.fd, live_now, live, other, true, why);
+                try self.place(other, live_now, why);
+                try self.place(live, hold_now, why);
+                try self.place(hold, "", why);
+                return;
+            }
+            return entryFail(self.a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, staged={s}, hold={s}", .{ lk, ok, hk });
+        }
+        if (!isEntry(hk)) return entryFail(self.a, why, error.NeedsIntervention, "fallback recovery path is neither a directory nor a link: {s}", .{hold});
+        if (std.mem.eql(u8, lk, "missing") and isEntry(ok)) {
+            try previewHoldRename(self.a, pin.fd, hold_now, hold, live, false, why);
+            try self.place(live, hold_now, why);
+            try self.place(hold, "", why);
+            return;
+        }
+        if (isEntry(lk) and std.mem.eql(u8, ok, "missing")) {
+            try previewHoldRename(self.a, pin.fd, live_now, live, other, false, why);
+            try self.place(other, live_now, why);
+            try self.place(live, hold_now, why);
+            try self.place(hold, "", why);
+            return;
+        }
+        return entryFail(self.a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, other={s}, hold={s}", .{ lk, ok, hk });
+    }
+
+    /// The disk path that holds the simulated entry named `name`.
+    pub fn readAt(self: *const PreviewDisk, name_in: []const u8) []const u8 {
+        const name = common.fsx.absPath(self.a, name_in) catch return name_in;
+        const disk = self.occupant(name);
+        return if (disk.len == 0) name else disk;
+    }
+
+    pub fn missing(self: *const PreviewDisk, name_in: []const u8) bool {
+        const name = common.fsx.absPath(self.a, name_in) catch return false;
+        return self.occupant(name).len == 0;
+    }
+
+    /// A copy of this disk, so a later simulated exchange leaves the recovered disk as it is.
+    pub fn copy(self: *const PreviewDisk) Error!PreviewDisk {
+        var dup: PreviewDisk = .{ .a = self.a };
+        var it = self.at.iterator();
+        while (it.next()) |entry| {
+            dup.at.put(self.a, entry.key_ptr.*, entry.value_ptr.*) catch return error.Failed;
+        }
+        return dup;
+    }
+
+    /// previewSwapPair: the refusals of swapEntries for one pair, read through
+    /// the entries this disk holds after earlier recoveries and simulated exchanges.
+    /// The swap intent is the sibling `<other>.swap-intent` of the staged name.
+    /// The recovered entries are read from the disk paths that hold them.
+    /// After a preview that would exchange, this disk holds the exchanged entries.
+    pub fn previewSwapPair(self: *PreviewDisk, live_in: []const u8, other_in: []const u8, allow_exchange: bool, allow_fallback: bool, why: *Why) Error!void {
+        const live = common.fsx.absPath(self.a, live_in) catch return entryFail(self.a, why, error.Failed, "cannot resolve {s}", .{live_in});
+        const other = common.fsx.absPath(self.a, other_in) catch return entryFail(self.a, why, error.Failed, "cannot resolve {s}", .{other_in});
+        const live_now = self.occupant(live);
+        const other_now = self.occupant(other);
+        // swapDirectories reads the intent before it looks at the hold, and
+        // recoverInterrupted refuses a hold beside two directories.
+        if (sameParent(live, other) and bothDirs(live_now, other_now)) {
+            const hold = try previewHold(self.a, other);
+            const hold_now = self.occupant(hold);
+            const hk = if (hold_now.len == 0) "missing" else kindOf(hold_now);
+            if (std.mem.eql(u8, hk, "error")) return entryFail(self.a, why, error.NeedsIntervention, "cannot inspect fallback hold {s}", .{hold});
+            _ = try previewIntent(self.a, other, why);
+            if (std.mem.eql(u8, hk, "dir")) return entryFail(self.a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live=dir, staged=dir, hold=dir", .{});
+        }
+        if (try previewSwap(self.a, live, other, live_now, other_now, allow_exchange, allow_fallback, why)) return;
+        try self.place(live, other_now, why);
+        try self.place(other, live_now, why);
+    }
+
+    /// previewClearIntent: the refusal of clearIntent for a pair that rollbackTo
+    /// already counts as done.
+    pub fn previewClearIntent(self: *const PreviewDisk, staged_in: []const u8, why: *Why) Error!void {
+        return previewUnlinkIntent(self.a, staged_in, why);
+    }
+};
+
+const IntentId = struct { dev: u64, ino: u64 };
+
+fn parseIntentId(line: []const u8) ?IntentId {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    const dev = std.fmt.parseInt(u64, line[0..colon], 10) catch return null;
+    const ino = std.fmt.parseInt(u64, line[colon + 1 ..], 10) catch return null;
+    return .{ .dev = dev, .ino = ino };
+}
+
+fn previewIntent(a: Allocator, staged: []const u8, why: *Why) Error!?[2]IntentId {
+    const path = a.print("{s}.swap-intent", .{staged}) catch return error.Failed;
+    const fd = sys.openat(common.fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return entryFail(a, why, error.NeedsIntervention, "cannot read swap intent {s}: {s}", .{ path, main_mod.osError(a, err, path) }),
+    };
+    defer sys.close(fd);
+    const st = common.fsx.fstat(fd) catch |err| return entryFail(a, why, error.NeedsIntervention, "cannot stat swap intent {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+    if (st.isLink() or !st.isReg()) return entryFail(a, why, error.NeedsIntervention, "swap intent is not a regular file: {s}", .{path});
+    const text = common.fsx.readAll(a, fd, 256) catch |err| return entryFail(a, why, error.NeedsIntervention, "cannot read swap intent {s}: {s}", .{ path, main_mod.osError(a, err, path) });
+    const trimmed = std.mem.trim(u8, text, " \r\n");
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    const method_text = std.mem.trim(u8, lines.next() orelse "", " \r");
+    const live_text = std.mem.trim(u8, lines.next() orelse "", " \r");
+    const staged_text = std.mem.trim(u8, lines.next() orelse "", " \r");
+    if (!std.mem.eql(u8, method_text, "exchange") and !std.mem.eql(u8, method_text, "fallback"))
+        return entryFail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
+    const live_id = parseIntentId(live_text) orelse return entryFail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
+    const staged_id = parseIntentId(staged_text) orelse return entryFail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
+    return .{ live_id, staged_id };
+}
+
+fn previewId(path: []const u8) ?IntentId {
+    const st = common.fsx.statAt(common.fsx.cwd, path, false) catch return null;
+    if (!st.isDir()) return null;
+    return .{ .dev = st.dev, .ino = st.ino };
+}
+
+fn sameId(x: IntentId, y: IntentId) bool {
+    return x.dev == y.dev and x.ino == y.ino;
+}
+
+/// previewSwap: the refusals of swapEntries for a pair, without exchanging it.
+/// live_now and other_now are the paths that hold the recovered entries.
+/// True when the swap intent says the exchange has already landed.
+pub fn previewSwap(a: Allocator, live_in: []const u8, other_in: []const u8, live_now: []const u8, other_now: []const u8, allow_exchange: bool, allow_fallback: bool, why: *Why) Error!bool {
+    const live = common.fsx.absPath(a, live_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{live_in});
+    const other = common.fsx.absPath(a, other_in) catch return entryFail(a, why, error.Failed, "cannot resolve {s}", .{other_in});
+    if (!sameParent(live, other)) {
+        if (bothDirs(live_now, other_now)) return entryFail(a, why, error.Refused, "the live and staged directories must be siblings", .{});
+        return entryFail(a, why, error.Refused, "the live and staged entries must be siblings", .{});
+    }
+    const pin = try pinPair(a, live, other, why);
+    defer sys.close(pin.fd);
+    const lk = kindOf(live_now);
+    const ok = kindOf(other_now);
+    if (std.mem.eql(u8, lk, "dir") and std.mem.eql(u8, ok, "dir")) {
+        const intent = try previewIntent(a, other, why);
+        if (intent) |ids| {
+            const live_id = previewId(live_now) orelse return entryFail(a, why, error.NeedsIntervention, "cannot stat {s}", .{live_now});
+            const other_id = previewId(other_now) orelse return entryFail(a, why, error.NeedsIntervention, "cannot stat {s}", .{other_now});
+            if (sameId(live_id, ids[1]) and sameId(other_id, ids[0])) {
+                try previewUnlinkIntent(a, other, why);
+                return true;
+            }
+            if (!(sameId(live_id, ids[0]) and sameId(other_id, ids[1])))
+                return entryFail(a, why, error.NeedsIntervention, "swap intent does not match live and staged trees for {s}", .{live});
+        }
+        if (!allow_exchange and !allow_fallback) return entryFail(a, why, error.Failed, "RENAME_EXCHANGE is required", .{});
+        if (intent == null or !allow_exchange) try previewStoreIntent(a, pin.fd, other, why);
+        const renamed = if (allow_exchange and ops.exchange != stock_exchange) null else if (!allow_exchange and ops.rename != stock_rename) null else renameErrno(pin.fd, baseName(live_now), baseName(other_now));
+        if (renamed) |e| {
+            if (allow_exchange) {
+                if (e == .NOSPC or e == .ROFS or e == .DQUOT) {
+                    const described = main_mod.errnoPath(a, e, live);
+                    const close = std.mem.indexOf(u8, described, "] ") orelse return entryFail(a, why, error.Failed, "{s}", .{entryText(a, e)});
+                    return entryFail(a, why, error.Failed, "{s}] renameat2(RENAME_EXCHANGE): {s}", .{ described[0..close], described[close + 2 ..] });
+                }
+                return entryFail(a, why, error.Failed, "{s}", .{entryText(a, e)});
+            }
+            return entryFail(a, why, error.Failed, "{s}", .{main_mod.errnoPath(a, e, live)});
+        }
+        return false;
+    }
+    if (!isEntry(lk)) return entryFail(a, why, error.Refused, "live swap path is {s}, not a real directory or a symbolic link: {s}", .{ lk, live });
+    if (!isEntry(ok)) return entryFail(a, why, error.Refused, "staged swap path is {s}, not a real directory or a symbolic link: {s}", .{ ok, other });
+    if (!allow_exchange and !allow_fallback) return entryFail(a, why, error.Failed, "RENAME_EXCHANGE is required", .{});
+    const renamed = if (allow_exchange and ops.exchange != stock_exchange) null else if (!allow_exchange and ops.rename != stock_rename) null else renameErrno(pin.fd, baseName(live_now), baseName(other_now));
+    if (renamed) |e| {
+        if (allow_exchange) return entryFail(a, why, error.Failed, "{s}", .{entryText(a, e)});
+        const hold = try previewHold(a, other);
+        return entryFail(a, why, error.Failed, "cannot rename {s} to {s}: [Errno {d}] {s}", .{ live, hold, @backingInt(e), sys.errnoText(e) orelse @tagName(e) });
+    }
+    return false;
+}
+
 /// Exchange two sibling entries `live_in` and `other_in`, each a real
 /// directory or a symbolic link; afterwards `other_in` holds what `live_in`
 /// held. Two real directories go through `swapDirectories`.
@@ -747,4 +1211,91 @@ test "a flush after a landed fallback rename stops for intervention" {
     var why: Why = .{};
     try testing.expectError(error.NeedsIntervention, swapDirectories(a, p.live, p.staged, false, true, .{}, "swap", &why));
     try expectSwapped(a, p);
+}
+
+test "a preview disk recovers a chain of fallback holds without moving them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base = try a.print("/tmp/esr-swap-preview-disk-{d}", .{linux.getpid()});
+    common.fsx.deleteTree(a, common.fsx.cwd, base) catch {};
+    defer common.fsx.deleteTree(a, common.fsx.cwd, base) catch {};
+    const older = try a.print("{s}/.live.r1", .{base});
+    const middle = try a.print("{s}/.live.r2", .{base});
+    const newer = try a.print("{s}/.live.r3", .{base});
+    const live = try a.print("{s}/live", .{base});
+    try atomic.makedirs(older);
+    try atomic.makedirs(middle);
+    try atomic.makedirs(newer);
+    try atomic.makedirs(live);
+    var atomic_why: atomic.Why = .{};
+    try atomic.atomicWrite(a, try a.print("{s}/PAYLOAD", .{older}), "r1\n", .{}, &atomic_why);
+    try atomic.atomicWrite(a, try a.print("{s}/PAYLOAD", .{middle}), "r2\n", .{}, &atomic_why);
+    try atomic.atomicWrite(a, try a.print("{s}/PAYLOAD", .{newer}), "r3\n", .{}, &atomic_why);
+    try atomic.atomicWrite(a, try a.print("{s}/PAYLOAD", .{live}), "live\n", .{}, &atomic_why);
+    const older_hold = try a.print("{s}" ++ fallback_hold_suffix, .{older});
+    const middle_hold = try a.print("{s}" ++ fallback_hold_suffix, .{middle});
+    const newer_hold = try a.print("{s}" ++ fallback_hold_suffix, .{newer});
+    try realRename(middle, older_hold);
+    try realRename(newer, middle_hold);
+    try realRename(live, newer_hold);
+
+    var disk: PreviewDisk = .{ .a = a };
+    var why: Why = .{};
+    try disk.recover(middle, older, &why);
+    try disk.recover(newer, middle, &why);
+    try disk.recover(live, newer, &why);
+    try testing.expectEqualStrings("r1\n", try payload(a, disk.readAt(older)));
+    try testing.expectEqualStrings("r2\n", try payload(a, disk.readAt(middle)));
+    try testing.expectEqualStrings("r3\n", try payload(a, disk.readAt(newer)));
+    try testing.expectEqualStrings("live\n", try payload(a, disk.readAt(live)));
+    try testing.expect(!disk.missing(live));
+    try testing.expect(disk.missing(newer_hold));
+    try testing.expectEqualStrings("missing", kindOf(live));
+    try testing.expectEqualStrings("dir", kindOf(newer_hold));
+
+    try recoverEntries(a, middle, older, &why);
+    try recoverEntries(a, newer, middle, &why);
+    try recoverEntries(a, live, newer, &why);
+    try testing.expectEqualStrings("r1\n", try payload(a, older));
+    try testing.expectEqualStrings("r2\n", try payload(a, middle));
+    try testing.expectEqualStrings("r3\n", try payload(a, newer));
+    try testing.expectEqualStrings("live\n", try payload(a, live));
+}
+
+test "a preview refuses a hold in a parent of mode 0555 as the recovery does" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]bool{ true, false }) |plain| for ([_]bool{ true, false }) |live_missing| {
+        const base = try a.print("/tmp/esr-swap-closed-hold-{d}-{}-{}", .{ linux.getpid(), plain, live_missing });
+        const live = try a.print("{s}/live", .{base});
+        const other = try a.print("{s}/.live.r1", .{base});
+        const hold = try a.print("{s}" ++ fallback_hold_suffix, .{other});
+        const kept = if (live_missing) other else live;
+        var zb: [sys.path_max:0]u8 = undefined;
+        try atomic.makedirs(kept);
+        defer {
+            _ = linux.fchmodat(common.fsx.cwd, (sys.z(&zb, base) catch unreachable).ptr, 0o755);
+            common.fsx.deleteTree(a, common.fsx.cwd, base) catch {};
+        }
+        if (plain) try atomic.makedirs(hold) else {
+            const made = linux.symlinkat("/", common.fsx.cwd, (try sys.z(&zb, hold)).ptr);
+            try testing.expectEqual(linux.E.SUCCESS, linux.errno(made));
+        }
+        _ = linux.fchmodat(common.fsx.cwd, (try sys.z(&zb, base)).ptr, 0o555);
+
+        var real: Why = .{};
+        var one: Why = .{};
+        var chain: Why = .{};
+        var disk: PreviewDisk = .{ .a = a };
+        try testing.expectError(error.Failed, recoverEntries(a, live, other, &real));
+        try testing.expectError(error.Failed, previewRecover(a, live, other, &one));
+        try testing.expectError(error.Failed, disk.recover(live, other, &chain));
+        try testing.expect(std.mem.indexOf(u8, real.msg, "[Errno 13] Permission denied") != null);
+        try testing.expectEqualStrings(real.msg, one.msg);
+        try testing.expectEqualStrings(real.msg, chain.msg);
+        try testing.expect(!disk.missing(hold));
+    };
 }

@@ -881,7 +881,7 @@ const retire_help = retire_usage ++
 ;
 const rollback_usage =
     \\usage: eb-staged-rebuild rollback [-h] --state-root STATE_ROOT
-    \\                                  [--lock-timeout LOCK_TIMEOUT]
+    \\                                  [--lock-timeout LOCK_TIMEOUT] [--dry-run]
     \\                                  (run_id | --latest | --to GEN)
     \\
 ;
@@ -894,6 +894,7 @@ const rollback_help = rollback_usage ++
     \\  -h, --help            show this help message and exit
     \\  --state-root STATE_ROOT
     \\  --lock-timeout LOCK_TIMEOUT
+    \\  --dry-run             print what would be undone and restored, and change nothing
     \\  --to GEN              roll back every run published over run GEN
     \\  --latest              roll back the newest complete run
     \\
@@ -1073,7 +1074,7 @@ fn cmdRollback(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     if (need.items.len > 0) requiredError(sr.usage, prog ++ " rollback", need.items, a);
     const timeout: ?f64 = if (sub.value("lock-timeout")) |v| parseLockTimeout(v) catch unreachable else null;
     var ctx = adminCtx(a, env);
-    return admin.rollback(&ctx, stateRootOf(sub, sr), run_id, to, latest, timeout);
+    return admin.rollback(&ctx, stateRootOf(sub, sr), run_id, to, latest, timeout, sub.seen("dry-run"));
 }
 
 fn cmdGc(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
@@ -1402,6 +1403,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
     const rollback_opts = [_]argparse.OptionSpec{
         .{ .name = "state-root", .kind = .value, .has_default = true },
         lock_opt,
+        .{ .name = "dry-run", .kind = .flag },
         .{ .name = "to", .kind = .value },
         .{ .name = "latest", .kind = .flag },
     };
@@ -1672,7 +1674,7 @@ test "with a default, --state-root is in brackets and the usage wraps as argpars
     , StateRoot.bracketed(verify_usage));
     try expect(
         \\usage: eb-staged-rebuild rollback [-h] [--state-root STATE_ROOT]
-        \\                                  [--lock-timeout LOCK_TIMEOUT]
+        \\                                  [--lock-timeout LOCK_TIMEOUT] [--dry-run]
         \\                                  (run_id | --latest | --to GEN)
         \\
     , StateRoot.bracketed(rollback_usage));

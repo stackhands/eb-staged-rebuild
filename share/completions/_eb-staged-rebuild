@@ -125,6 +125,7 @@ _shtab_eb_staged_rebuild_rollback_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "--state-root[]:state_root:"
   "--lock-timeout[]:lock_timeout:"
+  "--dry-run[print what would be undone and restored, and change nothing]"
   "--to[roll back every run published over run GEN]:to:"
   "--latest[roll back the newest complete run]:latest:"
   ":the run to roll back, unless --latest or --to is given:"

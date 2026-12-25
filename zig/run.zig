@@ -38,6 +38,13 @@
 //! for intervention.
 //! rollbackTo undoes every run published over an earlier one in one pass,
 //! and newestComplete names the run that rollback --latest undoes.
+//! rollback --dry-run prints the runs a rollback would undo and the trees
+//! and module files it would restore, and does not swap, write a journal,
+//! write a ledger record, or create a lock file.
+//! A parent of mode 0555 that cannot accept the write a rollback would make
+//! is refused with the message and exit status of that rollback.
+//! A missing lock file the state root cannot create is refused with Errno 13.
+//! A missing lock file the state root can create stays missing.
 const std = @import("std");
 const oom = @import("oom.zig").oom;
 const linux = std.os.linux;
@@ -3855,6 +3862,31 @@ fn runId(runs: []const Run, l: Link) []const u8 {
     return s(pyfmt.get(runs[l.run].journal, "run_id"));
 }
 
+/// generationRetired: the retired path `gen` recorded for `live`, when that path is a sibling of `oldest` and its fallback hold is present.
+fn generationRetired(r: *R, gen: []const u8, live: []const u8, oldest: []const u8) ?[]const u8 {
+    const a = r.a;
+    const loaded = admin.loadRunJournal(a, r.spec.state_root, gen);
+    const modules = pyfmt.get(loaded.journal, "modules_plan") orelse return null;
+    if (modules != .list) return null;
+    const want = admin.abspath(a, live);
+    const first = admin.abspath(a, oldest);
+    for (modules.list) |m| {
+        if (!std.mem.eql(u8, admin.abspath(a, s(pyfmt.get(m, "live_software"))), want)) continue;
+        const retired = s(pyfmt.get(m, "retired"));
+        if (retired.len == 0) return null;
+        const kept = admin.abspath(a, retired);
+        if (std.mem.eql(u8, kept, first)) return null;
+        const kept_parent = std.fs.path.dirname(kept) orelse return null;
+        const first_parent = std.fs.path.dirname(first) orelse return null;
+        if (!std.mem.eql(u8, kept_parent, first_parent)) return null;
+        const hold = a.print("{s}" ++ swap.fallback_hold_suffix, .{kept}) catch return null;
+        const held = kind(hold);
+        if (std.mem.eql(u8, held, "missing")) return null;
+        return retired;
+    }
+    return null;
+}
+
 /// _rotation_stage: how many runs of `chain` already hold their own tree at
 /// their retired path, read from the run markers.
 fn rotationStage(r: *R, gen: []const u8, live: []const u8, chain: []const Link, runs: []const Run, ours: bool) E!usize {
@@ -3864,6 +3896,18 @@ fn rotationStage(r: *R, gen: []const u8, live: []const u8, chain: []const Link, 
     // Recovery reads the chain's newest journal. selectOwners does not
     // change that. A flush that lands is saved on every run that owns the pair.
     if (n != 0) select(r, &runs[chain[n - 1].run]);
+    // Recover the target generation's retired path before the newer pairs, so a hold there is not read as two missing names.
+    if (n != 0) {
+        const first = s(pyfmt.get(planItem(runs, chain[0]), "retired"));
+        if (generationRetired(r, gen, live, first)) |kept| {
+            const owners = selectOwners(r, runs, first, kept);
+            select(r, &runs[chain[n - 1].run]);
+            recoverPair(r, first, kept) catch |err| {
+                if (err == error.NeedsIntervention) try saveOwnerStop(r, runs, owners);
+                return err;
+            };
+        }
+    }
     while (i + 1 < n) : (i += 1) {
         const newer = s(pyfmt.get(planItem(runs, chain[i + 1]), "retired"));
         const older = s(pyfmt.get(planItem(runs, chain[i]), "retired"));
@@ -4114,6 +4158,1176 @@ pub fn rollbackTo(r: *R, gen: []const u8) E!Result {
     const m = try a.print("rolled back to {s}: runs {s} rolled back; replacements kept at their retired paths", .{ gen, std.mem.join(a, ", ", undone.items) catch oom() });
     log("{s}", .{m});
     return .{ .code = 0, .message = m };
+}
+
+fn say(a: Allocator, lines: []const []const u8) E!Result {
+    const message = std.mem.join(a, "\n", lines) catch return error.OutOfMemory;
+    for (lines) |line| log("{s}", .{line});
+    return .{ .code = 0, .message = message };
+}
+
+/// previewPending: the outbox of a run, read without delivering it.
+/// Undelivered events are read as delivered, so the preview applies the
+/// outbox's structural refusals and leaves the outbox as it is.
+fn previewPending(r: *R, config: ?Py) E!?Result {
+    const c = config orelse return null;
+    var why: []const u8 = "";
+    _ = publish_mod.previewLedger(r.a, runDir(r.a, r.spec.state_root, r.str("run_id")), c, &why) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NeedsIntervention => r.intervene("{s}", .{why}),
+        error.Refused => r.refuse("{s}", .{why}),
+    };
+    return null;
+}
+
+fn previewRecover(r: *R, live: []const u8, retired: []const u8) E!swap.PreviewPair {
+    try stopIfLanded(r);
+    var why: swap.Why = .{};
+    return swap.previewRecover(r.a, live, retired, &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+    };
+}
+
+fn previewLiveTrees(r: *R) E!void {
+    const a = r.a;
+    const run_id = r.str("run_id");
+    for (r.list("modules_plan")) |m| {
+        const rel = s(pyfmt.get(m, "rel"));
+        const live = s(pyfmt.get(m, "live_software"));
+        const retired = s(pyfmt.get(m, "retired"));
+        const pair = try previewRecover(r, live, retired);
+        const live_run = treeRunId(a, pair.live);
+        const retired_run = treeRunId(a, pair.other);
+        if (live_run) |other| if (!std.mem.eql(u8, other, run_id)) return r.refuse("run {s} cannot roll back {s}: {s} holds the tree of run {s}; roll back {s} first", .{ run_id, rel, live, other, other });
+        if (live_run != null and std.mem.eql(u8, live_run.?, run_id)) continue;
+        if (retired_run != null and std.mem.eql(u8, retired_run.?, run_id)) continue;
+        if (live_run) |other| return r.refuse("run {s} cannot roll back {s}: {s} holds the tree of run {s}; roll back {s} first", .{ run_id, rel, live, other, other });
+        return r.refuse("run {s} cannot roll back {s}: {s} is not the tree it published", .{ run_id, rel, live });
+    }
+}
+
+fn previewRetarget(r: *R, live: []const u8, target: []const u8) E!void {
+    const a = r.a;
+    if (target.len == 0) return r.refuse("{s}: the plan records no link target", .{live});
+    const root = if (r.spec.software.len != 0) r.spec.software else if (r.str("software").len != 0) r.str("software") else "/";
+    const held = pinStageParent(root, live) catch |err| switch (err) {
+        error.Outside => return r.refuse("live destination escapes the prefix: {s}", .{live}),
+        else => return r.osFail("{s}", .{main_mod.osError(a, err, live)}),
+    };
+    sys.close(held.fd);
+    _ = fsx.statAt(fsx.cwd, target, true) catch |err| return r.osFail("{s}", .{main_mod.osError(a, err, target)});
+}
+
+fn previewJournalWrite(r: *R) E!void {
+    if (r.path.len == 0) return;
+    if (swap.previewCreateAt(r.a, resolveRecordedPrefix(r, r.path))) |e| return r.osFail("{s}", .{main_mod.errnoPath(r.a, e, r.path)});
+}
+
+fn previewRetargetWrite(r: *R, live: []const u8, target: []const u8) E!void {
+    const a = r.a;
+    const root = if (r.spec.software.len != 0) r.spec.software else if (r.str("software").len != 0) r.str("software") else "/";
+    const held = pinStageParent(root, live) catch return;
+    defer sys.close(held.fd);
+    const same = blk: {
+        const st = fsx.statAt(held.fd, held.name, false) catch break :blk false;
+        if (!st.isLink()) break :blk false;
+        break :blk std.mem.eql(u8, readlinkText(a, live) catch return, target);
+    };
+    if (same) return;
+    const next_name = try a.print(".{s}.next", .{held.name});
+    if (fsx.statAt(held.fd, next_name, false)) |_| {
+        const next_path = try a.print("{s}/{s}", .{ std.fs.path.dirname(live) orelse "/", next_name });
+        if (swap.previewUnlinkAt(a, next_path)) |e| return r.osFail("{s}", .{main_mod.errnoPath(a, e, next_name)});
+    } else |err| if (err != error.NotFound) return;
+    if (swap.previewCreateAt(a, live) != null) return r.refuse("cannot create {s}", .{next_name});
+}
+
+/// The refusals of swapPair for one recovered pair.
+fn previewSwapPair(r: *R, live: []const u8, retired: []const u8, pair: swap.PreviewPair) E!void {
+    var why: swap.Why = .{};
+    _ = swap.previewSwap(r.a, live, retired, pair.live, pair.other, allowExchange(r), !requireExchange(r), &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+    };
+}
+
+fn previewTreeLine(r: *R, m: Py) E![]const u8 {
+    const a = r.a;
+    const live = s(pyfmt.get(m, "live_software"));
+    const retired = s(pyfmt.get(m, "retired"));
+    const pair = try previewRecover(r, live, retired);
+    if (landedStopped(r)) return r.intervene("the run stops for intervention and keeps the landed names", .{});
+    if (linkMode(m)) {
+        const target = s(pyfmt.get(m, "old_link_target"));
+        try previewJournalWrite(r);
+        if (!try linkMatches(a, pair.live, target)) {
+            if (target.len != 0) try previewRetargetWrite(r, live, target);
+            try previewRetarget(r, pair.live, target);
+        }
+        return a.print("would retarget {s} to {s}", .{ live, target });
+    }
+    const run_id = r.str("run_id");
+    const lr = treeRunId(a, pair.live);
+    const rr = treeRunId(a, pair.other);
+    const done_already = !(lr != null and std.mem.eql(u8, lr.?, run_id)) and (rr != null and std.mem.eql(u8, rr.?, run_id));
+    try previewClearSwapIntent(r, retired);
+    try previewJournalWrite(r);
+    if (done_already) return a.print("tree {s} is already restored", .{live});
+    try previewSwapPair(r, live, retired, pair);
+    return a.print("would restore tree {s} from {s}", .{ live, retired });
+}
+
+fn previewModuleLine(r: *R, m: Py) E![]const u8 {
+    const a = r.a;
+    const rel = s(pyfmt.get(m, "rel"));
+    const live = s(pyfmt.get(m, "live_module"));
+    const k = kind(live);
+    if (pyfmt.truthy(pyfmt.get(m, "existed"))) {
+        const backup = s(pyfmt.get(m, "backup"));
+        if (!isKind(backup, "file")) return r.intervene("no backup to restore for {s}", .{rel});
+        const previous = try readBytes(r, backup, .refuse);
+        if (!std.mem.eql(u8, sha(a, previous), s(pyfmt.get(m, "old_hash")))) return r.intervene("backup for {s} changed", .{rel});
+        if (std.mem.eql(u8, k, "file") and std.mem.eql(u8, try fileHash(r, live), s(pyfmt.get(m, "old_hash")))) {
+            if (sameAccess(a, live, backup)) return a.print("would restore module {s}", .{rel});
+        }
+        if (!std.mem.eql(u8, k, "file") or !std.mem.eql(u8, try fileHash(r, live), s(pyfmt.get(m, "new_hash"))))
+            return r.intervene("{s} is neither the old nor new module file", .{live});
+        if (swap.previewCreateAt(a, resolveRecordedPrefix(r, live))) |e| return r.osFail("{s}", .{main_mod.errnoPath(a, e, live)});
+        return a.print("would restore module {s}", .{rel});
+    }
+    if (std.mem.eql(u8, k, "missing")) return a.print("would restore module {s}", .{rel});
+    if (std.mem.eql(u8, k, "file") and std.mem.eql(u8, try fileHash(r, live), s(pyfmt.get(m, "new_hash")))) {
+        if (swap.previewUnlinkAt(a, live)) |e| return r.refuse("{s}", .{main_mod.errnoPath(a, e, live)});
+        return a.print("would remove module {s}", .{rel});
+    }
+    return r.intervene("{s} is not the module file this run created", .{live});
+}
+
+fn previewLinkLine(r: *R, l: Py) E!?[]const u8 {
+    if (!pyfmt.truthy(pyfmt.get(l, "created"))) return null;
+    const path = s(pyfmt.get(l, "live_path"));
+    if (try linkMatches(r.a, path, s(pyfmt.get(l, "target")))) {
+        if (swap.previewUnlinkAt(r.a, path)) |e| return r.osFail("{s}", .{main_mod.errnoPath(r.a, e, path)});
+        return try r.a.print("would remove link {s}", .{s(pyfmt.get(l, "rel"))});
+    }
+    return null;
+}
+
+/// rollback --dry-run of one run journal: the same refusals as rollbackRun,
+/// and no swap, journal write, or ledger record.
+pub fn previewRollbackRun(r: *R) E!Result {
+    try stopIfLanded(r);
+    const a = r.a;
+    const run_id = r.str("run_id");
+    if (std.mem.eql(u8, r.str("state"), "rolling_back")) return r.refuse("{s}", .{rollingBack(a, r.journal)});
+    const config = try publisher(r);
+    if (try previewPending(r, config)) |held| return held;
+    if (std.mem.eql(u8, r.str("state"), "rolled_back")) {
+        var all = true;
+        for (r.list("modules_plan")) |m| if (!std.mem.eql(u8, s(pyfmt.get(m, "status")), "restored")) {
+            all = false;
+        };
+        if (all) {
+            const m = try a.print("run {s} is already rolled back", .{run_id});
+            log("{s}", .{m});
+            return .{ .code = 0, .message = m };
+        }
+    }
+    if (!std.mem.eql(u8, r.str("state"), "complete")) return r.refuse("run {s} is {s}; only a complete run can roll back", .{ run_id, r.str("state") });
+    try previewLiveTrees(r);
+    var lines: std.ArrayList([]const u8) = .empty;
+    lines.append(a, try a.print("would undo run {s}", .{run_id})) catch return error.OutOfMemory;
+    previewRollbackSteps(r, &lines) catch |err| {
+        if (err == error.OutOfMemory or landedStopped(r)) return err;
+        const first = r.why;
+        previewRestorePublished(r) catch |restore_err| switch (restore_err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return r.intervene("rollback failed and the published tree could not be restored: {s}", .{r.why}),
+        };
+        previewJournalWrite(r) catch return r.intervene("rollback failed and the published tree could not be restored: {s}", .{r.why});
+        r.why = first;
+        return err;
+    };
+    return say(a, lines.items);
+}
+
+fn previewRollbackSteps(r: *R, lines: *std.ArrayList([]const u8)) E!void {
+    const a = r.a;
+    const mods = r.list("modules_plan");
+    var i = mods.len;
+    while (i > 0) {
+        i -= 1;
+        lines.append(a, try previewTreeLine(r, mods[i])) catch return error.OutOfMemory;
+    }
+    i = mods.len;
+    while (i > 0) {
+        i -= 1;
+        lines.append(a, try previewModuleLine(r, mods[i])) catch return error.OutOfMemory;
+    }
+    for (r.list("links_plan")) |l| {
+        if (try previewLinkLine(r, l)) |line| lines.append(a, line) catch return error.OutOfMemory;
+    }
+}
+
+/// The refusal clearSwapIntent returns when it cannot resolve retired or
+/// cannot clear the resolved <retired>.swap-intent.
+fn previewClearSwapIntent(r: *R, retired: []const u8) E!void {
+    var why: swap.Why = .{};
+    swap.previewUnlinkIntent(r.a, retired, &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+    };
+}
+
+/// The refusals of restorePublished after a failed rollbackSteps.
+/// restorePublished recovers every pair in plan order, and a directory at a
+/// directory pair's swap intent stops it.
+/// A pair that is already restored is swapped back.
+/// Its intent is cleared first, so a missing intent is the only one that swap meets.
+fn previewRestorePublished(r: *R) E!void {
+    try stopIfLanded(r);
+    const a = r.a;
+    const run_id = r.str("run_id");
+    for (r.list("modules_plan")) |m| {
+        if (linkMode(m)) continue;
+        const live = s(pyfmt.get(m, "live_software"));
+        const retired = s(pyfmt.get(m, "retired"));
+        const pair = try previewRecover(r, live, retired);
+        const lr = treeRunId(a, pair.live);
+        const rr = treeRunId(a, pair.other);
+        const live_is = lr != null and std.mem.eql(u8, lr.?, run_id);
+        const retired_is = rr != null and std.mem.eql(u8, rr.?, run_id);
+        if ((!live_is and retired_is) or (live_is and !retired_is)) {
+            try previewClearSwapIntent(r, retired);
+            if (retired_is and isKind(try a.print("{s}.swap-intent", .{retired}), "missing")) try previewSwapPair(r, live, retired, pair);
+        } else {
+            return r.intervene("cannot restore published tree for {s}", .{s(pyfmt.get(m, "rel"))});
+        }
+    }
+}
+
+fn previewRecoverOn(r: *R, disk: *swap.PreviewDisk, live: []const u8, retired: []const u8) E!void {
+    try stopIfLanded(r);
+    var why: swap.Why = .{};
+    disk.recover(live, retired, &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+    };
+}
+
+fn previewKept(disk: *const swap.PreviewDisk, path: []const u8) []const u8 {
+    return disk.readAt(path);
+}
+
+/// previewSwapOn: the refusals of swapPair for one pair, read through the
+/// recovered entries on the preview disk.
+/// When that pair would exchange, the disk holds the exchanged entries.
+fn previewSwapOn(r: *R, disk: *swap.PreviewDisk, live: []const u8, retired: []const u8) E!void {
+    try stopIfLanded(r);
+    var why: swap.Why = .{};
+    disk.previewSwapPair(live, retired, allowExchange(r), !requireExchange(r), &why) catch |err| switch (err) {
+        error.Refused => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+        error.Failed => return r.refuse("{s}", .{why.msg}),
+    };
+}
+
+fn previewClearOn(r: *R, disk: *const swap.PreviewDisk, retired: []const u8) E!void {
+    var why: swap.Why = .{};
+    disk.previewClearIntent(retired, &why) catch |err| switch (err) {
+        error.Refused, error.Failed => return r.refuse("{s}", .{why.msg}),
+        error.NeedsIntervention => return r.intervene("{s}", .{why.msg}),
+    };
+}
+
+/// How many runs of a recovered chain already hold their own tree at
+/// their retired path, read from the preview disk.
+fn previewChainStage(a: Allocator, disk: *const swap.PreviewDisk, chain: []const Link, runs: []const Run) usize {
+    var stage: usize = 0;
+    while (stage < chain.len) : (stage += 1) {
+        const retired = s(pyfmt.get(planItem(runs, chain[stage]), "retired"));
+        const held = if (disk.missing(retired)) null else treeRunId(a, previewKept(disk, retired));
+        if (held == null or !std.mem.eql(u8, held.?, runId(runs, chain[stage]))) break;
+    }
+    return stage;
+}
+
+fn previewStage(r: *R, gen: []const u8, live: []const u8, chain: []const Link, runs: []const Run, ours: bool) E!swap.PreviewDisk {
+    const a = r.a;
+    const n = chain.len;
+    var disk: swap.PreviewDisk = .{ .a = a };
+    if (n == 0) return disk;
+    var i: usize = 0;
+    // Recover the target generation's retired path before the newer pairs, so a hold there is not read as two missing names.
+    const oldest = s(pyfmt.get(planItem(runs, chain[0]), "retired"));
+    if (generationRetired(r, gen, live, oldest)) |kept| try previewRecoverOn(r, &disk, oldest, kept);
+    while (i + 1 < n) : (i += 1) {
+        const newer = s(pyfmt.get(planItem(runs, chain[i + 1]), "retired"));
+        const older = s(pyfmt.get(planItem(runs, chain[i]), "retired"));
+        try previewRecoverOn(r, &disk, newer, older);
+    }
+    const last_retired = s(pyfmt.get(planItem(runs, chain[n - 1]), "retired"));
+    try previewRecoverOn(r, &disk, live, last_retired);
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (chain) |l| {
+        const retired = s(pyfmt.get(planItem(runs, l), "retired"));
+        kept.append(a, previewKept(&disk, retired)) catch return error.OutOfMemory;
+    }
+    kept.append(a, previewKept(&disk, live)) catch return error.OutOfMemory;
+    for (kept.items, 0..) |p, at| {
+        const name = if (at < n) s(pyfmt.get(planItem(runs, chain[at]), "retired")) else live;
+        const knd = if (disk.missing(name)) "missing" else kind(p);
+        if (!std.mem.eql(u8, knd, "dir")) return r.refuse("cannot roll back to {s}: {s} is {s}, not a kept tree", .{ gen, p, knd });
+    }
+    const names = try a.alloc([]const u8, n);
+    const held = try a.alloc(?[]const u8, n);
+    for (chain, 0..) |l, k| {
+        names[k] = runId(runs, l);
+        const retired = s(pyfmt.get(planItem(runs, l), "retired"));
+        held[k] = if (disk.missing(retired)) null else treeRunId(a, kept.items[k]);
+    }
+    const live_id = if (disk.missing(live)) null else treeRunId(a, kept.items[n]);
+    var stage: usize = 0;
+    while (stage < n and held[stage] != null and std.mem.eql(u8, held[stage].?, names[stage])) stage += 1;
+    var first: ?[]const u8 = live_id;
+    var placed = true;
+    if (stage < n) {
+        first = held[stage];
+        placed = live_id != null and std.mem.eql(u8, live_id.?, names[n - 1]);
+        for (stage + 1..n) |k| placed = placed and held[k] != null and std.mem.eql(u8, held[k].?, names[k - 1]);
+    }
+    const named = first != null and holds(names, first.?);
+    const not_gen = first == null or !std.mem.eql(u8, first.?, gen);
+    if (named or !placed or (ours and not_gen)) return r.intervene("cannot roll back {s} to {s}: its trees are not where the journals put them", .{ live, gen });
+    return disk;
+}
+
+fn restoredFrom(a: Allocator, disk: *const swap.PreviewDisk, gen: []const u8, live: []const u8, chain: []const Link, runs: []const Run) []const u8 {
+    for (chain) |l| {
+        const retired = s(pyfmt.get(planItem(runs, l), "retired"));
+        if (!disk.missing(retired)) if (treeRunId(a, disk.readAt(retired))) |id| if (std.mem.eql(u8, id, gen)) return retired;
+    }
+    if (!disk.missing(live)) if (treeRunId(a, disk.readAt(live))) |id| if (std.mem.eql(u8, id, gen)) return live;
+    if (chain.len == 0) return live;
+    return s(pyfmt.get(planItem(runs, chain[0]), "retired"));
+}
+
+/// rollback --dry-run of rollback --to: the runs a rollback would undo and
+/// the trees and module files it would restore, with the same refusals and no write.
+pub fn previewRollbackTo(r: *R, gen: []const u8) E!Result {
+    const a = r.a;
+    const state_root = r.spec.state_root;
+    const journals = main_mod.runJournals(a, state_root);
+    const target = admin.loadRunJournal(a, state_root, gen).journal;
+    if (isRetire(target)) return r.refuse("run {s} is a retire record, not a published generation", .{gen});
+    if (!admin.eqlStr(pyfmt.get(target, "state"), "complete")) return r.refuse("run {s} is {s}; rollback --to returns to a complete run", .{ gen, pyStr(a, pyfmt.get(target, "state")) });
+    for (journals) |j| if (admin.eqlStr(pyfmt.get(j, "state"), "rolling_back") and !admin.eqlStr(pyfmt.get(j, "rollback_to"), gen)) return r.refuse("{s}", .{rollingBack(a, j)});
+    const runs = try runsOver(r, journals, target);
+    for (runs) |over| {
+        const plan_v = pyfmt.get(over.journal, "modules_plan") orelse continue;
+        if (plan_v == .list) for (plan_v.list) |m| if (linkMode(m))
+            return r.refuse("run {s} took over a forwarder; roll it back with rollback {s}, one run at a time", .{ s(pyfmt.get(over.journal, "run_id")), s(pyfmt.get(over.journal, "run_id")) });
+    }
+    if (runs.len == 0) {
+        for (livePaths(a, target)) |live| {
+            const holder = treeRunId(a, live);
+            if (holder != null and std.mem.eql(u8, holder.?, gen)) continue;
+            const why = if (holder != null and holder.?.len > 0) try a.print("run {s} replaced it", .{holder.?}) else "the tree there has no run marker";
+            return r.refuse("run {s} is not live at {s}: {s}; finish or roll back that run first", .{ gen, live, why });
+        }
+        const m = try a.print("run {s} is already live", .{gen});
+        log("{s}", .{m});
+        return .{ .code = 0, .message = m };
+    }
+    if (runs.len == 1 and admin.eqlStr(pyfmt.get(runs[0].journal, "state"), "complete")) {
+        const loaded = admin.loadRunJournal(a, state_root, s(pyfmt.get(runs[0].journal, "run_id")));
+        r.path = loaded.path;
+        r.journal = loaded.journal;
+        return previewRollbackRun(r);
+    }
+    for (runs) |undo| if (pyfmt.truthy(pyfmt.get(undo.journal, "landed_stopped")))
+        return r.intervene("the run stops for intervention and keeps the landed names", .{});
+    var ledgered: std.ArrayList([]const u8) = .empty;
+    for (runs) |undo| if (pyfmt.truthy(pyfmt.get(undo.journal, "ledger_config"))) ledgered.append(a, s(pyfmt.get(undo.journal, "run_id"))) catch return error.OutOfMemory;
+    if (ledgered.items.len > 0) return r.refuse("rollback --to {s} would pass over runs that record to a ledger ({s}); roll them back one at a time", .{ gen, std.mem.join(a, ", ", ledgered.items) catch return error.OutOfMemory });
+    const ours = livePaths(a, target);
+    var chains: std.StringArrayHashMapUnmanaged(std.ArrayList(Link)) = .empty;
+    for (runs, 0..) |undo, k| {
+        const mods = pyfmt.get(undo.journal, "modules_plan") orelse continue;
+        if (mods != .list) continue;
+        for (mods.list, 0..) |m, i| {
+            const got = chains.getOrPut(a, admin.abspath(a, s(pyfmt.get(m, "live_software")))) catch return error.OutOfMemory;
+            if (!got.found_existing) got.value_ptr.* = .empty;
+            got.value_ptr.append(a, .{ .run = k, .mod = i }) catch return error.OutOfMemory;
+        }
+    }
+    for (chains.keys(), chains.values()) |live, chain| {
+        if (chain.items.len == 0) continue;
+        const one = admin.abspath(a, s(pyfmt.get(planItem(runs, chain.items[0]), "live_module")));
+        for (chain.items[1..]) |l| if (!std.mem.eql(u8, admin.abspath(a, s(pyfmt.get(planItem(runs, l), "live_module"))), one))
+            return r.refuse("cannot roll back {s} to {s}: the runs over it wrote different module files", .{ live, gen });
+    }
+    var disks: std.StringArrayHashMapUnmanaged(swap.PreviewDisk) = .empty;
+    for (chains.keys(), chains.values()) |live, chain| {
+        const disk = try previewStage(r, gen, live, chain.items, runs, holds(ours, live));
+        disks.put(a, live, disk) catch return error.OutOfMemory;
+    }
+    for (chains.values()) |chain| {
+        if (chain.items.len == 0) continue;
+        select(r, &runs[chain.items[chain.items.len - 1].run]);
+        if (requireExchange(r) and !allowExchange(r)) return r.refuse("RENAME_EXCHANGE is required", .{});
+    }
+    for (runs) |*undo| {
+        if (admin.eqlStr(pyfmt.get(undo.journal, "state"), "rolling_back")) continue;
+        select(r, undo);
+        try previewJournalWrite(r);
+    }
+    // rollbackTo clears the done pairs' intents, swaps and restores the module
+    // file of one chain before the next, so the first refusal is the same.
+    var chain_lines: std.ArrayList([]const u8) = .empty;
+    for (chains.keys(), chains.values()) |live, chain| {
+        const items = chain.items;
+        if (items.len == 0) continue;
+        const recovered = disks.get(live).?;
+        var sim = recovered.copy() catch return r.refuse("out of memory", .{});
+        const stage = previewChainStage(a, &recovered, items, runs);
+        for (0..stage) |done_idx| try previewClearOn(r, &sim, s(pyfmt.get(planItem(runs, items[done_idx]), "retired")));
+        // The chain's newest journal decides allow_exchange for these pairs.
+        for (stage..items.len) |index| {
+            const m = planItem(runs, items[index]);
+            const left = if (index + 1 < items.len)
+                s(pyfmt.get(planItem(runs, items[index + 1]), "retired"))
+            else
+                live;
+            const right = s(pyfmt.get(m, "retired"));
+            select(r, &runs[items[items.len - 1].run]);
+            try previewSwapOn(r, &sim, left, right);
+        }
+        const from = restoredFrom(a, &recovered, gen, live, items, runs);
+        const tree_line = if (std.mem.eql(u8, from, live))
+            try a.print("would restore tree {s}", .{live})
+        else
+            try a.print("would restore tree {s} from {s}", .{ live, from });
+        chain_lines.append(a, tree_line) catch return error.OutOfMemory;
+        const first = planItem(runs, items[0]);
+        const last = planItem(runs, items[items.len - 1]);
+        const patched = dictSet(a, first, "new_hash", pyfmt.get(last, "new_hash") orelse .null);
+        chain_lines.append(a, try previewModuleLine(r, patched)) catch return error.OutOfMemory;
+    }
+    var lines: std.ArrayList([]const u8) = .empty;
+    var k = runs.len;
+    while (k > 0) {
+        k -= 1;
+        const undo_line = try a.print("would undo run {s}", .{s(pyfmt.get(runs[k].journal, "run_id"))});
+        lines.append(a, undo_line) catch return error.OutOfMemory;
+    }
+    lines.appendSlice(a, chain_lines.items) catch return error.OutOfMemory;
+    k = runs.len;
+    while (k > 0) {
+        k -= 1;
+        select(r, &runs[k]);
+        for (r.list("links_plan")) |l| {
+            if (try previewLinkLine(r, l)) |line| lines.append(a, line) catch return error.OutOfMemory;
+        }
+    }
+    return say(a, lines.items);
+}
+
+const ClosedParent = enum { tree, module, created_module, link, hold, run_dir, restored };
+
+test "a one-run preview names Errno 13 for a parent of mode 0555" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for (std.enums.values(ClosedParent)) |gate| {
+        const root = try a.print("/tmp/esr-closed-parent-{d}-{s}", .{ linux.getpid(), @tagName(gate) });
+        const run_dir = try std.fs.path.join(a, &.{ root, "state", "runs", "r1" });
+        const software = try std.fs.path.join(a, &.{ root, "software" });
+        const modules = try std.fs.path.join(a, &.{ root, "modules" });
+        const state_root = try std.fs.path.join(a, &.{ root, "state" });
+        const gen = try std.fs.path.join(a, &.{ state_root, "generations", "r1" });
+        const demo = try std.fs.path.join(a, &.{ software, "demo" });
+        const live = try std.fs.path.join(a, &.{ demo, "1" });
+        const retired = try std.fs.path.join(a, &.{ demo, ".1.r1" });
+        const hold = try a.print("{s}" ++ swap.fallback_hold_suffix, .{retired});
+        const journal_path = try std.fs.path.join(a, &.{ run_dir, "journal.json" });
+        const mod_parent = try std.fs.path.join(a, &.{ modules, "demo" });
+        const mod_live = try std.fs.path.join(a, &.{ mod_parent, "1.lua" });
+        const link_parent = try std.fs.path.join(a, &.{ modules, "tools" });
+        const link_live = try std.fs.path.join(a, &.{ link_parent, "1.lua" });
+        const backup = try std.fs.path.join(a, &.{ run_dir, "backup.lua" });
+        const prepared = try std.fs.path.join(a, &.{ gen, "1.lua" });
+        try atomic.makedirs(live);
+        try atomic.makedirs(retired);
+        try atomic.makedirs(mod_parent);
+        try atomic.makedirs(link_parent);
+        try atomic.makedirs(gen);
+        try atomic.makedirs(run_dir);
+        defer {
+            chmod(demo, 0o755) catch {};
+            chmod(mod_parent, 0o755) catch {};
+            chmod(link_parent, 0o755) catch {};
+            chmod(run_dir, 0o755) catch {};
+            fsx.deleteTree(a, fsx.cwd, root) catch {};
+        }
+        try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "new\n");
+        try writeBytes(try std.fs.path.join(a, &.{ if (gate == .restored) retired else live, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+        try writeBytes(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "old\n");
+        if (gate == .hold) try sys.renameat(fsx.cwd, live, fsx.cwd, hold);
+        try writeBytes(mod_live, "new-module\n");
+        try writeBytes(prepared, "new-module\n");
+        try writeBytes(backup, "old-module\n");
+        try writeBytes(journal_path, "UNCHANGED\n");
+        var zl: [sys.path_max:0]u8 = undefined;
+        var zt: [sys.path_max:0]u8 = undefined;
+        try std.testing.expect(linux.errno(linux.symlinkat((try sys.z(&zt, mod_live)).ptr, linux.AT.FDCWD, (try sys.z(&zl, link_live)).ptr)) == .SUCCESS);
+        const exchange = Py{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "ok", .value = .{ .bool = true } },
+        }) };
+        const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "rel", .value = Py.s("demo/1.lua") },
+            .{ .key = "live_module", .value = Py.s(mod_live) },
+            .{ .key = "backup", .value = Py.s(backup) },
+            .{ .key = "prepared", .value = Py.s(prepared) },
+            .{ .key = "existed", .value = .{ .bool = gate != .created_module } },
+            .{ .key = "old_hash", .value = Py.s(sha(a, "old-module\n")) },
+            .{ .key = "new_hash", .value = Py.s(sha(a, "new-module\n")) },
+            .{ .key = "live_software", .value = Py.s(live) },
+            .{ .key = "retired", .value = Py.s(retired) },
+            .{ .key = "status", .value = Py.s("published") },
+        }) };
+        const link_item = Py{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "rel", .value = Py.s("tools/1.lua") },
+            .{ .key = "live_path", .value = Py.s(link_live) },
+            .{ .key = "target", .value = Py.s(mod_live) },
+            .{ .key = "created", .value = .{ .bool = true } },
+        }) };
+        const journal = Py{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "run_id", .value = Py.s("r1") },
+            .{ .key = "state", .value = Py.s("complete") },
+            .{ .key = "software", .value = Py.s(software) },
+            .{ .key = "modules", .value = Py.s(modules) },
+            .{ .key = "state_root", .value = Py.s(state_root) },
+            .{ .key = "probes", .value = .{ .dict = try a.dupe(Py.Entry, &.{
+                .{ .key = "rename_exchange", .value = exchange },
+            }) } },
+            .{ .key = "modules_plan", .value = .{ .list = try a.dupe(Py, &.{item}) } },
+            .{ .key = "links_plan", .value = .{ .list = try a.dupe(Py, &.{link_item}) } },
+        }) };
+        const closed = switch (gate) {
+            .tree, .hold, .restored => demo,
+            .module, .created_module => mod_parent,
+            .link => link_parent,
+            .run_dir => run_dir,
+        };
+        try chmod(closed, 0o555);
+        // The closed module parent stops the undo, and restorePublished then swaps the restored tree back.
+        if (gate == .restored) try chmod(mod_parent, 0o555);
+        const env: probe.Env = .{ .envp = empty_envp };
+        var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+        const log_fd = try sys.openat(fsx.cwd, try std.fs.path.join(a, &.{ root, "rollback.log" }), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(log_fd);
+        const saved_out = linux.dup(1);
+        try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+        defer _ = linux.close(@intCast(saved_out));
+        var why: [2][]const u8 = undefined;
+        var errs: [2]E = undefined;
+        for (0..2) |pass| {
+            var rolling = testRun(a, &ctx, env, journal);
+            rolling.path = journal_path;
+            rolling.spec.state_root = state_root;
+            rolling.spec.software = software;
+            rolling.spec.modules = modules;
+            try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+            const got = if (pass == 0) previewRollbackRun(&rolling) else rollbackRun(&rolling);
+            try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+            if (got) |_| return error.TestUnexpectedResult else |err| {
+                if (err == error.OutOfMemory) return err;
+                errs[pass] = err;
+            }
+            why[pass] = rolling.why;
+            if (pass == 0) {
+                try std.testing.expectEqualStrings("UNCHANGED\n", try fileText(a, journal_path));
+                const kept = if (gate == .hold) hold else live;
+                try std.testing.expectEqualStrings("new\n", try fileText(a, try std.fs.path.join(a, &.{ kept, "PAYLOAD" })));
+                try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ retired, "PAYLOAD" })));
+                try std.testing.expectEqualStrings("new-module\n", try fileText(a, mod_live));
+                try std.testing.expect(std.mem.eql(u8, kind(try a.print("{s}.swap-intent", .{retired})), "missing"));
+                try std.testing.expect(std.mem.eql(u8, kind(link_live), "symlink"));
+            }
+        }
+        const want = switch (gate) {
+            .tree => "cannot create .1.r1.swap-intent: [Errno 13] Permission denied: '.1.r1.swap-intent'",
+            .module, .created_module => try a.print("[Errno 13] Permission denied: '{s}'", .{mod_live}),
+            .link => try a.print("[Errno 13] Permission denied: '{s}'", .{link_live}),
+            .hold => try a.print("[Errno 13] Permission denied: '{s}'", .{hold}),
+            .run_dir => try a.print("rollback failed and the published tree could not be restored: [Errno 13] Permission denied: '{s}'", .{journal_path}),
+            .restored => "rollback failed and the published tree could not be restored: cannot create .1.r1.swap-intent: [Errno 13] Permission denied: '.1.r1.swap-intent'",
+        };
+        try std.testing.expectEqualStrings(want, why[0]);
+        try std.testing.expectEqualStrings(why[1], why[0]);
+        try std.testing.expectEqual(errs[1], errs[0]);
+    }
+}
+
+test "rollback --dry-run names the restore and leaves the trees" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-rollback-preview-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const gen = try std.fs.path.join(a, &.{ state_root, "generations", "r1" });
+    const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
+    const retired = try std.fs.path.join(a, &.{ software, "demo", ".1.r1" });
+    const journal_path = try std.fs.path.join(a, &.{ state_root, "runs", "r1", "journal.json" });
+    const mod_live = try std.fs.path.join(a, &.{ modules, "demo", "1.lua" });
+    const backup = try std.fs.path.join(a, &.{ state_root, "runs", "r1", "backup.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try atomic.makedirs(std.fs.path.dirname(mod_live).?);
+    try atomic.makedirs(gen);
+    try atomic.makedirs(std.fs.path.dirname(journal_path).?);
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "new\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, ".eb-staged-rebuild-complete" }), "{\"run_id\":\"r1\"}\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "old\n");
+    try writeBytes(mod_live, "new-module\n");
+    try writeBytes(backup, "old-module\n");
+    try writeBytes(journal_path, "UNCHANGED\n");
+    const exchange = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "ok", .value = .{ .bool = true } },
+    }) };
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "live_module", .value = Py.s(mod_live) },
+        .{ .key = "backup", .value = Py.s(backup) },
+        .{ .key = "existed", .value = .{ .bool = true } },
+        .{ .key = "old_hash", .value = Py.s(sha(a, "old-module\n")) },
+        .{ .key = "new_hash", .value = Py.s(sha(a, "new-module\n")) },
+        .{ .key = "live_software", .value = Py.s(live) },
+        .{ .key = "retired", .value = Py.s(retired) },
+        .{ .key = "status", .value = Py.s("published") },
+    }) };
+    const journal = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "run_id", .value = Py.s("r1") },
+        .{ .key = "state", .value = Py.s("complete") },
+        .{ .key = "software", .value = Py.s(software) },
+        .{ .key = "modules", .value = Py.s(modules) },
+        .{ .key = "state_root", .value = Py.s(state_root) },
+        .{ .key = "probes", .value = .{ .dict = try a.dupe(Py.Entry, &.{
+            .{ .key = "rename_exchange", .value = exchange },
+        }) } },
+        .{ .key = "modules_plan", .value = .{ .list = try a.dupe(Py, &.{item}) } },
+        .{ .key = "links_plan", .value = .{ .list = &.{} } },
+    }) };
+    const env: probe.Env = .{ .envp = empty_envp };
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, journal);
+    rolling.path = journal_path;
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    const log_fd = try sys.openat(fsx.cwd, try std.fs.path.join(a, &.{ root, "rollback.log" }), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(log_fd);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    defer _ = linux.close(@intCast(saved_out));
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+    defer _ = linux.dup2(@intCast(saved_out), 1);
+    const preview = try previewRollbackRun(&rolling);
+    try std.testing.expect(std.mem.indexOf(u8, preview.message, "would undo run r1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preview.message, "would restore tree ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, preview.message, "would restore module demo/1.lua") != null);
+    try std.testing.expectEqualStrings("complete", rolling.str("state"));
+    try std.testing.expectEqualStrings("UNCHANGED\n", try fileText(a, journal_path));
+    try std.testing.expectEqualStrings("new\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("new-module\n", try fileText(a, mod_live));
+    try std.testing.expect(std.mem.eql(u8, kind(try std.fs.path.join(a, &.{ state_root, "runs", "r1", "outbox.json" })), "missing"));
+    const done = try rollbackRun(&rolling);
+    try std.testing.expectEqual(@as(u8, 0), done.code);
+    try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("old-module\n", try fileText(a, mod_live));
+}
+
+test "rollback --dry-run refuses a directory at a restored tree's swap intent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-rollback-restored-intent-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const gen = try std.fs.path.join(a, &.{ state_root, "generations", "r1" });
+    const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
+    const retired = try std.fs.path.join(a, &.{ software, "demo", ".1.r1" });
+    const journal_path = try std.fs.path.join(a, &.{ state_root, "runs", "r1", "journal.json" });
+    const mod_live = try std.fs.path.join(a, &.{ modules, "demo", "1.lua" });
+    const backup = try std.fs.path.join(a, &.{ state_root, "runs", "r1", "backup.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try atomic.makedirs(std.fs.path.dirname(mod_live).?);
+    try atomic.makedirs(gen);
+    try atomic.makedirs(std.fs.path.dirname(journal_path).?);
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "old\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired, "PAYLOAD" }), "new\n");
+    try stampRun(a, retired, "r1");
+    try writeBytes(mod_live, "old-module\n");
+    try writeBytes(backup, "old-module\n");
+    try writeBytes(journal_path, "UNCHANGED\n");
+    const intent = try a.print("{s}.swap-intent", .{retired});
+    try atomic.makedirs(intent);
+    const item = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "live_module", .value = Py.s(mod_live) },
+        .{ .key = "backup", .value = Py.s(backup) },
+        .{ .key = "existed", .value = .{ .bool = true } },
+        .{ .key = "old_hash", .value = Py.s(sha(a, "old-module\n")) },
+        .{ .key = "new_hash", .value = Py.s(sha(a, "new-module\n")) },
+        .{ .key = "live_software", .value = Py.s(live) },
+        .{ .key = "retired", .value = Py.s(retired) },
+        .{ .key = "status", .value = Py.s("published") },
+    }) };
+    const journal = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "run_id", .value = Py.s("r1") },
+        .{ .key = "state", .value = Py.s("complete") },
+        .{ .key = "software", .value = Py.s(software) },
+        .{ .key = "modules", .value = Py.s(modules) },
+        .{ .key = "state_root", .value = Py.s(state_root) },
+        .{ .key = "modules_plan", .value = .{ .list = try a.dupe(Py, &.{item}) } },
+        .{ .key = "links_plan", .value = .{ .list = &.{} } },
+    }) };
+    const env: probe.Env = .{ .envp = empty_envp };
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var rolling = testRun(a, &ctx, env, journal);
+    rolling.path = journal_path;
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expectError(error.NeedsIntervention, previewRollbackRun(&rolling));
+    const preview_why = try a.dupe(u8, rolling.why);
+    const want = try a.print("rollback failed and the published tree could not be restored: cannot clear swap intent {s}: [Errno 21] Is a directory: '{s}'", .{ intent, intent });
+    try std.testing.expectEqualStrings(want, preview_why);
+    try std.testing.expectError(error.NeedsIntervention, rollbackRun(&rolling));
+    try std.testing.expectEqualStrings(preview_why, rolling.why);
+    try std.testing.expectEqualStrings("dir", kind(intent));
+    try std.testing.expectEqualStrings("UNCHANGED\n", try fileText(a, journal_path));
+    try std.testing.expectEqualStrings("old\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+}
+
+const IntentGate = enum { plain_dir, closed_dir, closed_file, sticky_dir, immutable_file, append_file, immutable_dir, immutable_parent };
+
+const fs_ioc_getflags: u32 = 0x80086601;
+const fs_ioc_setflags: u32 = 0x40086602;
+const inode_lock_bits: u64 = 0x10 | 0x20;
+
+/// SETFLAGS can return EOPNOTSUPP after those bits are already stored, so the
+/// flags word is what decides, because that is what unlinkat will see.
+fn setInodeFlags(path: []const u8, bits: u32) bool {
+    const st = fsx.statAt(fsx.cwd, path, false) catch return false;
+    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .DIRECTORY = st.isDir() }, 0) catch return false;
+    defer sys.close(fd);
+    var got: u64 = 0;
+    if (linux.errno(linux.ioctl(fd, fs_ioc_getflags, @intFromPtr(&got))) != .SUCCESS) return false;
+    var flag: u64 = if (bits == 0) got & ~inode_lock_bits else got | bits;
+    _ = linux.ioctl(fd, fs_ioc_setflags, @intFromPtr(&flag));
+    got = 0;
+    if (linux.errno(linux.ioctl(fd, fs_ioc_getflags, @intFromPtr(&got))) != .SUCCESS) return false;
+    return if (bits == 0) (got & inode_lock_bits) == 0 else (got & bits) == bits;
+}
+
+/// Preview and then roll back run a over t, with the entry `gate` names at the
+/// swap intent of a's retired path. When `restored`, a's tree is already at that
+/// retired path and the live tree has no run marker.
+fn oneRunIntentWhy(a: Allocator, root: []const u8, restored: bool, to: bool, gate: IntentGate) ![2][]const u8 {
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const kept = try std.fs.path.join(a, &.{ demo, ".1.t" });
+    const retired = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const module_parent = try std.fs.path.join(a, &.{ modules, "all", "demo" });
+    const module = try std.fs.path.join(a, &.{ module_parent, "1.lua" });
+    try atomic.makedirs(module_parent);
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try stampRun(a, if (restored) retired else live, "a");
+    try writeRunJournal(a, state_root, "t", try ownerJournal(a, "t", state_root, software, modules, live, kept, module, 1, 0, false));
+    try writeRunJournal(a, state_root, "a", try ownerJournal(a, "a", state_root, software, modules, live, retired, module, 2, 0, false));
+    const journal_path = try std.fs.path.join(a, &.{ state_root, "runs", "a", "journal.json" });
+    const journal_text = try fileText(a, journal_path);
+    const intent = try a.print("{s}.swap-intent", .{retired});
+    const file_intent = gate == .closed_file or gate == .immutable_file or gate == .append_file;
+    if (file_intent) {
+        try writeBytes(intent, "exchange\n");
+    } else {
+        try atomic.makedirs(intent);
+    }
+    var clear_flags: ?[]const u8 = null;
+    switch (gate) {
+        .plain_dir => {},
+        .closed_dir, .closed_file => try chmod(demo, 0o555),
+        .immutable_file, .immutable_dir => {
+            if (!setInodeFlags(intent, 0x10)) return error.SkipZigTest;
+            clear_flags = intent;
+        },
+        .append_file => {
+            if (!setInodeFlags(intent, 0x20)) return error.SkipZigTest;
+            clear_flags = intent;
+        },
+        .immutable_parent => {
+            if (!setInodeFlags(demo, 0x10)) return error.SkipZigTest;
+            clear_flags = demo;
+        },
+        .sticky_dir => {
+            try chmod(demo, 0o1777);
+            try std.testing.expect(giveAway(demo, 1) and giveAway(intent, 1) and effectiveCaps(false));
+        },
+    }
+    defer chmod(demo, 0o755) catch {};
+    defer if (clear_flags) |flagged| {
+        _ = setInodeFlags(flagged, 0);
+    };
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    const log_path = try std.fs.path.join(a, &.{ root, "rollback.log" });
+    const log_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(log_fd);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    defer _ = linux.close(@intCast(saved_out));
+    var why: [2][]const u8 = undefined;
+    for (0..2) |pass| {
+        var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+        r.spec.state_root = state_root;
+        r.spec.software = software;
+        r.spec.modules = modules;
+        if (!to) {
+            const loaded = admin.loadRunJournal(a, state_root, "a");
+            r.path = loaded.path;
+            r.journal = loaded.journal;
+        }
+        try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+        const got = if (to)
+            (if (pass == 0) previewRollbackTo(&r, "t") else rollbackTo(&r, "t"))
+        else
+            (if (pass == 0) previewRollbackRun(&r) else rollbackRun(&r));
+        try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+        try std.testing.expectError(error.NeedsIntervention, got);
+        if (pass == 0) {
+            try std.testing.expectEqual(@as(usize, 0), (try fileText(a, log_path)).len);
+            try std.testing.expectEqualStrings(journal_text, try fileText(a, journal_path));
+        }
+        why[pass] = r.why;
+    }
+    try std.testing.expectEqualStrings(if (file_intent) "file" else "dir", kind(intent));
+    return why;
+}
+
+test "a one-run preview names the errno unlinkat would give for a swap intent" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]IntentGate{ .closed_dir, .closed_file }) |gate| for ([_]bool{ true, false }) |restored| for ([_]bool{ false, true }) |to| {
+        const root = try a.print("/tmp/esr-one-run-gate-{d}-{s}-{}-{}", .{ linux.getpid(), @tagName(gate), restored, to });
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const why = try oneRunIntentWhy(a, root, restored, to, gate);
+        const intent = try a.print("{s}/software/demo/.1.a.swap-intent", .{root});
+        const want = try a.print("rollback failed and the published tree could not be restored: cannot clear swap intent {s}: [Errno 13] Permission denied: '{s}'", .{ intent, intent });
+        try std.testing.expectEqualStrings(want, why[0]);
+        try std.testing.expectEqualStrings(why[1], why[0]);
+    };
+}
+
+fn mapChild(a: Allocator, pid: linux.pid_t) bool {
+    const zp = a.printSentinel("{d}", .{pid}, 0) catch return false;
+    const zu = a.printSentinel("{d}", .{linux.getuid()}, 0) catch return false;
+    const zg = a.printSentinel("{d}", .{linux.getgid()}, 0) catch return false;
+    const maps = [_]struct { tool: [*:0]const u8, id: [*:0]const u8 }{
+        .{ .tool = "/usr/bin/newuidmap", .id = zu.ptr },
+        .{ .tool = "/usr/bin/newgidmap", .id = zg.ptr },
+    };
+    for (maps) |m| {
+        const rc = linux.fork();
+        if (linux.errno(rc) != .SUCCESS) return false;
+        if (rc == 0) {
+            const argv = [_:null]?[*:0]const u8{ m.tool, zp.ptr, "0", m.id, "1", "1", "100000", "1" };
+            const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
+            _ = linux.execve(m.tool, &argv, &envp);
+            linux.exit_group(127);
+        }
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &status, 0);
+        if (status != 0) return false;
+    }
+    return true;
+}
+
+fn giveAway(path: []const u8, owner: u32) bool {
+    var buf: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&buf, path) catch return false;
+    return linux.errno(linux.fchownat(linux.AT.FDCWD, z.ptr, owner, owner, linux.AT.SYMLINK_NOFOLLOW)) == .SUCCESS;
+}
+
+fn effectiveCaps(on: bool) bool {
+    const header: swap.CapHeader = .{};
+    var caps: [2]linux.cap_user_data_t = undefined;
+    if (linux.errno(linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&caps))) != .SUCCESS) return false;
+    for (&caps) |*c| c.effective = if (on) c.permitted else 0;
+    return linux.errno(linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&caps))) == .SUCCESS;
+}
+
+/// Exit 0 when the preview and the rollback both name Errno 1.
+/// Exit 77 when this process cannot enter a user namespace.
+fn stickyChild(a: Allocator, root: []const u8, restored: bool, to: bool, ready: linux.fd_t, go: linux.fd_t) noreturn {
+    if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) linux.exit_group(77);
+    _ = linux.write(ready, "r", 1);
+    var b: [1]u8 = undefined;
+    if (linux.read(go, &b, 1) != 1 or b[0] != 'g') linux.exit_group(77);
+    const demo = std.fs.path.join(a, &.{ root, "software", "demo" }) catch linux.exit_group(1);
+    const intent = a.print("{s}/.1.a.swap-intent", .{demo}) catch linux.exit_group(1);
+    const got = oneRunIntentWhy(a, root, restored, to, .sticky_dir);
+    _ = effectiveCaps(true);
+    _ = giveAway(demo, 0);
+    _ = giveAway(intent, 0);
+    chmod(demo, 0o755) catch {};
+    const why = got catch linux.exit_group(1);
+    const want = a.print("rollback failed and the published tree could not be restored: cannot clear swap intent {s}: [Errno 1] Operation not permitted: '{s}'", .{ intent, intent }) catch linux.exit_group(1);
+    linux.exit_group(if (std.mem.eql(u8, want, why[0]) and std.mem.eql(u8, why[1], why[0])) 0 else 1);
+}
+
+test "a one-run preview names Errno 1 for a sticky swap-intent parent owned by another user" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]bool{ true, false }) |restored| for ([_]bool{ false, true }) |to| {
+        const root = try a.print("/tmp/esr-one-run-sticky-{d}-{}-{}", .{ linux.getpid(), restored, to });
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        var ready: [2]linux.fd_t = undefined;
+        var go: [2]linux.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ready, .{ .CLOEXEC = true })));
+        defer sys.close(ready[0]);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&go, .{ .CLOEXEC = true })));
+        defer sys.close(go[0]);
+        defer sys.close(go[1]);
+        const rc = linux.fork();
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc == 0) stickyChild(a, root, restored, to, ready[1], go[0]);
+        sys.close(ready[1]);
+        var b: [1]u8 = undefined;
+        const entered = linux.read(ready[0], &b, 1) == 1;
+        const mapped = entered and mapChild(a, @intCast(rc));
+        _ = linux.write(go[1], if (mapped) "g" else "n", 1);
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &status, 0);
+        const bits: u32 = @bitCast(status);
+        if (bits == 77 << 8) return error.SkipZigTest;
+        try std.testing.expectEqual(@as(u32, 0), bits);
+    };
+}
+
+test "a one-run preview names Errno 1 for an immutable or append-only swap intent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const flag_probe = try a.print("/tmp/esr-flag-probe-{d}", .{linux.getpid()});
+    defer {
+        _ = setInodeFlags(flag_probe, 0);
+        fsx.deleteTree(a, fsx.cwd, flag_probe) catch {};
+    }
+    try writeBytes(flag_probe, "x");
+    if (!setInodeFlags(flag_probe, 0x10)) return error.SkipZigTest;
+    if (!setInodeFlags(flag_probe, 0)) return error.SkipZigTest;
+    for ([_]IntentGate{ .immutable_file, .append_file, .immutable_dir, .immutable_parent }) |gate| for ([_]bool{ true, false }) |restored| for ([_]bool{ false, true }) |to| {
+        const root = try a.print("/tmp/esr-one-run-flag-{d}-{s}-{}-{}", .{ linux.getpid(), @tagName(gate), restored, to });
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const why = try oneRunIntentWhy(a, root, restored, to, gate);
+        const intent = try a.print("{s}/software/demo/.1.a.swap-intent", .{root});
+        const want = try a.print("rollback failed and the published tree could not be restored: cannot clear swap intent {s}: [Errno 1] Operation not permitted: '{s}'", .{ intent, intent });
+        try std.testing.expectEqualStrings(want, why[0]);
+        try std.testing.expectEqualStrings(why[1], why[0]);
+    };
+}
+
+test "a one-run preview refuses a directory swap intent as rollback does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]bool{ true, false }) |restored| for ([_]bool{ false, true }) |to| {
+        const root = try a.print("/tmp/esr-one-run-intent-{d}-{}-{}", .{ linux.getpid(), restored, to });
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const why = try oneRunIntentWhy(a, root, restored, to, .plain_dir);
+        try std.testing.expect(std.mem.startsWith(u8, why[0], "rollback failed and the published tree could not be restored: cannot clear swap intent "));
+        try std.testing.expectEqualStrings(why[1], why[0]);
+    };
+}
+
+const rofs_ms_rdonly: u32 = 1;
+const rofs_ms_nosuid: u32 = 1 << 1;
+const rofs_ms_nodev: u32 = 1 << 2;
+const rofs_ms_noexec: u32 = 1 << 3;
+const rofs_ms_remount: u32 = 1 << 5;
+const rofs_ms_noatime: u32 = 1 << 10;
+const rofs_ms_nodiratime: u32 = 1 << 11;
+const rofs_ms_bind: u32 = 1 << 12;
+const rofs_ms_rec: u32 = 1 << 14;
+const rofs_ms_private: u32 = 1 << 18;
+const rofs_ms_relatime: u32 = 1 << 21;
+
+fn rofsMount(source: ?[*:0]const u8, target: [*:0]const u8, flags: u32) bool {
+    return linux.errno(linux.mount(source, target, null, flags, 0)) == .SUCCESS;
+}
+
+fn rofsWriteMap(path: []const u8, text: []const u8) bool {
+    writeBytes(path, text) catch return false;
+    return true;
+}
+
+/// Enter a user and mount namespace and bind the demo directory onto itself read-only.
+/// Returns false when this process cannot set that mount up.
+fn enterReadOnlyDemo(a: Allocator, demo: []const u8) bool {
+    const uid = linux.getuid();
+    const gid = linux.getgid();
+    if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) return false;
+    if (!rofsWriteMap("/proc/self/setgroups", "deny")) return false;
+    const uid_map = a.print("0 {d} 1\n", .{uid}) catch return false;
+    const gid_map = a.print("0 {d} 1\n", .{gid}) catch return false;
+    if (!rofsWriteMap("/proc/self/uid_map", uid_map)) return false;
+    if (!rofsWriteMap("/proc/self/gid_map", gid_map)) return false;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNS)) != .SUCCESS) return false;
+    if (!rofsMount(null, "/", rofs_ms_rec | rofs_ms_private)) return false;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, demo) catch return false;
+    if (!rofsMount(z.ptr, z.ptr, rofs_ms_bind | rofs_ms_rec)) return false;
+    const sf = fsx.statfs(demo) catch return false;
+    const flags: u64 = @bitCast(sf.flags);
+    const ST = common.fsprofile.ST;
+    var locked: u32 = 0;
+    if (flags & ST.nosuid != 0) locked |= rofs_ms_nosuid;
+    if (flags & ST.nodev != 0) locked |= rofs_ms_nodev;
+    if (flags & ST.noexec != 0) locked |= rofs_ms_noexec;
+    if (flags & ST.noatime != 0) locked |= rofs_ms_noatime;
+    if (flags & ST.nodiratime != 0) locked |= rofs_ms_nodiratime;
+    if (flags & ST.relatime != 0) locked |= rofs_ms_relatime;
+    if (!rofsMount(z.ptr, z.ptr, rofs_ms_bind | rofs_ms_remount | rofs_ms_rdonly | locked)) return false;
+    const again = fsx.statfs(demo) catch return false;
+    if (again.flags & 0x1 == 0) return false;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) return false;
+    if (!rofsWriteMap("/proc/self/setgroups", "deny")) return false;
+    const back_uid = a.print("{d} 0 1\n", .{uid}) catch return false;
+    const back_gid = a.print("{d} 0 1\n", .{gid}) catch return false;
+    if (!rofsWriteMap("/proc/self/uid_map", back_uid)) return false;
+    if (!rofsWriteMap("/proc/self/gid_map", back_gid)) return false;
+    return true;
+}
+
+/// Preview the run named a and then roll it back, with software/demo bind-mounted read-only.
+/// The retired path has no swap intent.
+fn oneRunReadOnlyIntentWhy(a: Allocator, root: []const u8, restored: bool, to: bool) ![2][]const u8 {
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const kept = try std.fs.path.join(a, &.{ demo, ".1.t" });
+    const retired = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const module_parent = try std.fs.path.join(a, &.{ modules, "all", "demo" });
+    const module = try std.fs.path.join(a, &.{ module_parent, "1.lua" });
+    try atomic.makedirs(module_parent);
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired);
+    try stampRun(a, if (restored) retired else live, "a");
+    try writeRunJournal(a, state_root, "t", try ownerJournal(a, "t", state_root, software, modules, live, kept, module, 1, 0, false));
+    try writeRunJournal(a, state_root, "a", try ownerJournal(a, "a", state_root, software, modules, live, retired, module, 2, 0, false));
+    const journal_path = try std.fs.path.join(a, &.{ state_root, "runs", "a", "journal.json" });
+    const journal_text = try fileText(a, journal_path);
+    const intent = try a.print("{s}.swap-intent", .{retired});
+    try std.testing.expectEqualStrings("missing", kind(intent));
+    if (!enterReadOnlyDemo(a, demo)) return error.SkipZigTest;
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    const log_path = try std.fs.path.join(a, &.{ root, "rollback.log" });
+    const log_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(log_fd);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    defer _ = linux.close(@intCast(saved_out));
+    var why: [2][]const u8 = undefined;
+    for (0..2) |pass| {
+        var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+        r.spec.state_root = state_root;
+        r.spec.software = software;
+        r.spec.modules = modules;
+        if (!to) {
+            const loaded = admin.loadRunJournal(a, state_root, "a");
+            r.path = loaded.path;
+            r.journal = loaded.journal;
+        }
+        try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+        const got = if (to)
+            (if (pass == 0) previewRollbackTo(&r, "t") else rollbackTo(&r, "t"))
+        else
+            (if (pass == 0) previewRollbackRun(&r) else rollbackRun(&r));
+        try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+        try std.testing.expectError(error.NeedsIntervention, got);
+        if (pass == 0) {
+            try std.testing.expectEqual(@as(usize, 0), (try fileText(a, log_path)).len);
+            try std.testing.expectEqualStrings(journal_text, try fileText(a, journal_path));
+        }
+        why[pass] = r.why;
+    }
+    try std.testing.expectEqualStrings("missing", kind(intent));
+    return why;
+}
+
+/// The child exits 0 when the preview and the rollback both name Errno 30.
+/// It exits 77 when this process cannot bind software/demo read-only.
+fn readOnlyIntentChild(a: Allocator, root: []const u8, restored: bool, to: bool) noreturn {
+    const intent = a.print("{s}/software/demo/.1.a.swap-intent", .{root}) catch linux.exit_group(1);
+    const why = oneRunReadOnlyIntentWhy(a, root, restored, to) catch |err| {
+        linux.exit_group(if (err == error.SkipZigTest) 77 else 1);
+    };
+    const want = a.print("rollback failed and the published tree could not be restored: cannot clear swap intent {s}: [Errno 30] Read-only file system: '{s}'", .{ intent, intent }) catch linux.exit_group(1);
+    linux.exit_group(if (std.mem.eql(u8, want, why[0]) and std.mem.eql(u8, why[1], why[0])) 0 else 1);
+}
+
+test "a one-run preview names Errno 30 for a missing swap intent on a read-only mount" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_]bool{ true, false }) |restored| for ([_]bool{ false, true }) |to| {
+        const root = try a.print("/tmp/esr-one-run-rofs-{d}-{}-{}", .{ linux.getpid(), restored, to });
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const rc = linux.fork();
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        if (rc == 0) readOnlyIntentChild(a, root, restored, to);
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &status, 0);
+        const bits: u32 = @bitCast(status);
+        if (bits == 77 << 8) return error.SkipZigTest;
+        try std.testing.expectEqual(@as(u32, 0), bits);
+    };
+}
+
+test "rollback --dry-run refuses a run that is not complete" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const journal = Py{ .dict = try a.dupe(Py.Entry, &.{
+        .{ .key = "run_id", .value = Py.s("r1") },
+        .{ .key = "state", .value = Py.s("failed") },
+    }) };
+    const env: probe.Env = .{ .envp = empty_envp };
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var r = testRun(a, &ctx, env, journal);
+    try std.testing.expectError(error.Refused, previewRollbackRun(&r));
+    try std.testing.expect(std.mem.indexOf(u8, r.why, "only a complete run can roll back") != null);
 }
 
 test "relsFromDryRun" {
@@ -5577,6 +6791,240 @@ test "rollback --to keeps the newest run's require_exchange" {
     try std.testing.expect((try outside_it.next()) == null);
 }
 
+test "a chain preview refuses an unreadable swap intent on a later retired path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-chain-intent-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired_a = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ demo, ".1.b" });
+    const retired_c = try std.fs.path.join(a, &.{ demo, ".1.c" });
+    const module_parent = try std.fs.path.join(a, &.{ modules, "all", "demo" });
+    const module = try std.fs.path.join(a, &.{ module_parent, "1.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired_a);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(retired_c);
+    try atomic.makedirs(module_parent);
+    try stampRun(a, retired_a, "t");
+    try stampRun(a, retired_b, "a");
+    try stampRun(a, retired_c, "b");
+    try stampRun(a, live, "c");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" }), "ta\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" }), "ay\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" }), "be\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "ce\n");
+    const ids = [_]struct { id: []const u8, retired: []const u8, completed: i64 }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1 },
+        .{ .id = "a", .retired = retired_a, .completed = 2 },
+        .{ .id = "b", .retired = retired_b, .completed = 3 },
+        .{ .id = "c", .retired = retired_c, .completed = 4 },
+    };
+    for (ids) |one| try writeRunJournal(a, state_root, one.id, try ownerJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, 0, false));
+    const intent = try a.print("{s}.swap-intent", .{retired_c});
+    try writeBytes(intent, "nope\n");
+    var before: [4][]const u8 = undefined;
+    for (ids, 0..) |one, i| before[i] = try fileText(a, try std.fs.path.join(a, &.{ state_root, "runs", one.id, "journal.json" }));
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var previewing = testRun(a, &ctx, env, .{ .dict = &.{} });
+    previewing.spec.state_root = state_root;
+    previewing.spec.software = software;
+    previewing.spec.modules = modules;
+    const log_path = try std.fs.path.join(a, &.{ root, "rollback.log" });
+    const log_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+    const preview = previewRollbackTo(&previewing, "t");
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+    _ = linux.close(@intCast(saved_out));
+    sys.close(log_fd);
+    try std.testing.expectError(error.NeedsIntervention, preview);
+    const want = try a.print("unreadable swap intent for {s}", .{retired_c});
+    try std.testing.expectEqualStrings(want, previewing.why);
+    try std.testing.expectEqual(@as(usize, 0), (try fileText(a, log_path)).len);
+    for (ids, 0..) |one, i| {
+        const now_text = try fileText(a, try std.fs.path.join(a, &.{ state_root, "runs", one.id, "journal.json" }));
+        try std.testing.expectEqualStrings(before[i], now_text);
+    }
+    try std.testing.expectEqualStrings("nope\n", try fileText(a, intent));
+    try std.testing.expectEqualStrings("ce\n", try fileText(a, try std.fs.path.join(a, &.{ live, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("ta\n", try fileText(a, try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("ay\n", try fileText(a, try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" })));
+    try std.testing.expectEqualStrings("be\n", try fileText(a, try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" })));
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    const real_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const real_saved = linux.dup(1);
+    try std.testing.expect(linux.errno(real_saved) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(real_fd), 1)) == .SUCCESS);
+    const real = rollbackTo(&rolling, "t");
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(real_saved), 1)) == .SUCCESS);
+    _ = linux.close(@intCast(real_saved));
+    sys.close(real_fd);
+    try std.testing.expectError(error.NeedsIntervention, real);
+    try std.testing.expectEqualStrings(rolling.why, previewing.why);
+}
+
+test "a chain preview reads a later swap intent when the live tree sits on a hold" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try a.print("/tmp/esr-chain-intent-hold-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired_a = try std.fs.path.join(a, &.{ demo, ".1.a" });
+    const retired_b = try std.fs.path.join(a, &.{ demo, ".1.b" });
+    const retired_c = try std.fs.path.join(a, &.{ demo, ".1.c" });
+    const module_parent = try std.fs.path.join(a, &.{ modules, "all", "demo" });
+    const module = try std.fs.path.join(a, &.{ module_parent, "1.lua" });
+    try atomic.makedirs(live);
+    try atomic.makedirs(retired_a);
+    try atomic.makedirs(retired_b);
+    try atomic.makedirs(retired_c);
+    try atomic.makedirs(module_parent);
+    try stampRun(a, retired_a, "t");
+    try stampRun(a, retired_b, "a");
+    try stampRun(a, retired_c, "b");
+    try stampRun(a, live, "c");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_a, "PAYLOAD" }), "ta\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_b, "PAYLOAD" }), "ay\n");
+    try writeBytes(try std.fs.path.join(a, &.{ retired_c, "PAYLOAD" }), "be\n");
+    try writeBytes(try std.fs.path.join(a, &.{ live, "PAYLOAD" }), "ce\n");
+    const ids = [_]struct { id: []const u8, retired: []const u8, completed: i64 }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1 },
+        .{ .id = "a", .retired = retired_a, .completed = 2 },
+        .{ .id = "b", .retired = retired_b, .completed = 3 },
+        .{ .id = "c", .retired = retired_c, .completed = 4 },
+    };
+    for (ids) |one| try writeRunJournal(a, state_root, one.id, try ownerJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, 0, false));
+    const hold = try a.print("{s}{s}", .{ retired_c, swap.fallback_hold_suffix });
+    try sys.renameat(fsx.cwd, live, fsx.cwd, hold);
+    const intent = try a.print("{s}.swap-intent", .{retired_c});
+    try writeBytes(intent, "nope\n");
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    var previewing = testRun(a, &ctx, env, .{ .dict = &.{} });
+    previewing.spec.state_root = state_root;
+    previewing.spec.software = software;
+    previewing.spec.modules = modules;
+    const log_path = try std.fs.path.join(a, &.{ root, "rollback.log" });
+    const log_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+    const preview = previewRollbackTo(&previewing, "t");
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+    try std.testing.expectError(error.NeedsIntervention, preview);
+    const want = try a.print("unreadable swap intent for {s}", .{retired_c});
+    try std.testing.expectEqualStrings(want, previewing.why);
+    try std.testing.expectEqual(@as(usize, 0), (try fileText(a, log_path)).len);
+    try std.testing.expectEqualStrings("missing", kind(live));
+    try std.testing.expectEqualStrings("dir", kind(hold));
+    try std.testing.expectEqualStrings("nope\n", try fileText(a, intent));
+    var rolling = testRun(a, &ctx, env, .{ .dict = &.{} });
+    rolling.spec.state_root = state_root;
+    rolling.spec.software = software;
+    rolling.spec.modules = modules;
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+    const real = rollbackTo(&rolling, "t");
+    try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+    _ = linux.close(@intCast(saved_out));
+    sys.close(log_fd);
+    try std.testing.expectError(error.NeedsIntervention, real);
+    try std.testing.expectEqualStrings(rolling.why, previewing.why);
+}
+
+const IntentKind = enum { symlink, directory };
+
+/// Preview and then roll back to t over runs a, b and c, whose retired paths
+/// hold the trees `stamps` names, with a bad intent beside retired path `at`.
+fn chainIntentWhy(a: Allocator, root: []const u8, stamps: [4][]const u8, at: usize, bad: IntentKind) ![2][]const u8 {
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const modules = try std.fs.path.join(a, &.{ root, "modules" });
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    const demo = try std.fs.path.join(a, &.{ software, "demo" });
+    const live = try std.fs.path.join(a, &.{ demo, "1" });
+    const retired = [_][]const u8{
+        try std.fs.path.join(a, &.{ demo, ".1.a" }),
+        try std.fs.path.join(a, &.{ demo, ".1.b" }),
+        try std.fs.path.join(a, &.{ demo, ".1.c" }),
+    };
+    const module_parent = try std.fs.path.join(a, &.{ modules, "all", "demo" });
+    const module = try std.fs.path.join(a, &.{ module_parent, "1.lua" });
+    try atomic.makedirs(module_parent);
+    for ([_][]const u8{ retired[0], retired[1], retired[2], live }, stamps) |dir, id| {
+        try atomic.makedirs(dir);
+        try stampRun(a, dir, id);
+    }
+    const ids = [_]struct { id: []const u8, retired: []const u8, completed: i64 }{
+        .{ .id = "t", .retired = try std.fs.path.join(a, &.{ demo, ".1.t" }), .completed = 1 },
+        .{ .id = "a", .retired = retired[0], .completed = 2 },
+        .{ .id = "b", .retired = retired[1], .completed = 3 },
+        .{ .id = "c", .retired = retired[2], .completed = 4 },
+    };
+    for (ids) |one| try writeRunJournal(a, state_root, one.id, try ownerJournal(a, one.id, state_root, software, modules, live, one.retired, module, one.completed, 0, false));
+    const intent = try a.print("{s}.swap-intent", .{retired[at]});
+    switch (bad) {
+        .symlink => try linkTo("/nonexistent", intent),
+        .directory => try atomic.makedirs(intent),
+    }
+    const env = testEnv();
+    var ctx: admin.Ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
+    const log_path = try std.fs.path.join(a, &.{ root, "rollback.log" });
+    const log_fd = try sys.openat(fsx.cwd, log_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(log_fd);
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    defer _ = linux.close(@intCast(saved_out));
+    var why: [2][]const u8 = undefined;
+    for (0..2) |pass| {
+        var r = testRun(a, &ctx, env, .{ .dict = &.{} });
+        r.spec.state_root = state_root;
+        r.spec.software = software;
+        r.spec.modules = modules;
+        try std.testing.expect(linux.errno(linux.dup2(@intCast(log_fd), 1)) == .SUCCESS);
+        const got = if (pass == 0) previewRollbackTo(&r, "t") else rollbackTo(&r, "t");
+        try std.testing.expect(linux.errno(linux.dup2(@intCast(saved_out), 1)) == .SUCCESS);
+        try std.testing.expectError(error.NeedsIntervention, got);
+        if (pass == 0) try std.testing.expectEqual(@as(usize, 0), (try fileText(a, log_path)).len);
+        why[pass] = r.why;
+    }
+    try std.testing.expectEqualStrings(if (bad == .symlink) "symlink" else "dir", kind(intent));
+    return why;
+}
+
+test "a chain preview refuses a swap intent it cannot read and one it cannot clear" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const linked = try a.print("/tmp/esr-chain-intent-link-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, linked) catch {};
+    const read = try chainIntentWhy(a, linked, .{ "t", "a", "b", "c" }, 2, .symlink);
+    try std.testing.expect(std.mem.startsWith(u8, read[0], "cannot read swap intent "));
+    try std.testing.expect(std.mem.indexOf(u8, read[0], "[Errno ") != null);
+    try std.testing.expectEqualStrings(read[1], read[0]);
+    // Run a already sits at its retired path, so rollbackTo clears that pair's intent instead of swapping it.
+    const done = try a.print("/tmp/esr-chain-intent-done-{d}", .{linux.getpid()});
+    defer fsx.deleteTree(a, fsx.cwd, done) catch {};
+    const cleared = try chainIntentWhy(a, done, .{ "a", "t", "b", "c" }, 0, .directory);
+    try std.testing.expect(std.mem.startsWith(u8, cleared[0], "cannot clear swap intent "));
+    try std.testing.expectEqualStrings(cleared[1], cleared[0]);
+}
+
 fn ownerJournal(
     a: Allocator,
     run_id: []const u8,
@@ -5970,11 +7418,11 @@ fn childRollback(a: Allocator, state_root: []const u8, point: KillPoint, ready: 
         var items = [_:null]?[*:0]const u8{ at, rd, secs };
         const env: probe.Env = .{ .envp = &items };
         ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
-        linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null));
+        linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null, false));
     }
     const env = testEnv();
     ctx = .{ .a = a, .env = env, .pause = .{ .env = env } };
-    linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null));
+    linux.exit_group(admin.rollback(&ctx, state_root, "r1", null, false, null, false));
 }
 
 fn reap(child: linux.pid_t, status: *i32) !void {
@@ -6115,7 +7563,7 @@ fn runGc(ctx: *admin.Ctx) u8 {
 }
 
 fn runRollback(ctx: *admin.Ctx) u8 {
-    return admin.rollback(ctx, gc_state, "r1", null, false, null);
+    return admin.rollback(ctx, gc_state, "r1", null, false, null, false);
 }
 
 var gc_state: []const u8 = "";

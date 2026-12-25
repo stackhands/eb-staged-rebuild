@@ -966,6 +966,42 @@ pub fn deliver(a: Allocator, env_envp: common.proc.Envp, run_dir: []const u8, co
     return &.{};
 }
 
+/// previewLedger: the outbox of a run, read without delivering it.
+/// An acknowledged event is checked against the ledger.
+/// An event that is not acknowledged is marked acknowledged in the returned value and is not written back.
+pub fn previewLedger(a: Allocator, run_dir: []const u8, config: Py, why: *[]const u8) Error!Py {
+    const data = try load(a, run_dir, why);
+    const listed = pyfmt.get(data, "events") orelse Py{ .list = &.{} };
+    if (listed != .list) {
+        why.* = "outbox events is not a list";
+        return error.NeedsIntervention;
+    }
+    const events = try a.dupe(Py, listed.list);
+    for (events) |*ev| {
+        const receipt = pyfmt.get(ev.*, "receipt");
+        if (std.mem.eql(u8, s(pyfmt.get(ev.*, "status")), "acknowledged") and receipt != null and receipt.? != .null) {
+            try requireAck(a, config, ev.*, why);
+            continue;
+        }
+        const id = s(pyfmt.get(ev.*, "event_id"));
+        _ = pyfmt.get(ev.*, "record") orelse {
+            why.* = try a.print("outbox event {s} has no record", .{id});
+            return error.Refused;
+        };
+        const seq_v = pyfmt.get(ev.*, "seq") orelse Py{ .int = 0 };
+        if (seq_v != .int or seq_v.int < 0) {
+            why.* = try a.print("outbox event {s} seq is not a non-negative integer", .{id});
+            return error.Refused;
+        }
+        ev.* = dictSet(a, ev.*, "status", Py.s("acknowledged"));
+        if (receipt == null or receipt.? == .null) {
+            const receipt_id = pyfmt.get(pyfmt.get(pyfmt.get(ev.*, "record") orelse Py{ .dict = &.{} }, "build") orelse Py{ .dict = &.{} }, "event_id") orelse Py.s(id);
+            ev.* = dictSet(a, ev.*, "receipt", dictSet(a, .{ .dict = &.{} }, "id", receipt_id));
+        }
+    }
+    return dictSet(a, data, "events", .{ .list = events });
+}
+
 fn requireAck(a: Allocator, config: Py, ev: Py, why: *[]const u8) Error!void {
     const id = s(pyfmt.get(ev, "event_id"));
     const receipt = pyfmt.get(ev, "receipt") orelse {

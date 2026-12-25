@@ -2,14 +2,15 @@
 const std = @import("std");
 const zon = @import("build.zig.zon");
 
-fn addReadHashedLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
+/// `refused` is text from Lean's error at the claim a broken file breaks, or null for the model.
+fn addReadHashedLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, refused: ?[]const u8) void {
     const run = b.addSystemCommand(&.{ "lean", file });
     run.setCwd(b.path("formal"));
     run.has_side_effects = true;
     run.step.dependOn(pin);
-    if (broken) {
+    if (refused) |text| {
         run.expectExitCode(1);
-        run.expectStdOutMatch("Tactic `decide` proved that the proposition");
+        run.expectStdOutMatch(text);
     }
     step.dependOn(&run.step);
 }
@@ -109,18 +110,19 @@ pub fn build(b: *std.Build) void {
     lean_pin.has_side_effects = true;
     lean_pin.expectStdOutMatch("Lean (version 4.34.1,");
     formal.dependOn(&lean_pin.step);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed.lean", false);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-retained-broken.lean", true);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-limit-broken.lean", true);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-unkept-broken.lean", true);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-chunked-broken.lean", true);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-cap-broken.lean", true);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-retained-broken.lean", "ih : ∀ (kept : List Nat), retainAll true kept cs");
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-limit-broken.lean", "omega could not prove the goal");
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-unkept-broken.lean", "ih : retainAll false [] cs = []");
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-chunked-broken.lean", "h.update s cs.flatten = h.update s (c ++ cs.flatten)");
+    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-cap-broken.lean", "⊢ total + n < moduleByteLimit");
     const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed.cfg", ".zig-cache/tlc-readhashed", 0, "");
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-broken.cfg", ".zig-cache/tlc-readhashed-broken", 12, "Invariant RetainedEqualsHashed is violated.");
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-nolimit.cfg", ".zig-cache/tlc-readhashed-nolimit", 12, "Invariant WithinLimit is violated.");
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-keepsunkept.cfg", ".zig-cache/tlc-readhashed-keepsunkept", 12, "Invariant DroppedWhenNotKept is violated.");
     addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-reread.cfg", ".zig-cache/tlc-readhashed-reread", 12, "Invariant HashedIsPrefix is violated.");
+    addReadHashedTlc(b, formal, tla_jar, "formal/ReadHashed-type-broken.cfg", ".zig-cache/tlc-readhashed-type", 12, "Invariant TypeOK is violated.");
 
     const unit = b.addTest(.{ .root_module = mod });
     b.step("test", "Run the Zig unit tests").dependOn(&b.addRunArtifact(unit).step);
