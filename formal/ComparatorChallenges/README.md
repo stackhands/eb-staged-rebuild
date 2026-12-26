@@ -13,6 +13,7 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `Module.lean` | `root_is_earliest_assignment`, `root_absent_without_assignment`, `rewrite_keeps_marker`, `rewrite_moves_old`, `oracle_follows_masked_boundary` |
 | `Journal.lean` | `journal_accepts_schema_two_or_four`, `ledger_journal_needs_swap`, `config_needs_absolute_path`, `str_of_text_is_raw`, `str_matches_repr_off_text` |
 | `Walk.lean` | `under_refuses_climb`, `under_stops_at_link`, `unescape_decodes_space`, `unescape_keeps_length` |
+| `ListSize.lean` | `link_adds_nothing`, `second_name_counted_once`, `other_mount_adds_nothing`, `total_is_sum_of_listed`, `plain_listing_without_size`, `short_s_stays_state_root`, `finished_walks_leave_no_ledger` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 

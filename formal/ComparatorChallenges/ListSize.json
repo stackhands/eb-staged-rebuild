@@ -1,0 +1,20 @@
+{
+  "challenge_module": "ComparatorChallenges.ListSize",
+  "solution_module": "ListSize",
+  "theorem_names": [
+    "link_adds_nothing",
+    "second_name_counted_once",
+    "other_mount_adds_nothing",
+    "total_is_sum_of_listed",
+    "plain_listing_without_size",
+    "short_s_stays_state_root",
+    "finished_walks_leave_no_ledger"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

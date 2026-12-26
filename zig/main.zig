@@ -14,6 +14,7 @@ const probe = @import("probe.zig");
 const admin = @import("admin.zig");
 const engine = @import("engine.zig");
 const generations = @import("generations.zig");
+const listsize = @import("listsize.zig");
 const build_options = @import("build_options");
 const pathwalk = @import("pathwalk.zig");
 const forward_mod = @import("forward.zig");
@@ -136,7 +137,7 @@ const list_help = list_usage ++
 /// Help and `--unpublished` use the new usage, and so does a unique prefix of
 /// `--help` or `--unpublished`: argparse accepts the prefix as that option.
 /// Any other `list` invocation keeps the usage develop prints, so
-/// `--json` without `--unpublished` stays an unrecognized argument.
+/// `--json` without `--unpublished` or `--size` stays an unrecognized argument.
 /// A following token of `--state-root` is its value, and so is the token
 /// after a unique prefix of that option: argparse accepts the prefix as
 /// `--state-root`. `-h`, `--help` and `--unpublished` in that position are
@@ -176,16 +177,93 @@ fn newListOption(arg: []const u8) bool {
 }
 
 /// True when argparse reads `arg` as `--state-root` and takes the next token
-/// as its value. A unique prefix counts. The other long options on `list` are
-/// `--help`, `--unpublished` and `--json`, and none shares a prefix with
-/// `state-root`. `--state-root=VALUE` already holds the value, so the next
-/// token is not one.
+/// as its value. A unique prefix counts, including `--s`.
+/// `--si` is not a prefix of `state-root`, and `--help` is not one.
+/// `--state-root=VALUE` already holds the value, so the next token is not one.
 fn stateRootOption(arg: []const u8) bool {
     if (!std.mem.startsWith(u8, arg, "--") or std.mem.indexOfScalar(u8, arg, '=') != null) return false;
     const name = arg[2..];
     if (name.len == 0 or std.mem.startsWith(u8, "help", name)) return false;
     return std.mem.startsWith(u8, "state-root", name);
 }
+const list_usage_size =
+    \\usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT [--unpublished]
+    \\                              [--size] [--json]
+    \\
+;
+const list_help_size = list_usage_size ++
+    \\
+    \\options:
+    \\  -h, --help            show this help message and exit
+    \\  --state-root STATE_ROOT
+    \\  --unpublished         list each generation that was never published
+    \\  --size                print the bytes each listed install occupies
+    \\  --json                print that listing as one JSON document
+    \\
+;
+
+/// True when `arg` names `--size`.
+/// `--size`, `--siz` and `--si`, with or without `=VALUE`, name it.
+/// `--s` does not: it stays a prefix of `--state-root`.
+fn sizeOption(arg: []const u8) bool {
+    if (!std.mem.startsWith(u8, arg, "--")) return false;
+    const body = arg[2..];
+    const name = body[0 .. std.mem.indexOfScalar(u8, body, '=') orelse body.len];
+    return name.len >= 2 and std.mem.startsWith(u8, "size", name);
+}
+
+/// True when a `list` invocation names `--size`.
+/// The token after `--state-root` or a prefix of it is its value, and
+/// nothing after `--` is an option.
+/// Any other `list` invocation keeps the usage and the options develop has.
+fn listAsksSize(args: []const []const u8) bool {
+    var seen_list = false;
+    var value = false;
+    for (args) |arg| {
+        if (!seen_list) {
+            if (std.mem.eql(u8, arg, "list")) seen_list = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (value) {
+            value = false;
+            continue;
+        }
+        if (stateRootOption(arg)) {
+            value = true;
+            continue;
+        }
+        if (sizeOption(arg)) return true;
+    }
+    return false;
+}
+
+/// `args` with each `--s` and `--s=VALUE` of `list` spelled as `--state-root`,
+/// so `--s` keeps naming `--state-root` beside `--size`.
+fn keepShortStateRoot(a: Allocator, args: []const []const u8) []const []const u8 {
+    const out = a.dupe([]const u8, args) catch oom();
+    var seen_list = false;
+    var value = false;
+    for (out) |*arg| {
+        if (!seen_list) {
+            if (std.mem.eql(u8, arg.*, "list")) seen_list = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg.*, "--")) break;
+        if (value) {
+            value = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg.*, "--s")) {
+            arg.* = "--state-root";
+        } else if (std.mem.startsWith(u8, arg.*, "--s=")) {
+            arg.* = std.mem.concat(a, u8, &.{ "--state-root", arg.*[3..] }) catch oom();
+        }
+        if (stateRootOption(arg.*)) value = true;
+    }
+    return out;
+}
+
 const resolve_usage = "usage: eb-staged-rebuild resolve [-h] module\n";
 const resolve_help = resolve_usage ++
     \\
@@ -1258,6 +1336,7 @@ fn cmdVerify(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
 fn cmdList(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     const sr = StateRoot.of(env, list_usage_plain, list_help_plain);
     const state_root = stateRootOf(sub, sr);
+    if (sub.seen("size")) return cmdListSize(a, sub, state_root);
     if (sub.seen("unpublished")) {
         const root = admin.abspath(a, state_root);
         const rows = generations.unpublished(a, root, listJournals(a, root));
@@ -1272,6 +1351,35 @@ fn cmdList(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     }
     const journals = listJournals(a, state_root);
     cli.put(1, generations.print(a, generations.collect(a, journals)));
+    return 0;
+}
+
+/// `list --size` and `list --unpublished --size`: the listing of `list`
+/// with the bytes of each listed install, and with `--json` one JSON
+/// document that carries those bytes.
+fn cmdListSize(a: Allocator, sub: *const argparse.Parsed, state_root: []const u8) u8 {
+    if (sub.seen("unpublished")) {
+        const root = admin.abspath(a, state_root);
+        const rows = generations.unpublished(a, root, listJournals(a, root));
+        const sizes = listsize.unpublishedSizes(a, rows);
+        if (sub.seen("json")) {
+            const out = json.dumps(a, listsize.unpublishedSizedDocument(a, rows, sizes), 2, true) catch return 1;
+            cli.put(1, out);
+            cli.put(1, "\n");
+            return 0;
+        }
+        cli.put(1, listsize.printUnpublishedSized(a, rows, sizes));
+        return 0;
+    }
+    const found = generations.collect(a, listJournals(a, state_root));
+    const sizes = listsize.groupSizes(a, found);
+    if (sub.seen("json")) {
+        const out = json.dumps(a, listsize.sizedDocument(a, found, sizes), 2, true) catch return 1;
+        cli.put(1, out);
+        cli.put(1, "\n");
+        return 0;
+    }
+    cli.put(1, listsize.printSized(a, found, sizes));
     return 0;
 }
 
@@ -1332,10 +1440,14 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
     const retire_sr = StateRoot.of(env, retire_usage, retire_help);
     const verify_sr = StateRoot.of(env, verify_usage, verify_help);
     const list_new = listShowsNewOptions(args);
-    const list_sr = if (list_new)
+    const list_size = listAsksSize(args);
+    const list_sr = if (list_size)
+        StateRoot.of(env, list_usage_size, list_help_size)
+    else if (list_new)
         StateRoot.of(env, list_usage, list_help)
     else
         StateRoot.of(env, list_usage_plain, list_help_plain);
+    const cli_args = if (list_size) keepShortStateRoot(a, args) else args;
 
     const probe_opts = [_]argparse.OptionSpec{
         .{ .name = "path", .kind = .value },
@@ -1530,11 +1642,17 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .{ .name = "unpublished", .kind = .flag },
         .{ .name = "json", .kind = .flag },
     };
+    const list_opts_size = [_]argparse.OptionSpec{
+        stateOpt(list_sr.default != null),
+        .{ .name = "unpublished", .kind = .flag },
+        .{ .name = "size", .kind = .flag },
+        .{ .name = "json", .kind = .flag },
+    };
     const list_spec = argparse.CommandSpec{
         .prog = prog ++ " list",
         .usage = list_sr.usage,
         .help = list_sr.help,
-        .options = if (list_new) &list_opts_new else &list_opts_plain,
+        .options = if (list_size) &list_opts_size else if (list_new) &list_opts_new else &list_opts_plain,
     };
 
     const resolve_pos = [_]argparse.PositionalSpec{.{ .name = "module" }};
@@ -1568,7 +1686,7 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .subcommand_dest = "command",
     };
 
-    var outcome = argparse.parse(a, &top, args) catch oom();
+    var outcome = argparse.parse(a, &top, cli_args) catch oom();
     switch (outcome) {
         .action_done, .usage_error => exitParse(a, &outcome),
         .ok => |*parsed| {
@@ -1636,6 +1754,7 @@ test {
     _ = @import("verify.zig");
     _ = @import("inuse.zig");
     _ = generations;
+    _ = listsize;
     _ = admin;
     _ = engine;
     _ = modulefile;
@@ -2058,4 +2177,95 @@ test "ownedJournals names each run directory, and listJournals reads a journal o
     const plain = listJournals(a, root);
     try std.testing.expectEqual(@as(usize, 2), plain.len);
     try std.testing.expectEqualStrings("r2", pyfmt.get(plain[1], "run_id").?.str);
+}
+
+test "listAsksSize reads --size and leaves --s to --state-root" {
+    try std.testing.expect(listAsksSize(&.{ "list", "--size" }));
+    try std.testing.expect(listAsksSize(&.{ "list", "--state-root", "/st", "--siz" }));
+    try std.testing.expect(listAsksSize(&.{ "list", "--si", "--state-root", "/st" }));
+    try std.testing.expect(listAsksSize(&.{ "list", "--size=1" }));
+    try std.testing.expect(!listAsksSize(&.{ "list", "--s", "/st" }));
+    try std.testing.expect(!listAsksSize(&.{ "list", "--s=/st" }));
+    try std.testing.expect(!listAsksSize(&.{ "list", "--state-root", "--size" }));
+    try std.testing.expect(!listAsksSize(&.{ "list", "--s", "--size" }));
+    try std.testing.expect(!listAsksSize(&.{ "list", "--", "--size" }));
+    try std.testing.expect(!listAsksSize(&.{ "status", "--size" }));
+    try std.testing.expect(!listAsksSize(&.{ "list", "--sizes" }));
+    try std.testing.expect(std.mem.indexOf(u8, list_help, "--size") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_help_plain, "--size") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_help_size, "--size") != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const kept = keepShortStateRoot(a, &.{ "list", "--size", "--s", "--s", "--s=/x" });
+    try std.testing.expectEqualStrings("--state-root", kept[2]);
+    try std.testing.expectEqualStrings("--s", kept[3]);
+    try std.testing.expectEqualStrings("--state-root=/x", kept[4]);
+}
+
+test "list --size reports the bytes of each listed install" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-list-size-cli");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try mkdirList(".zig-cache");
+    try mkdirList(root);
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
+    const hidden = try std.fs.path.join(a, &.{ software, "demo", ".1.r1" });
+    try mkdirList(software);
+    try mkdirList(try std.fs.path.join(a, &.{ software, "demo" }));
+    try mkdirList(live);
+    try mkdirList(hidden);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    const body = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"r1\",\"state\":\"complete\",\"software\":\"{s}\",\"modules_plan\":[{{\"live_software\":\"{s}\",\"retired\":\"{s}\",\"published_at\":0}}]}}\n", .{ software, live, hidden });
+    try writeListJournal(a, state, "r1", body);
+    const payload = try std.fs.path.join(a, &.{ live, "PAYLOAD" });
+    const fd = try sys.openat(fsx.cwd, payload, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "12345");
+    sys.close(fd);
+    const old = try std.fs.path.join(a, &.{ hidden, "PAYLOAD" });
+    const fd2 = try sys.openat(fsx.cwd, old, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd2, "12");
+    sys.close(fd2);
+
+    var empty_env: [1:null]?[*:0]const u8 = .{null};
+    const env: probe.Env = .{ .envp = &empty_env };
+    const plain = try captureList(a, &.{ "list", "--state-root", state }, env);
+    try std.testing.expectEqual(@as(u8, 0), plain.code);
+    const plain_copy = try a.dupe(u8, plain.out);
+    const want_plain = try std.fmt.allocPrint(a, "demo/1  {s}\n" ++
+        "  live         -                     -  verify -\n" ++
+        "  original     -                     -  verify -  {s}\n", .{ live, hidden });
+    try std.testing.expectEqualStrings(want_plain, plain_copy);
+
+    const sized = try captureList(a, &.{ "list", "--s", state, "--size" }, env);
+    try std.testing.expectEqual(@as(u8, 0), sized.code);
+    const want_sized = try std.fmt.allocPrint(a, "demo/1  {s}\n" ++
+        "  live         -                     -  verify -  5 bytes\n" ++
+        "  original     -                     -  verify -  {s}  2 bytes\n" ++
+        "7 bytes in total.\n", .{ live, hidden });
+    try std.testing.expectEqualStrings(want_sized, sized.out);
+
+    const doc = try captureList(a, &.{ "list", "--state-root", state, "--size", "--json" }, env);
+    try std.testing.expectEqual(@as(u8, 0), doc.code);
+    try std.testing.expect(std.mem.indexOf(u8, doc.out, "\"kind\": \"list-size\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc.out, "\"total\": 7") != null);
+
+    const un = try std.fs.path.join(a, &.{ state, "generations" });
+    try mkdirList(un);
+    try mkdirList(try std.fs.path.join(a, &.{ un, "u1" }));
+    try writeListJournal(a, state, "u1", "{\"schema\":2,\"run_id\":\"u1\",\"state\":\"built\",\"software\":\"/sw\"}\n");
+    const staged = try std.fs.path.join(a, &.{ un, "u1", "PAYLOAD" });
+    const fd3 = try sys.openat(fsx.cwd, staged, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd3, "abc");
+    sys.close(fd3);
+    const udoc = try captureList(a, &.{ "list", "--state-root", state, "--unpublished", "--size", "--json" }, env);
+    try std.testing.expectEqual(@as(u8, 0), udoc.code);
+    try std.testing.expect(std.mem.indexOf(u8, udoc.out, "\"bytes\": 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, udoc.out, "\"total\": 3") != null);
+    const uplain = try captureList(a, &.{ "list", "--state-root", state, "--unpublished", "--json" }, env);
+    try std.testing.expect(std.mem.indexOf(u8, uplain.out, "bytes") == null);
 }

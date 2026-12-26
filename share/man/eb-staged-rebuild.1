@@ -486,7 +486,7 @@ print one JSON document
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild list'\/\fR
 usage: eb\-staged\-rebuild list [\-h] \-\-state\-root STATE_ROOT [\-\-unpublished]
-                              [\-\-json]
+                              [\-\-size] [\-\-json]
 
 .SH OPTIONS \fI\,'eb\-staged\-rebuild list'\/\fR
 .TP
@@ -494,6 +494,9 @@ usage: eb\-staged\-rebuild list [\-h] \-\-state\-root STATE_ROOT [\-\-unpublishe
 .TP
 \fB\-\-unpublished\fR
 list each generation that was never published
+.TP
+\fB\-\-size\fR
+print the bytes each listed install occupies
 .TP
 \fB\-\-json\fR
 print that listing as one JSON document

@@ -368,6 +368,27 @@ pub fn build(b: *std.Build) void {
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Module.lean");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Journal.lean");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Walk.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ListSizeModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ListSize.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ListSize.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-link.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-twice.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-mount.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-total.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-plain.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-short.lean", "is false");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize.cfg", ".zig-cache/tlc-list-size", "formal/ListSize.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-link.cfg", ".zig-cache/tlc-list-size-link", "formal/ListSize.tla", 12, "Invariant LinkAddsNothing is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-twice.cfg", ".zig-cache/tlc-list-size-twice", "formal/ListSize.tla", 12, "Invariant SecondNameCountedOnce is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-mount.cfg", ".zig-cache/tlc-list-size-mount", "formal/ListSize.tla", 12, "Invariant OtherMountAddsNothing is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-total.cfg", ".zig-cache/tlc-list-size-total", "formal/ListSize.tla", 12, "Invariant TotalIsSumOfListed is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-plain.cfg", ".zig-cache/tlc-list-size-plain", "formal/ListSize.tla", 12, "Invariant PlainListingWithoutSize is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-short.cfg", ".zig-cache/tlc-list-size-short", "formal/ListSize.tla", 12, "Invariant ShortSStaysStateRoot is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListSize-broken-type.cfg", ".zig-cache/tlc-list-size-type", "formal/ListSize.tla", 12, "Invariant TypeOK is violated.");
+    addReadHashedLean(b, formal, &lean_pin.step, "ListSize-broken-walk.lean", "Type mismatch");
+    addSpecTlc(b, formal, tla_jar, "formal/ListWalk.cfg", ".zig-cache/tlc-list-walk", "formal/ListWalk.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/ListWalk-broken-keep.cfg", ".zig-cache/tlc-list-walk-keep", "formal/ListWalk.tla", 12, "Invariant FinishedWalksLeaveNoLedger is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/ListWalk-broken-type.cfg", ".zig-cache/tlc-list-walk-type", "formal/ListWalk.tla", 12, "Invariant TypeOK is violated.");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-gate.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-link.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-safe.lean", "Tactic `decide` proved");
@@ -433,6 +454,23 @@ pub fn build(b: *std.Build) void {
     const fuzz_tests = b.addTest(.{ .root_module = fuzzModule(b, target, .ReleaseSafe, test_ops, options.createModule()) });
     const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
     b.step("fuzz-tests", "Run the fuzz tests in safe optimization, fuzzing under --fuzz").dependOn(&run_fuzz_tests.step);
+
+    const size_common = b.dependency("zig_common", .{ .target = target, .optimize = .ReleaseSafe, .@"test-ops" = test_ops });
+    const size_fuzz = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/fuzz_size_test.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "zig_common", .module = size_common.module("zig_common") },
+                .{ .name = "build_options", .module = options.createModule() },
+            },
+        }),
+        .use_llvm = true,
+    });
+    const run_size_fuzz = b.addRunArtifact(size_fuzz);
+    test_step.dependOn(&run_size_fuzz.step);
+    b.step("fuzz-size", "Run the list --size accounting fuzz test, built with LLVM").dependOn(&run_size_fuzz.step);
 
     const fuzz_limit = b.option(u32, "fuzz-limit", "Iterations of zig build fuzz, from 1 to 1000000") orelse 1000;
     if (fuzz_limit == 0 or fuzz_limit > 1_000_000) {
