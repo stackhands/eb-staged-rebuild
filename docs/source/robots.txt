@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://stackhands.github.io/eb-staged-rebuild/sitemap.xml

@@ -1,0 +1,12 @@
+# eb-staged-rebuild
+
+> Build and test a replacement EasyBuild installation before switching the live path. Keep the previous generation available for rollback.
+
+## Documentation
+
+- [Overview](https://stackhands.github.io/eb-staged-rebuild/)
+- [Tutorials](https://stackhands.github.io/eb-staged-rebuild/tutorials/index.html)
+- [How-to guides](https://stackhands.github.io/eb-staged-rebuild/howto/index.html)
+- [Reference](https://stackhands.github.io/eb-staged-rebuild/reference/index.html)
+- [Design](https://stackhands.github.io/eb-staged-rebuild/explanation/index.html)
+- [Source](https://github.com/stackhands/eb-staged-rebuild)
