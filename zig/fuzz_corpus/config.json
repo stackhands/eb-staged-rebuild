@@ -1,0 +1,1 @@
+{"eb_stack": "/usr/bin/eb-stack", "log": "/l/log", "key": "/l/key", "head": "/l/head", "actor": "a", "stack": "s", "target": "t", "action": "install", "required": true, "timeout": 30}

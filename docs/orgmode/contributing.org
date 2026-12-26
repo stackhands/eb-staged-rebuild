@@ -48,7 +48,7 @@ The ledger tests need =openssl= on =PATH= and an eb-stack 0.10.0 binary in =EB_S
 =tests/crash_matrix.py=, =tests/fail_matrix.py=, =tests/signal_harness.py= and =tests/golden_metadata.py= work the same way against =tests/golden/=.
 =.github/workflows/test.yml= has the suites CI runs.
 =COMPAT.md= records what differs from the earlier Python implementation, and [[file:reference/compatibility.org][Compatibility]] shows it.
-CI also runs =zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig= and =shellcheck -S warning= on the shell scripts.
+CI also runs =zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig tests/builders_child.zig tests/fake_lmod.zig formal/comparator_check.zig= and =shellcheck -S warning= on the shell scripts.
 
 =zig build formal= checks the Lean 4 proofs and the Temporal Logic of Actions models in =formal/=.
 Install =elan= so that =lean= is on =PATH=.
@@ -61,6 +61,12 @@ From the top of the repository, pass the model checker jar with =-Dtla2tools=/pa
 #+begin_src bash
 zig build formal -Dtla2tools=/path/to/tla2tools.jar
 #+end_src
+
+=zig build fuzz= runs the fuzz tests in safe optimization.
+=-Dfuzz-limit= sets the iteration bound from 1 to 1000000 and defaults to 1000.
+=zig build test= replays the seeds in =zig/fuzz_corpus/=.
+=zig build comparator= checks the Lean 4 solutions against =formal/ComparatorChallenges/=.
+[[file:howto/fuzz-the-staged-rebuild-inputs.org][Fuzz the staged rebuild inputs]] has the commands.
 
 ** Build the documentation
 

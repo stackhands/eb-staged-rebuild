@@ -51,7 +51,7 @@ jobs:
         with:
           version: 0.17.1
           use-cache: true
-      - run: zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig tests/builders_child.zig tests/fake_lmod.zig
+      - run: zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig tests/builders_child.zig tests/fake_lmod.zig formal/comparator_check.zig
       - name: fuse3 before the zig tests that compile faultfs
         run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config bubblewrap
       - name: user namespaces for the userns backend
@@ -61,6 +61,8 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - run: zig build test --summary all
+      - name: bounded fuzz tests
+        run: zig build fuzz --summary all
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.os == 'ubuntu-latest'
         with:

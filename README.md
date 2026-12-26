@@ -80,6 +80,10 @@ It needs `lean` from elan and `java`.
 `formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
 elan reads that pin from `formal/`.
 The first Lean run needs the network to install that toolchain.
+`zig build formal` runs `zig build comparator` in that same step.
+`zig build comparator` checks the Lean 4 theorems against `formal/ComparatorChallenges/`.
+`zig build fuzz` runs the fuzz tests in safe optimization.
+`-Dfuzz-limit` sets the fuzz bound from 1 to 1000000 and defaults to 1000.
 
 ```bash
 zig build formal -Dtla2tools=/path/to/tla2tools.jar

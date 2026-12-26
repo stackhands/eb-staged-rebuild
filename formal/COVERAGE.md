@@ -660,3 +660,28 @@ Lean rejects `module_escapes_survive` because `relay moduleLiteral = some ([113,
 The run violates `ModuleSurvives`.
 `formal/LuaQuote-broken-type.cfg` sets `LosePhase`.
 The run violates `TypeOK`.
+`formal/FuzzInputs.lean` covers the fuzz step and the parsers it checks.
+`staysInside` is in `zig/fuzz_scratch.zig`, and the `fuzz` step is in `build.zig`.
+`parseRoot` and `replacePath` are in `zig/modulefile.zig`.
+`loadJournalFd` is in `zig/main.zig`, and `loadConfig` is in `zig/publish.zig`.
+`classifyUnder` is in `zig/pathwalk.zig`.
+`unescape` is in `zig/inuse.zig`, and `str` is in `zig/pyfmt.zig`.
+`formal/FuzzInputs.lean` has 19 theorems.
+The vocabulary is in `formal/ComparatorChallenges/Model.lean`.
+Each theorem has one `formal/FuzzInputs-broken-*.lean` file.
+That file changes the model and keeps every theorem of `formal/FuzzInputs.lean`.
+`formal/ComparatorChallenges/` states the same 19 theorems as Comparator challenges.
+`zig build comparator` checks those challenges.
+
+`formal/FuzzInputs.tla` models the fuzz step and the scratch gate.
+It also models the journal schema, the ledger configuration paths and the rewrite marker.
+`formal/FuzzInputs.cfg` checks `TypeOK` and seven invariants.
+Each invariant has one `formal/FuzzInputs-broken-*.cfg` that violates it.
+
+`oracle_follows_masked_boundary` in `formal/FuzzInputs.lean` compares `oracleModel` with `replaceModel`.
+`replaceModel` masks each existing new root with the zero byte before it reads the byte after an old root.
+`oracleModel` reads that existing new root as open.
+`formal/FuzzInputs-broken-oracle.lean` makes `oracleModel` read an existing new root as a path byte.
+`formal/ReplaceOracle.tla` models the same boundary on every text of four cells.
+`formal/ReplaceOracle.cfg` checks `TypeOK`, `OracleAgrees`, `MaskedBoundaryRewrites` and `PathBoundaryKeeps`.
+Each of those four invariants has one `formal/ReplaceOracle-broken-*.cfg` that violates it.

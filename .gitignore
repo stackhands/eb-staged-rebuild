@@ -32,3 +32,6 @@ zig-pkg/
 # Local Temporal Logic of Actions checker scratch.
 /states/
 formal/*_TTrace_*
+
+# Lake build output of the Comparator challenges.
+/formal/.lake/

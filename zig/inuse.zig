@@ -42,7 +42,8 @@ fn octal(b: u8) bool {
     return b >= '0' and b <= '7';
 }
 
-fn unescape(a: Allocator, field: []const u8) []const u8 {
+/// `field` with each octal escape of mountinfo and maps decoded to its byte.
+pub fn unescape(a: Allocator, field: []const u8) []const u8 {
     if (std.mem.findScalar(u8, field, '\\') == null) return field;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
@@ -149,7 +150,8 @@ fn readlink(a: Allocator, path: []const u8, limit: usize) LinkRead {
     return .{ .got = .{ .path = a.dupe(u8, buf[0..n]) catch oom(), .filled = n == buf.len } };
 }
 
-const Id = struct { dev: u64, ino: u64 };
+/// A device and an inode.
+pub const Id = struct { dev: u64, ino: u64 };
 
 /// Test-only errno for the overlong-path check. `SUCCESS` runs the check.
 const seam = if (builtin.is_test) struct {
@@ -527,7 +529,7 @@ fn numbers(a: Allocator, directory: []const u8) Listing {
 
 /// The pathname of a /proc/PID/maps line: what follows its first five
 /// fields, or null when nothing does.
-fn mapped(line: []const u8) ?[]const u8 {
+pub fn mapped(line: []const u8) ?[]const u8 {
     var i: usize = 0;
     for (0..5) |_| {
         while (i < line.len and std.ascii.isWhitespace(line[i])) i += 1;
@@ -547,7 +549,8 @@ fn parseMapDev(token: []const u8) ?u64 {
     return (@as(u64, major) << 32) | minor;
 }
 
-fn mapDevIno(line: []const u8) ?Id {
+/// The device and inode of a /proc/PID/maps line, or null when the line lacks them.
+pub fn mapDevIno(line: []const u8) ?Id {
     var i: usize = 0;
     var dev: ?u64 = null;
     var ino: ?u64 = null;
@@ -998,12 +1001,12 @@ pub fn classify(a: Allocator, trees: []const []const u8, procs: []const Proc) Cl
 }
 
 /// The pid-independent fields of /proc/PID/stat that holders reads.
-const StatFields = struct { flags: u64, start_ticks: u64 };
+pub const StatFields = struct { flags: u64, start_ticks: u64 };
 
 /// `flags` (field 9) and `starttime` (field 22) of a /proc/PID/stat line. The
 /// command name, field 2, sits in parentheses and may hold spaces and
 /// parentheses, so the fields count from the last closing one.
-fn parseStat(text: []const u8) ?StatFields {
+pub fn parseStat(text: []const u8) ?StatFields {
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
     var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
     var index: usize = 0;
@@ -1019,10 +1022,11 @@ fn parseStat(text: []const u8) ?StatFields {
     return null;
 }
 
-const Status = struct { name: []const u8, uid: u32 };
+/// The Name and the real user id of a /proc/PID/status text.
+pub const Status = struct { name: []const u8, uid: u32 };
 
 /// The `Name` and the real user id of a /proc/PID/status text.
-fn parseStatus(text: []const u8) ?Status {
+pub fn parseStatus(text: []const u8) ?Status {
     var name: ?[]const u8 = null;
     var uid: ?u32 = null;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -1037,7 +1041,7 @@ fn parseStatus(text: []const u8) ?Status {
 }
 
 /// The boot time in seconds since the epoch from the text of /proc/stat.
-fn bootTime(text: []const u8) ?f64 {
+pub fn bootTime(text: []const u8) ?f64 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!startsWith(line, "btime ")) continue;

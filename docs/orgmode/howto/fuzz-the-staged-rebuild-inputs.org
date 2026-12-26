@@ -1,0 +1,37 @@
+#+TITLE: Fuzz the staged rebuild inputs
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Fuzz the staged rebuild inputs
+
+Use this to run the fuzz tests of eb-staged-rebuild.
+The tests feed arbitrary bytes to the module file parser and the value formatter.
+They also feed the ELF readers, the journal loaders and the ledger configuration loader.
+The path walkers and the /proc readers have targets of their own.
+Every test that opens a path keeps that open inside its scratch tree.
+
+** Steps
+
+1. Run the bounded fuzz step:
+
+   #+begin_src sh
+   zig build fuzz
+   #+end_src
+
+The step compiles the fuzz tests in =safe= optimization and passes =--fuzz=1000=.
+=-Dfuzz-limit=N= changes that limit, from 1 to 1000000.
+
+2. Run each fuzz test once over its corpus:
+
+   #+begin_src sh
+   zig build test
+   #+end_src
+
+The seed inputs are in =zig/fuzz_corpus/=.
+=zig/fuzz_corpus.zig= frames each seed for =std.testing.Smith.slice=.
+=staysInside= in =zig/fuzz_scratch.zig= refuses a NUL byte and an absolute path.
+It also refuses a =..= that leaves the scratch root and a symbolic link.
+The journal loaders refuse by exiting, so each journal load runs in a child process.
+=zig/fuzz_corpus/module-marker.lua= holds the marker bytes that =replacePath= once rewrote.
+=zig/fuzz_corpus/module-joined.bin= is the input where replacing =AB= joined the bytes around it into the old marker.
+The module fuzz test rewrites =ABBA= from =zig/fuzz_corpus/module-masked.bin= with old root =A= and new root =B=.
