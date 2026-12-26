@@ -1,3 +1,18 @@
+{% if api_path is defined %}
+<link rel="canonical" href="https://stackhands.github.io/eb-staged-rebuild/{{ api_path }}">
+{% if not api_description %}
+<meta name="description" content="Build and test a replacement EasyBuild installation before switching the live path. Keep the previous generation available for rollback.">
+{% endif %}
+<meta property="og:url" content="https://stackhands.github.io/eb-staged-rebuild/{{ api_path }}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ api_title or 'eb-staged-rebuild Zig API' }}">
+<meta property="og:description" content="{{ api_description or 'Build and test a replacement EasyBuild installation before switching the live path. Keep the previous generation available for rollback.' }}">
+<meta property="og:image" content="https://stackhands.github.io/eb-staged-rebuild/_static/preview.png">
+<meta property="og:image:alt" content="eb-staged-rebuild Zig API">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://stackhands.github.io/eb-staged-rebuild/_static/preview.png">
+<meta name="twitter:image:alt" content="eb-staged-rebuild Zig API">
+{% else %}
 {% if pagename in ("search", "genindex", "py-modindex") %}
   {% include "components/meta-opengraph.html" %}
 {% endif %}
@@ -18,6 +33,7 @@
   "codeRepository": "https://github.com/stackhands/eb-staged-rebuild"
 }
 </script>
+{% endif %}
 {% endif %}
 <!-- antics:begin -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="6791b3a0643a464c8a0775780a728e39" data-errors="true"></script>
