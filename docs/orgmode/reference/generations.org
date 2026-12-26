@@ -63,9 +63,34 @@ Only =example-6= ran with =--verify=, so the other runs have no result of the ch
 ** Not listed
 
 - A hidden tree that =gc= removed.
-- A run's generation that was never published, which stays under =generations/=.
+- A run's generation that was never published stays under =generations/=, and =list --unpublished= lists it.
 - The new tree of a run that has not finished publishing it, which can wait at the run's hidden name while the run is =built= or =publishing=.
 - A journal entry without a software tree, a stable path or a hidden name.
+
+** list --unpublished
+
+=list --unpublished= lists each generation a run left under =generations/= and that =list= leaves out.
+The generation is =<state-root>/generations/RUN_ID=.
+The journal is a rebuild, and a retire record and a forward record are left out.
+The run id is one plain path component: it is not empty, =.= or =..=, and it contains no slash and no null byte.
+Its state is not =complete=, =rolled_back= or =rolling_back=.
+That includes =created=, =building=, =built=, =failed= and =publishing=.
+The path is a real directory.
+A symlink at that path is left out.
+The rows are sorted by run id as text, so =r10= comes before =r2=.
+Each line is the journal state, left-aligned in a field of 12 columns, then one space, the run id, two spaces, and the absolute path.
+That path stays absolute when =--state-root= is relative.
+=list --unpublished= reads the run journals from the absolute state root the generation path is joined onto.
+A =..= is dropped without following a symbolic link, so a =..= that crosses a symbolic link, and a missing component before =..=, read the journals of that directory.
+=list= without =--unpublished= reads the state root as given.
+A unique prefix of =--help= or =--unpublished= with no equals sign is that option.
+The listing is read-only, takes no lock, and leaves the state root unchanged.
+With no such generation it prints =no unpublished generations=.
+=--json= prints that listing as one JSON document, with sorted keys, indented by two spaces, and a single trailing newline.
+The document is ={"generations": [...]}=.
+Each object has =path=, =run_id= and =state=.
+=--json= without =--unpublished= is still an unrecognized argument.
+Omitting =--unpublished= leaves the listing =list= prints.
 
 ** What gc keeps
 

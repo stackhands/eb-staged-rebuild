@@ -4,9 +4,8 @@
 
 * Machine-readable command output
 
-=probe --json=, =gc --json= and =status --json= print one JSON document on
-stdout on success. =resolve= prints one JSON document when it can read the
-path.
+=probe --json=, =gc --json=, =status --json= and =list --unpublished --json= print one JSON document on stdout on success.
+=resolve= prints one JSON document when it can read the path.
 
 ** JSON Schema files
 
@@ -17,15 +16,22 @@ Draft 2020-12 schemas live beside this page:
 | =probe --json= | =json/probe.schema.json= | Capability report for the chosen directory and EasyBuild command |
 | =gc --json= | =json/gc.schema.json= | One object with an =actions= array; no actions produce ={"actions": []}= |
 | =status --json= | =json/status.schema.json= | One object with a =runs= array; an empty root is ={"runs": []}= |
+| =list --unpublished --json= | =json/list-unpublished.schema.json= | One object with a =generations= array; none left is ={"generations": []}= |
 
-On success, =probe --json=, =gc --json= and =status --json= print one
-document with keys sorted, indented by two spaces, and a single trailing
-newline.
+On success, =probe --json=, =gc --json=, =status --json= and =list --unpublished --json= print one document with keys sorted, indented by two spaces, and a single trailing newline.
+
+** =list --unpublished --json=
+
+The document has one key, =generations=.
+Each generation object has =path=, =run_id= and =state=.
+=path= is the absolute path of =<state-root>/generations/RUN_ID=, including when =--state-root= is relative.
+=state= is the journal state, and it is not =complete=, =rolled_back= or =rolling_back=.
+An empty listing is ={"generations": []}=, and the exit status is still 0.
+The read leaves the state root unchanged.
 
 ** =resolve=
 
-=resolve= prints JSON with sorted keys, indented by two spaces, when the path
-was read.
+=resolve= prints JSON with sorted keys, indented by two spaces, when the path was read.
 It has no =--json= flag: the document is the only output.
 A missing or incomplete installation still prints the document and exits 1.
 
@@ -38,6 +44,8 @@ Usage errors exit 2 before any JSON is printed.
 | =probe --json= | When the probe finishes; also when =--require-eb= exits 1 | Report printed | =--no-create= refused a missing =--path=, or =--require-eb= did not find the =--eb= command after printing the report | Refused or an operating-system error |
 | =gc --json= | After the collection pass | Document printed, including ={"actions": []}= | Out of memory in the binary, or an unexpected Python traceback | Refused or an operating-system error |
 | =status --json= | When journals were read | Document printed, including ={"runs": []}= | — | Refused, including an unknown =RUN_ID= |
+| =list --unpublished --json= | When the state root was read | Document printed, including ={"generations": []}= | — | Refused, or =--json= without =--unpublished= |
 | =resolve= | Always when the path was read | Complete installation named | Not a regular file, or not complete | Refused or unreadable file |
 
 Both the Python package and the Zig binary must satisfy these schemas for =probe --json=, =gc --json= and =status --json=.
+The Zig binary satisfies =json/list-unpublished.schema.json= for =list --unpublished --json=.
