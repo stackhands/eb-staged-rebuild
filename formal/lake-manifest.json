@@ -1,0 +1,7 @@
+{
+ "version": "1.1.0",
+ "packagesDir": ".lake/packages",
+ "packages": [],
+ "name": "eb_staged_rebuild_formal",
+ "lakeDir": ".lake"
+}

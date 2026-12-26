@@ -78,6 +78,30 @@ fn addSpecTlc(
     step.dependOn(&run.step);
 }
 
+// FuzzInputs imports ComparatorChallenges.Model.
+// lake lean builds that import. Plain lean does not search the package.
+fn addLakeLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8) void {
+    const run = b.addSystemCommand(&.{ "lake", "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.step.dependOn(pin);
+    run.expectExitCode(0);
+    step.dependOn(&run.step);
+}
+
+fn fuzzModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_ops: bool, options_mod: *std.Build.Module) *std.Build.Module {
+    const common = b.dependency("zig_common", .{ .target = target, .optimize = optimize, .@"test-ops" = test_ops });
+    return b.createModule(.{
+        .root_source_file = b.path("zig/fuzz_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zig_common", .module = common.module("zig_common") },
+            .{ .name = "build_options", .module = options_mod },
+        },
+    });
+}
+
 /// The static binary, stripped unless built for debugging, with the
 /// commit -Dcommit names, or with -Dtest-ops the test artifact; and the
 /// steps docs, test and formal.
@@ -336,4 +360,102 @@ pub fn build(b: *std.Build) void {
     run_formal.setCwd(b.path("."));
     run_formal.step.dependOn(&lean_pin.step);
     formal.dependOn(&run_formal.step);
+
+    addLakeLean(b, formal, &lean_pin.step, "FuzzInputs.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Model.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Scratch.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/FuzzStep.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Module.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Journal.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Walk.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-gate.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-link.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-safe.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-bound.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-corpus.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-root.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-absent.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-marker.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-old.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-schema.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-ledger.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-config.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-climb.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-follow.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-octal.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-length.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-str.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-repr.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-oracle.lean", "Tactic `decide` proved");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.cfg", ".zig-cache/tlc-fuzz-inputs", "formal/FuzzInputs.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-type.cfg", ".zig-cache/tlc-fuzz-inputs-type", "formal/FuzzInputs.tla", 12, "Invariant TypeOK is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-safe.cfg", ".zig-cache/tlc-fuzz-inputs-safe", "formal/FuzzInputs.tla", 12, "Invariant FuzzUsesSafe is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-bound.cfg", ".zig-cache/tlc-fuzz-inputs-bound", "formal/FuzzInputs.tla", 12, "Invariant FuzzBounded is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-corpus.cfg", ".zig-cache/tlc-fuzz-inputs-corpus", "formal/FuzzInputs.tla", 12, "Invariant CorpusReplayed is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-gate.cfg", ".zig-cache/tlc-fuzz-inputs-gate", "formal/FuzzInputs.tla", 12, "Invariant GateStaysInside is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-schema.cfg", ".zig-cache/tlc-fuzz-inputs-schema", "formal/FuzzInputs.tla", 12, "Invariant JournalAccepted is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-config.cfg", ".zig-cache/tlc-fuzz-inputs-config", "formal/FuzzInputs.tla", 12, "Invariant ConfigAccepted is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs-broken-marker.cfg", ".zig-cache/tlc-fuzz-inputs-marker", "formal/FuzzInputs.tla", 12, "Invariant MarkerKept is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ReplaceOracle.cfg", ".zig-cache/tlc-replace-oracle", "formal/ReplaceOracle.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/ReplaceOracle-broken-type.cfg", ".zig-cache/tlc-replace-oracle-type", "formal/ReplaceOracle.tla", 12, "Invariant TypeOK is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ReplaceOracle-broken-agree.cfg", ".zig-cache/tlc-replace-oracle-agree", "formal/ReplaceOracle.tla", 12, "Invariant OracleAgrees is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ReplaceOracle-broken-masked.cfg", ".zig-cache/tlc-replace-oracle-masked", "formal/ReplaceOracle.tla", 12, "Invariant MaskedBoundaryRewrites is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ReplaceOracle-broken-path.cfg", ".zig-cache/tlc-replace-oracle-path", "formal/ReplaceOracle.tla", 12, "Invariant PathBoundaryKeeps is violated");
+
+    const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
+    if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {
+        std.debug.print("-Dcomparator-mode must be auto, comparator or fallback, found {s}\n", .{comparator_mode});
+        std.process.exit(1);
+    }
+    const comparator_mod = b.createModule(.{
+        .root_source_file = b.path("formal/comparator_check.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const comparator_exe = b.addExecutable(.{ .name = "comparator-check", .root_module = comparator_mod });
+    const comparator_run = b.addRunArtifact(comparator_exe);
+    comparator_run.addArg(comparator_mode);
+    comparator_run.setCwd(b.path("formal"));
+    comparator_run.has_side_effects = true;
+    comparator_run.expectExitCode(0);
+    comparator_run.step.dependOn(&lean_pin.step);
+    const comparator_unit = b.addRunArtifact(b.addTest(.{ .root_module = comparator_mod }));
+    const comparator = b.step("comparator", "Check the Lean 4 solutions against formal/ComparatorChallenges/");
+    comparator.dependOn(&comparator_unit.step);
+    comparator.dependOn(&comparator_run.step);
+    formal.dependOn(comparator);
+
+    const fuzz_replay = b.addTest(.{ .root_module = fuzzModule(b, target, optimize, test_ops, options.createModule()) });
+    test_step.dependOn(&b.addRunArtifact(fuzz_replay).step);
+
+    // Debug mode in Zig 0.17.1 can stop the fuzzer with "pcs_len was zero",
+    // so the fuzz tests are compiled in safe optimization.
+    const fuzz_tests = b.addTest(.{ .root_module = fuzzModule(b, target, .ReleaseSafe, test_ops, options.createModule()) });
+    const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+    b.step("fuzz-tests", "Run the fuzz tests in safe optimization, fuzzing under --fuzz").dependOn(&run_fuzz_tests.step);
+
+    const fuzz_limit = b.option(u32, "fuzz-limit", "Iterations of zig build fuzz, from 1 to 1000000") orelse 1000;
+    if (fuzz_limit == 0 or fuzz_limit > 1_000_000) {
+        std.debug.print("-Dfuzz-limit must be from 1 to 1000000, found {d}\n", .{fuzz_limit});
+        std.process.exit(1);
+    }
+    // Zig 0.17.1 hides -Doptimize when preferred_optimize_mode is set.
+    // --release=safe selects that preferred mode, which is safe.
+    const fuzz_run = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "fuzz-tests",
+        "--release=safe",
+        b.fmt("--fuzz={d}", .{fuzz_limit}),
+        "--summary",
+        "all",
+    });
+    if (!target.query.isNative()) {
+        const triple = target.result.zigTriple(b.allocator) catch @panic("out of memory");
+        fuzz_run.addArg(b.fmt("-Dtarget={s}", .{triple}));
+    }
+    fuzz_run.setCwd(b.path("."));
+    fuzz_run.has_side_effects = true;
+    fuzz_run.expectExitCode(0);
+    b.step("fuzz", "Fuzz the eb-staged-rebuild parsers in safe optimization with a bounded --fuzz limit").dependOn(&fuzz_run.step);
 }
