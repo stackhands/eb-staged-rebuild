@@ -275,8 +275,6 @@ pub fn build(b: *std.Build) void {
     });
     const double_exe = b.addExecutable(.{ .name = "golden-double", .root_module = double_mod });
     const host_common = b.dependency("zig_common", .{ .target = b.graph.host, .optimize = .ReleaseSafe, .@"test-ops" = test_ops });
-    // fake_lmod.zig's tests call parsePython. The double imports that file, so the test build needs the same module.
-    double_mod.addImport("zig_common", host_common.module("zig_common"));
     const fake_lmod_exe = b.addExecutable(.{
         .name = "fake-lmod",
         .root_module = b.createModule(.{
