@@ -13,7 +13,7 @@ _shtab_eb_staged_rebuild_retire_option_strings=('-h' '--help' '--state-root' '--
 _shtab_eb_staged_rebuild_forward_option_strings=('-h' '--help' '--software' '--modules' '--state-root' '--module' '--to' '--module-file' '--reason' '--base-root' '--allow-foreign-target' '--allow-target-mismatch' '--convert-directory' '--end-condition' '--allow-missing-soname' '--allow-abi-change' '--expect-lib-change' '--dry-run' '--check' '--max-age-days' '--print-rpath-filter' '--users' '--list' '--json' '--run-id' '--lock-timeout' '--ledger-config')
 _shtab_eb_staged_rebuild_abi_option_strings=('-h' '--help' '--consumer' '--json')
 _shtab_eb_staged_rebuild_status_option_strings=('-h' '--help' '--state-root' '--json')
-_shtab_eb_staged_rebuild_list_option_strings=('-h' '--help' '--state-root')
+_shtab_eb_staged_rebuild_list_option_strings=('-h' '--help' '--state-root' '--unpublished' '--json')
 _shtab_eb_staged_rebuild_resolve_option_strings=('-h' '--help')
 
 
@@ -81,6 +81,8 @@ _shtab_eb_staged_rebuild_status___help_nargs=0
 _shtab_eb_staged_rebuild_status___json_nargs=0
 _shtab_eb_staged_rebuild_list__h_nargs=0
 _shtab_eb_staged_rebuild_list___help_nargs=0
+_shtab_eb_staged_rebuild_list___unpublished_nargs=0
+_shtab_eb_staged_rebuild_list___json_nargs=0
 _shtab_eb_staged_rebuild_resolve__h_nargs=0
 _shtab_eb_staged_rebuild_resolve___help_nargs=0
 

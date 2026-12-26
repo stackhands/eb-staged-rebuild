@@ -110,14 +110,82 @@ const status_options =
 ;
 const status_help = status_usage ++ status_options;
 const status_help_default = status_usage_default ++ status_options;
-const list_usage = "usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT\n";
-const list_help = list_usage ++
+const list_usage_plain = "usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT\n";
+const list_help_plain = list_usage_plain ++
     \\
     \\options:
     \\  -h, --help            show this help message and exit
     \\  --state-root STATE_ROOT
     \\
 ;
+const list_usage =
+    \\usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT [--unpublished]
+    \\                              [--json]
+    \\
+;
+const list_help = list_usage ++
+    \\
+    \\options:
+    \\  -h, --help            show this help message and exit
+    \\  --state-root STATE_ROOT
+    \\  --unpublished         list each generation that was never published
+    \\  --json                print that listing as one JSON document
+    \\
+;
+
+/// Help and `--unpublished` use the new usage, and so does a unique prefix of
+/// `--help` or `--unpublished`: argparse accepts the prefix as that option.
+/// Any other `list` invocation keeps the usage develop prints, so
+/// `--json` without `--unpublished` stays an unrecognized argument.
+/// A following token of `--state-root` is its value, and so is the token
+/// after a unique prefix of that option: argparse accepts the prefix as
+/// `--state-root`. `-h`, `--help` and `--unpublished` in that position are
+/// not parsed as options: argparse reports a missing value, and that error
+/// keeps the usage develop prints.
+fn listShowsNewOptions(args: []const []const u8) bool {
+    var seen_list = false;
+    var value = false;
+    for (args) |arg| {
+        if (!seen_list) {
+            if (std.mem.eql(u8, arg, "list")) seen_list = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (value) {
+            value = false;
+            continue;
+        }
+        if (stateRootOption(arg)) {
+            value = true;
+            continue;
+        }
+        if (newListOption(arg)) return true;
+    }
+    return false;
+}
+
+/// True when argparse reads `arg` as `-h`, `--help` or `--unpublished`.
+/// A unique prefix of `--help` or `--unpublished` counts: on the new `list`
+/// options, `h` starts only `help` and `u` starts only `unpublished`.
+fn newListOption(arg: []const u8) bool {
+    if (std.mem.eql(u8, arg, "-h")) return true;
+    if (!std.mem.startsWith(u8, arg, "--") or std.mem.indexOfScalar(u8, arg, '=') != null) return false;
+    const name = arg[2..];
+    if (name.len == 0) return false;
+    return std.mem.startsWith(u8, "help", name) or std.mem.startsWith(u8, "unpublished", name);
+}
+
+/// True when argparse reads `arg` as `--state-root` and takes the next token
+/// as its value. A unique prefix counts. The other long options on `list` are
+/// `--help`, `--unpublished` and `--json`, and none shares a prefix with
+/// `state-root`. `--state-root=VALUE` already holds the value, so the next
+/// token is not one.
+fn stateRootOption(arg: []const u8) bool {
+    if (!std.mem.startsWith(u8, arg, "--") or std.mem.indexOfScalar(u8, arg, '=') != null) return false;
+    const name = arg[2..];
+    if (name.len == 0 or std.mem.startsWith(u8, "help", name)) return false;
+    return std.mem.startsWith(u8, "state-root", name);
+}
 const resolve_usage = "usage: eb-staged-rebuild resolve [-h] module\n";
 const resolve_help = resolve_usage ++
     \\
@@ -1181,9 +1249,29 @@ fn cmdVerify(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     return admin.verify(&ctx, stateRootOf(sub, sr), sub.positional(0).?, timeout);
 }
 
+/// `list --unpublished` reads journals from the absolute state root passed to
+/// `unpublished`, which joins `generations` onto that root.
+/// `admin.abspath` drops `..` without following a symbolic link, so a `..`
+/// that crosses a symbolic link, and a missing component before `..`, read
+/// the journals of that directory.
+/// `list` without `--unpublished` reads the state root as given.
 fn cmdList(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
-    const sr = StateRoot.of(env, list_usage, list_help);
-    cli.put(1, generations.print(a, generations.collect(a, listJournals(a, stateRootOf(sub, sr)))));
+    const sr = StateRoot.of(env, list_usage_plain, list_help_plain);
+    const state_root = stateRootOf(sub, sr);
+    if (sub.seen("unpublished")) {
+        const root = admin.abspath(a, state_root);
+        const rows = generations.unpublished(a, root, listJournals(a, root));
+        if (sub.seen("json")) {
+            const out = json.dumps(a, generations.unpublishedDocument(a, rows), 2, true) catch return 1;
+            cli.put(1, out);
+            cli.put(1, "\n");
+            return 0;
+        }
+        cli.put(1, generations.printUnpublished(a, rows));
+        return 0;
+    }
+    const journals = listJournals(a, state_root);
+    cli.put(1, generations.print(a, generations.collect(a, journals)));
     return 0;
 }
 
@@ -1243,7 +1331,11 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
     const gc_sr = StateRoot.of(env, gc_usage, gc_help);
     const retire_sr = StateRoot.of(env, retire_usage, retire_help);
     const verify_sr = StateRoot.of(env, verify_usage, verify_help);
-    const list_sr = StateRoot.of(env, list_usage, list_help);
+    const list_new = listShowsNewOptions(args);
+    const list_sr = if (list_new)
+        StateRoot.of(env, list_usage, list_help)
+    else
+        StateRoot.of(env, list_usage_plain, list_help_plain);
 
     const probe_opts = [_]argparse.OptionSpec{
         .{ .name = "path", .kind = .value },
@@ -1432,12 +1524,17 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         .positionals = &verify_pos,
     };
 
-    const list_opts = [_]argparse.OptionSpec{stateOpt(list_sr.default != null)};
+    const list_opts_plain = [_]argparse.OptionSpec{stateOpt(list_sr.default != null)};
+    const list_opts_new = [_]argparse.OptionSpec{
+        stateOpt(list_sr.default != null),
+        .{ .name = "unpublished", .kind = .flag },
+        .{ .name = "json", .kind = .flag },
+    };
     const list_spec = argparse.CommandSpec{
         .prog = prog ++ " list",
         .usage = list_sr.usage,
         .help = list_sr.help,
-        .options = &list_opts,
+        .options = if (list_new) &list_opts_new else &list_opts_plain,
     };
 
     const resolve_pos = [_]argparse.PositionalSpec{.{ .name = "module" }};
@@ -1538,6 +1635,7 @@ test {
     _ = @import("builders.zig");
     _ = @import("verify.zig");
     _ = @import("inuse.zig");
+    _ = generations;
     _ = admin;
     _ = engine;
     _ = modulefile;
@@ -1555,7 +1653,12 @@ test "optionLike takes a negative number for a value, as argparse 3.14 does" {
 test "with a default, --state-root is in brackets and the usage wraps as argparse 3.14 prints it" {
     const expect = std.testing.expectEqualStrings;
     try expect(status_usage_default, status_help_default[0..status_usage_default.len]);
-    try expect("usage: eb-staged-rebuild list [-h] [--state-root STATE_ROOT]\n", StateRoot.bracketed(list_usage));
+    try expect("usage: eb-staged-rebuild list [-h] [--state-root STATE_ROOT]\n", StateRoot.bracketed(list_usage_plain));
+    try expect(
+        \\usage: eb-staged-rebuild list [-h] [--state-root STATE_ROOT] [--unpublished]
+        \\                              [--json]
+        \\
+    , StateRoot.bracketed(list_usage));
     try expect(
         \\usage: eb-staged-rebuild resume [-h] [--state-root STATE_ROOT]
         \\                                [--lock-timeout LOCK_TIMEOUT] [--verify]
@@ -1665,6 +1768,252 @@ test "parseBytes trims whitespace and accepts every u128 value" {
     try std.testing.expectError(error.NotAnInteger, parseBytes("-1x"));
     try std.testing.expectError(error.BelowZero, parseBytes(" -1 "));
     try std.testing.expectError(error.NotAnInteger, parseBytes("   "));
+}
+
+test "list keeps the develop usage unless help or --unpublished is present" {
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-root", "/st" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--json" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--", "--unpublished" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "status", "--unpublished" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-root", "-h" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-root", "--help" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-root", "--unpublished" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state", "-h" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--st", "--help" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--s", "--unpublished" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-roo", "-h" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-root", "--unp" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--st", "--he" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--state-root", "/st", "--j" }));
+    try std.testing.expect(!listShowsNewOptions(&.{ "list", "--unp=x" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--he" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--h" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state-root", "/st", "--unp" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state", "/st", "--u", "--j" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state", "/st", "-h" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state=/tmp", "-h" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state-root=/tmp", "-h" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state", "/st", "--unpublished" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--unpublished" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state-root", "/st", "--json", "--unpublished" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state-root", "/st", "-h" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--state-root", "/st", "--help" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "-h" }));
+    try std.testing.expect(listShowsNewOptions(&.{ "list", "--help" }));
+    try std.testing.expect(std.mem.indexOf(u8, list_help, "--unpublished") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_help_plain, "--unpublished") == null);
+}
+
+// A read can update atime without moving ctime, so the digest leaves atime out.
+// An idempotent chmod to 0600 moves ctime and leaves mode and mtime unchanged,
+// so the digest keeps ctime.
+fn stateRootDigest(a: Allocator, root: []const u8) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    try hashStateDir(&hasher, a, root, "");
+    var out: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn hashStateMeta(hasher: *std.crypto.hash.sha2.Sha256, rel: []const u8, st: fsx.Stat) void {
+    hasher.update(rel);
+    var buf: [256]u8 = undefined;
+    const meta = std.fmt.bufPrint(&buf, " {x} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        st.mode, st.nlink, st.uid, st.gid, st.size, st.ino, st.dev, st.mtime.sec, st.mtime.nsec, st.ctime.sec, st.ctime.nsec,
+    }) catch unreachable;
+    hasher.update(meta);
+}
+
+fn hashStateDir(hasher: *std.crypto.hash.sha2.Sha256, a: Allocator, dir_path: []const u8, rel: []const u8) !void {
+    const fd = try pathwalk.openDir(dir_path, false);
+    defer sys.close(fd);
+    const flags = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+    hashStateMeta(hasher, rel, try fsx.statAtFlags(fd, ".", flags, fsx.default_statx_mask));
+    var names: std.ArrayList([]const u8) = .empty;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dir_buf);
+    while (try it.next()) |e| {
+        if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+        names.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
+    }
+    std.mem.sort([]const u8, names.items, {}, lessName);
+    for (names.items) |name| {
+        const child_rel = if (rel.len == 0) name else std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name }) catch oom();
+        const child = std.fs.path.join(a, &.{ dir_path, name }) catch oom();
+        const st = try fsx.statAtFlags(fd, name, flags, fsx.default_statx_mask);
+        if (st.isLink()) {
+            hashStateMeta(hasher, child_rel, st);
+            var buf: [sys.path_max]u8 = undefined;
+            var zb: [sys.path_max:0]u8 = undefined;
+            const n = try sys.call(linux.readlinkat, .{ fd, (try sys.z(&zb, name)).ptr, &buf, buf.len });
+            if (n == 0 or n >= buf.len) return error.NameTooLong;
+            hasher.update(buf[0..n]);
+            continue;
+        }
+        if (st.isDir()) {
+            try hashStateDir(hasher, a, child, child_rel);
+            continue;
+        }
+        hashStateMeta(hasher, child_rel, st);
+        if (!st.isReg()) continue;
+        const opened = try fsx.openRegularNoAtime(fd, name, false);
+        defer sys.close(opened.fd);
+        hasher.update(try fsx.readAll(a, opened.fd, 8 << 20));
+    }
+}
+
+fn captureList(a: Allocator, args: []const []const u8, env: probe.Env) !struct { code: u8, out: []u8 } {
+    const path = ".zig-cache/esr-list-out-absroot";
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    const saved = try sys.call(linux.dup, .{@as(linux.fd_t, 1)});
+    const saved_fd: linux.fd_t = @intCast(saved);
+    defer sys.close(saved_fd);
+    _ = try sys.call(linux.dup2, .{ fd, @as(linux.fd_t, 1) });
+    const code = runCli(a, args, env);
+    _ = sys.call(linux.dup2, .{ saved_fd, @as(linux.fd_t, 1) }) catch unreachable;
+    if (linux.lseek(fd, 0, linux.SEEK.SET) != 0) return error.Unreadable;
+    return .{ .code = code, .out = try fsx.readAll(a, fd, 1 << 16) };
+}
+
+fn runListQuiet(a: Allocator, args: []const []const u8, env: probe.Env) !u8 {
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    defer sys.close(sink);
+    const saved = try sys.call(linux.dup, .{@as(linux.fd_t, 1)});
+    const saved_fd: linux.fd_t = @intCast(saved);
+    defer sys.close(saved_fd);
+    _ = try sys.call(linux.dup2, .{ sink, @as(linux.fd_t, 1) });
+    defer {
+        _ = sys.call(linux.dup2, .{ saved_fd, @as(linux.fd_t, 1) }) catch 0;
+    }
+    return runCli(a, args, env);
+}
+
+fn mkdirList(path: []const u8) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const rc = linux.mkdirat(fsx.cwd, (try sys.z(&zb, path)).ptr, 0o755);
+    if (linux.errno(rc) == .SUCCESS or linux.errno(rc) == .EXIST) return;
+    return error.MakeDir;
+}
+
+fn writeListJournal(a: Allocator, root: []const u8, dir: []const u8, body: []const u8) !void {
+    try admin.makeRunDir(a, root, dir);
+    const path = try std.fs.path.join(a, &.{ root, "runs", dir, "journal.json" });
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, body);
+}
+
+test "list --unpublished leaves the state root unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-list-unchanged");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+
+    const listed = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"r10\",\"state\":\"built\",\"software\":\"/sw\"}}\n", .{});
+    try writeListJournal(a, root, "r10", listed);
+    const parent = try std.fs.path.join(a, &.{ root, "generations" });
+    try mkdirList(parent);
+    try mkdirList(try std.fs.path.join(a, &.{ parent, "r10" }));
+
+    const done = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"done\",\"state\":\"complete\",\"software\":\"/sw\"}}\n", .{});
+    try writeListJournal(a, root, "done", done);
+    try mkdirList(try std.fs.path.join(a, &.{ parent, "done" }));
+
+    const missing = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"gone\",\"state\":\"failed\",\"software\":\"/sw\"}}\n", .{});
+    try writeListJournal(a, root, "gone", missing);
+
+    const linked = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"link\",\"state\":\"failed\",\"software\":\"/sw\"}}\n", .{});
+    try writeListJournal(a, root, "link", linked);
+    const link = try std.fs.path.join(a, &.{ parent, "link" });
+    var target_z: [sys.path_max:0]u8 = undefined;
+    var link_z: [sys.path_max:0]u8 = undefined;
+    const rc = linux.symlinkat((try sys.z(&target_z, parent)).ptr, fsx.cwd, (try sys.z(&link_z, link)).ptr);
+    try std.testing.expect(linux.errno(rc) == .SUCCESS);
+
+    var empty_env: [1:null]?[*:0]const u8 = .{null};
+    const env: probe.Env = .{ .envp = &empty_env };
+    const before = try stateRootDigest(a, root);
+    try std.testing.expectEqual(@as(u8, 0), try runListQuiet(a, &.{ "list", "--state-root", root, "--unpublished" }, env));
+    const after_text = try stateRootDigest(a, root);
+    try std.testing.expectEqualSlices(u8, &before, &after_text);
+    try std.testing.expectEqual(@as(u8, 0), try runListQuiet(a, &.{ "list", "--state-root", root, "--unpublished", "--json" }, env));
+    const after_json = try stateRootDigest(a, root);
+    try std.testing.expectEqualSlices(u8, &before, &after_json);
+    try std.testing.expectEqual(@as(u8, 0), try runListQuiet(a, &.{ "list", "--state-root", root, "--unp", "--j" }, env));
+    const after_prefix = try stateRootDigest(a, root);
+    try std.testing.expectEqualSlices(u8, &before, &after_prefix);
+    try std.testing.expectEqual(@as(u8, 0), try runListQuiet(a, &.{ "list", "--state-root", root }, env));
+    const after_plain = try stateRootDigest(a, root);
+    try std.testing.expectEqualSlices(u8, &before, &after_plain);
+
+    const rows = generations.unpublished(a, root, listJournals(a, root));
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("r10", rows[0].run);
+}
+
+test "list --unpublished reads journals from the absolute state root" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try mkdirList(".zig-cache");
+    const base = try std.fmt.allocPrint(a, ".zig-cache/esr-absroot-{d}", .{linux.getpid()});
+    const outside = try std.fmt.allocPrint(a, "/tmp/esr-absroot-out-{d}", .{linux.getpid()});
+    fsx.deleteTree(a, fsx.cwd, base) catch {};
+    fsx.deleteTree(a, fsx.cwd, outside) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, base) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, outside) catch {};
+
+    const lex = try std.fs.path.join(a, &.{ base, "lex" });
+    const followed = try std.fs.path.join(a, &.{ outside, "lex" });
+    // Distinct install paths make the plain listing name the directory it opened.
+    // The journal at the lexical root names lex_live. A symlink walk names followed_live.
+    const lex_live = try std.fmt.allocPrint(a, "/tmp/esr-absroot-lex-{d}", .{linux.getpid()});
+    const followed_live = try std.fmt.allocPrint(a, "/tmp/esr-absroot-followed-{d}", .{linux.getpid()});
+    const lex_body = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"r10\",\"state\":\"built\",\"software\":\"/sw\",\"modules_plan\":[{{\"live_software\":\"{s}\",\"retired\":\"{s}-old\"}}]}}\n", .{ lex_live, lex_live });
+    const followed_body = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"r10\",\"state\":\"publishing\",\"software\":\"/sw\",\"modules_plan\":[{{\"live_software\":\"{s}\",\"retired\":\"{s}-old\"}}]}}\n", .{ followed_live, followed_live });
+    try writeListJournal(a, lex, "r10", lex_body);
+    try mkdirList(try std.fs.path.join(a, &.{ lex, "generations" }));
+    try mkdirList(try std.fs.path.join(a, &.{ lex, "generations", "r10" }));
+    try writeListJournal(a, followed, "r10", followed_body);
+    try mkdirList(try std.fs.path.join(a, &.{ outside, "real" }));
+
+    const jump = try std.fs.path.join(a, &.{ base, "jump" });
+    var target_z: [sys.path_max:0]u8 = undefined;
+    var link_z: [sys.path_max:0]u8 = undefined;
+    const rc = linux.symlinkat((try sys.z(&target_z, try std.fs.path.join(a, &.{ outside, "real" }))).ptr, fsx.cwd, (try sys.z(&link_z, jump)).ptr);
+    try std.testing.expect(linux.errno(rc) == .SUCCESS);
+
+    var empty_env: [1:null]?[*:0]const u8 = .{null};
+    const env: probe.Env = .{ .envp = &empty_env };
+    const crossed = try std.fmt.allocPrint(a, "{s}/jump/../lex", .{base});
+    const missing = try std.fmt.allocPrint(a, "{s}/nosuch/../lex", .{base});
+    try std.testing.expect(std.mem.indexOf(u8, crossed, "/../") != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "/../") != null);
+    const want_path = try std.fs.path.join(a, &.{ admin.abspath(a, lex), "generations", "r10" });
+    const want = try std.fmt.allocPrint(a, "built        r10  {s}\n", .{want_path});
+    for ([_][]const u8{ crossed, missing }) |root| {
+        const got = try captureList(a, &.{ "list", "--state-root", root, "--unpublished" }, env);
+        try std.testing.expectEqual(@as(u8, 0), got.code);
+        try std.testing.expectEqualStrings(want, got.out);
+        try std.testing.expect(std.fs.path.isAbsolute(want_path));
+        try std.testing.expect(std.mem.indexOf(u8, got.out, "publishing") == null);
+    }
+    // Plain list keeps the path as given. The symlink walk reaches followed_live.
+    // A missing component before ".." opens nothing, so the lexical journal stays unread.
+    const plain_lex = try captureList(a, &.{ "list", "--state-root", lex }, env);
+    try std.testing.expectEqual(@as(u8, 0), plain_lex.code);
+    try std.testing.expect(std.mem.indexOf(u8, plain_lex.out, lex_live) != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_lex.out, followed_live) == null);
+    const plain_crossed = try captureList(a, &.{ "list", "--state-root", crossed }, env);
+    try std.testing.expectEqual(@as(u8, 0), plain_crossed.code);
+    try std.testing.expect(std.mem.indexOf(u8, plain_crossed.out, followed_live) != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_crossed.out, lex_live) == null);
+    const plain_missing = try captureList(a, &.{ "list", "--state-root", missing }, env);
+    try std.testing.expectEqual(@as(u8, 0), plain_missing.code);
+    try std.testing.expectEqualStrings("no generations\n", plain_missing.out);
+    try std.testing.expect(std.mem.indexOf(u8, plain_missing.out, lex_live) == null);
 }
 
 test "probe help includes --no-create" {

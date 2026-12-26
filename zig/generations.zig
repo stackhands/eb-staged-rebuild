@@ -7,6 +7,9 @@
 //! published it in its run marker. A tree without a marker predates
 //! eb-staged-rebuild. A staged tree that was never published is not a
 //! generation. Journal entries without the paths this needs are skipped.
+//! `list --unpublished` lists each staged tree a run left under
+//! `generations/` and that `list` leaves out.
+//! That read leaves the state root unchanged.
 const std = @import("std");
 const common = @import("zig_common");
 const oom = @import("oom.zig").oom;
@@ -220,4 +223,292 @@ pub fn print(a: Allocator, found: []const Group) []const u8 {
         }
     }
     return out.items;
+}
+
+/// A generation a run left at `<state-root>/generations/<run-id>` and that
+/// `list` leaves out because the run never published it.
+pub const Unpublished = struct {
+    run: []const u8,
+    state: []const u8,
+    path: []const u8,
+};
+
+fn publishedState(state: []const u8) bool {
+    return std.mem.eql(u8, state, "complete") or
+        std.mem.eql(u8, state, "rolled_back") or
+        std.mem.eql(u8, state, "rolling_back");
+}
+
+fn unpublishedLess(_: void, x: Unpublished, y: Unpublished) bool {
+    return json.pyTextLess(x.run, y.run);
+}
+
+/// Generations under `generations/` that `list` leaves out.
+/// A run counts when its journal is a rebuild, its run id is one plain path
+/// component, its state is not `complete`, `rolled_back` or `rolling_back`,
+/// and `<state-root>/generations/<run-id>` is a real directory.
+/// The path is that directory made absolute.
+/// The rows are sorted by run id as text.
+/// The read takes no lock and leaves the state root unchanged.
+pub fn unpublished(a: Allocator, state_root: []const u8, journals: []const Py) []const Unpublished {
+    const root = admin.abspath(a, state_root);
+    var rows: std.ArrayList(Unpublished) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (journals) |j| {
+        if (!isRun(j)) continue;
+        const state = text(pyfmt.get(j, "state")) orelse continue;
+        if (publishedState(state)) continue;
+        const id = text(pyfmt.get(j, "run_id")) orelse continue;
+        if (!admin.plainRunId(id)) continue;
+        if (seen.contains(id)) continue;
+        const path = std.fs.path.join(a, &.{ root, "generations", id }) catch oom();
+        if (!std.mem.eql(u8, main_mod.lstatKind(path), "dir")) continue;
+        seen.put(a, id, {}) catch oom();
+        rows.append(a, .{ .run = id, .state = state, .path = path }) catch oom();
+    }
+    std.mem.sort(Unpublished, rows.items, {}, unpublishedLess);
+    return rows.items;
+}
+
+/// The lines `list --unpublished` prints.
+/// Each line is the journal state, left-aligned in a field of 12 columns,
+/// then one space, the run id, two spaces, and the absolute path.
+/// An empty list prints `no unpublished generations`.
+pub fn printUnpublished(a: Allocator, rows: []const Unpublished) []const u8 {
+    if (rows.len == 0) return "no unpublished generations\n";
+    var out: std.ArrayList(u8) = .empty;
+    for (rows) |row| out.print(a, "{s:<12} {s}  {s}\n", .{ row.state, row.run, row.path }) catch oom();
+    return out.items;
+}
+
+/// The JSON document `list --unpublished --json` prints.
+/// It has `generations`, and each object has `path`, `run_id` and `state`.
+pub fn unpublishedDocument(a: Allocator, rows: []const Unpublished) Py {
+    var gens: std.ArrayList(Py) = .empty;
+    for (rows) |row| {
+        var obj: std.ArrayList(Py.Entry) = .empty;
+        obj.append(a, .{ .key = "path", .value = Py.s(row.path) }) catch oom();
+        obj.append(a, .{ .key = "run_id", .value = Py.s(row.run) }) catch oom();
+        obj.append(a, .{ .key = "state", .value = Py.s(row.state) }) catch oom();
+        gens.append(a, .{ .dict = obj.items }) catch oom();
+    }
+    var top: std.ArrayList(Py.Entry) = .empty;
+    top.append(a, .{ .key = "generations", .value = .{ .list = gens.items } }) catch oom();
+    return .{ .dict = top.items };
+}
+
+fn mkdirOne(path: []const u8) !void {
+    var zb: [common.sys.path_max:0]u8 = undefined;
+    const rc = std.os.linux.mkdirat(common.fsx.cwd, (try common.sys.z(&zb, path)).ptr, 0o755);
+    if (std.os.linux.errno(rc) == .SUCCESS or std.os.linux.errno(rc) == .EXIST) return;
+    return error.MakeDir;
+}
+
+fn writeJournal(a: Allocator, root: []const u8, dir: []const u8, body: []const u8) !void {
+    try admin.makeRunDir(a, root, dir);
+    const path = try std.fs.path.join(a, &.{ root, "runs", dir, "journal.json" });
+    const fd = try common.sys.openat(common.fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    defer common.sys.close(fd);
+    try common.sys.writeAll(fd, body);
+}
+
+fn generationDir(a: Allocator, root: []const u8, run: []const u8) ![]u8 {
+    const parent = try std.fs.path.join(a, &.{ root, "generations" });
+    const path = try std.fs.path.join(a, &.{ parent, run });
+    try mkdirOne(parent);
+    try mkdirOne(path);
+    return path;
+}
+
+fn nameLess(_: void, x: []const u8, y: []const u8) bool {
+    return json.pyTextLess(x, y);
+}
+
+fn readRegular(a: Allocator, path: []const u8) ![]u8 {
+    const fd = common.sys.openat(common.fsx.cwd, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return error.Unreadable;
+    defer common.sys.close(fd);
+    return common.fsx.readAll(a, fd, 1 << 20);
+}
+
+fn readLinkPath(a: Allocator, path: []const u8) ![]u8 {
+    var path_z: [common.sys.path_max:0]u8 = undefined;
+    var buf: [common.sys.path_max]u8 = undefined;
+    const z = common.sys.z(&path_z, path) catch return error.Unreadable;
+    const n = common.sys.call(std.os.linux.readlinkat, .{ common.fsx.cwd, z.ptr, &buf, buf.len }) catch return error.Unreadable;
+    return a.dupe(u8, buf[0..n]);
+}
+
+// A read can update atime without moving ctime, so the record leaves atime out.
+// An idempotent chmod to 0600 moves ctime and leaves mode and mtime unchanged,
+// so the record keeps ctime.
+fn stateText(a: Allocator, root: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try writeTree(a, root, "", &out);
+    return out.items;
+}
+
+fn appendStateMeta(a: Allocator, out: *std.ArrayList(u8), path: []const u8) !void {
+    const flags = std.os.linux.AT.SYMLINK_NOFOLLOW | std.os.linux.AT.NO_AUTOMOUNT | std.os.linux.AT.STATX_DONT_SYNC;
+    const st = try common.fsx.statAtFlags(common.fsx.cwd, path, flags, common.fsx.default_statx_mask);
+    try out.print(a, "{x} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        st.mode, st.nlink, st.uid, st.gid, st.size, st.ino, st.dev, st.mtime.sec, st.mtime.nsec, st.ctime.sec, st.ctime.nsec,
+    });
+}
+
+fn writeTree(a: Allocator, root: []const u8, rel: []const u8, out: *std.ArrayList(u8)) !void {
+    const path = if (rel.len == 0) root else try std.fs.path.join(a, &.{ root, rel });
+    const kind = main_mod.lstatKind(path);
+    try out.print(a, "{s} {s}\n", .{ kind, rel });
+    if (!std.mem.eql(u8, kind, "missing")) try appendStateMeta(a, out, path);
+    if (std.mem.eql(u8, kind, "file")) {
+        const body = try readRegular(a, path);
+        try out.print(a, "{d}\n", .{body.len});
+        try out.appendSlice(a, body);
+        try out.append(a, '\n');
+        return;
+    }
+    if (std.mem.eql(u8, kind, "symlink")) {
+        try out.print(a, "{s}\n", .{try readLinkPath(a, path)});
+        return;
+    }
+    if (!std.mem.eql(u8, kind, "dir")) return;
+    const fd = common.sys.openat(common.fsx.cwd, path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return error.Unreadable;
+    defer common.sys.close(fd);
+    var names: std.ArrayList([]const u8) = .empty;
+    var dir_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = common.fsx.DirIter.initBorrowed(fd, &dir_buf);
+    defer it.deinit(a);
+    while (try it.next()) |e| {
+        if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+        try names.append(a, try a.dupe(u8, e.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, nameLess);
+    for (names.items) |name| {
+        const child = if (rel.len == 0) name else try std.fs.path.join(a, &.{ rel, name });
+        try writeTree(a, root, child, out);
+    }
+}
+
+test "unpublished lists each generation list leaves out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-unpublished");
+    defer common.fsx.deleteTree(a, common.fsx.cwd, root) catch {};
+
+    const cases = [_]struct { run: []const u8, state: []const u8, dir: bool }{
+        .{ .run = "r10", .state = "built", .dir = true },
+        .{ .run = "r2", .state = "failed", .dir = true },
+        .{ .run = "r3", .state = "publishing", .dir = true },
+        .{ .run = "r4", .state = "created", .dir = true },
+        .{ .run = "r5", .state = "building", .dir = true },
+        .{ .run = "done", .state = "complete", .dir = true },
+        .{ .run = "back", .state = "rolled_back", .dir = true },
+        .{ .run = "mid", .state = "rolling_back", .dir = true },
+        .{ .run = "gone", .state = "failed", .dir = false },
+    };
+    for (cases) |case| {
+        const body = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"{s}\",\"state\":\"{s}\",\"software\":\"/sw\"}}\n", .{ case.run, case.state });
+        try writeJournal(a, root, case.run, body);
+        if (case.dir) _ = try generationDir(a, root, case.run);
+    }
+    try writeJournal(a, root, "ret", "{\"schema\":2,\"kind\":\"retire\",\"run_id\":\"ret\",\"state\":\"retired\",\"software\":\"/sw\"}\n");
+    _ = try generationDir(a, root, "ret");
+    try writeJournal(a, root, "fwd", "{\"schema\":2,\"kind\":\"forward\",\"run_id\":\"fwd\",\"state\":\"failed\",\"software\":\"/sw\"}\n");
+    _ = try generationDir(a, root, "fwd");
+    try writeJournal(a, root, "bad", "{\"schema\":2,\"run_id\":\"a/b\",\"state\":\"failed\",\"software\":\"/sw\"}\n");
+    _ = try generationDir(a, root, "bad");
+    try writeJournal(a, root, "link", "{\"schema\":2,\"run_id\":\"link\",\"state\":\"failed\",\"software\":\"/sw\"}\n");
+    const parent = try std.fs.path.join(a, &.{ root, "generations" });
+    const link = try std.fs.path.join(a, &.{ parent, "link" });
+    var target_z: [common.sys.path_max:0]u8 = undefined;
+    var link_z: [common.sys.path_max:0]u8 = undefined;
+    const rc = std.os.linux.symlinkat((try common.sys.z(&target_z, parent)).ptr, common.fsx.cwd, (try common.sys.z(&link_z, link)).ptr);
+    try std.testing.expect(std.os.linux.errno(rc) == .SUCCESS);
+
+    const rows = unpublished(a, root, main_mod.listJournals(a, root));
+    try std.testing.expectEqual(@as(usize, 5), rows.len);
+    const want = [_][]const u8{ "r10", "r2", "r3", "r4", "r5" };
+    const states = [_][]const u8{ "built", "failed", "publishing", "created", "building" };
+    for (want, states, rows) |run, state, row| {
+        try std.testing.expectEqualStrings(run, row.run);
+        try std.testing.expectEqualStrings(state, row.state);
+        const path = try std.fs.path.join(a, &.{ root, "generations", run });
+        try std.testing.expectEqualStrings(path, row.path);
+        try std.testing.expect(std.mem.indexOf(u8, print(a, collect(a, main_mod.listJournals(a, root))), path) == null);
+    }
+    const text_out = printUnpublished(a, rows);
+    const first = try std.fmt.allocPrint(a, "built        r10  {s}\n", .{rows[0].path});
+    try std.testing.expect(std.mem.startsWith(u8, text_out, first));
+    try std.testing.expect(std.fs.path.isAbsolute(rows[0].path));
+    try std.testing.expect(std.mem.indexOf(u8, text_out, "done") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text_out, "link") == null);
+    try std.testing.expectEqualStrings("no unpublished generations\n", printUnpublished(a, &.{}));
+
+    const doc = try json.dumps(a, unpublishedDocument(a, rows[0..1]), 2, true);
+    const path = rows[0].path;
+    const expect = try std.fmt.allocPrint(a,
+        \\{{
+        \\  "generations": [
+        \\    {{
+        \\      "path": "{s}",
+        \\      "run_id": "r10",
+        \\      "state": "built"
+        \\    }}
+        \\  ]
+        \\}}
+    , .{path});
+    try std.testing.expectEqualStrings(expect, doc);
+
+    // admin.abspath resolves against the working directory without following links,
+    // so the relative root sits under that directory.
+    const rel = try std.fmt.allocPrint(a, ".zig-cache/esr-unpublished-rel-{d}", .{std.os.linux.getpid()});
+    try mkdirOne(".zig-cache");
+    common.fsx.deleteTree(a, common.fsx.cwd, rel) catch {};
+    defer common.fsx.deleteTree(a, common.fsx.cwd, rel) catch {};
+    try writeJournal(a, rel, "r10", "{\"schema\":2,\"run_id\":\"r10\",\"state\":\"built\",\"software\":\"/sw\"}\n");
+    _ = try generationDir(a, rel, "r10");
+    try std.testing.expect(!std.fs.path.isAbsolute(rel));
+    const rel_rows = unpublished(a, rel, main_mod.listJournals(a, rel));
+    try std.testing.expectEqual(@as(usize, 1), rel_rows.len);
+    try std.testing.expectEqualStrings("r10", rel_rows[0].run);
+    try std.testing.expectEqualStrings("built", rel_rows[0].state);
+    const rel_path = try std.fs.path.join(a, &.{ admin.abspath(a, rel), "generations", "r10" });
+    try std.testing.expectEqualStrings(rel_path, rel_rows[0].path);
+    try std.testing.expect(std.fs.path.isAbsolute(rel_rows[0].path));
+    const rel_text = printUnpublished(a, rel_rows);
+    const rel_line = try std.fmt.allocPrint(a, "built        r10  {s}\n", .{rel_path});
+    try std.testing.expectEqualStrings(rel_line, rel_text);
+}
+
+test "unpublished leaves the state root unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-unpublished-root");
+    defer common.fsx.deleteTree(a, common.fsx.cwd, root) catch {};
+
+    try writeJournal(a, root, "r10", "{\"schema\":2,\"run_id\":\"r10\",\"state\":\"built\",\"software\":\"/sw\"}\n");
+    const gen = try generationDir(a, root, "r10");
+    const payload = try std.fs.path.join(a, &.{ gen, "PAYLOAD" });
+    const fd = try common.sys.openat(common.fsx.cwd, payload, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try common.sys.writeAll(fd, "staged\n");
+    common.sys.close(fd);
+    try writeJournal(a, root, "done", "{\"schema\":2,\"run_id\":\"done\",\"state\":\"complete\",\"software\":\"/sw\"}\n");
+    _ = try generationDir(a, root, "done");
+    const parent = try std.fs.path.join(a, &.{ root, "generations" });
+    const link = try std.fs.path.join(a, &.{ parent, "link" });
+    var target_z: [common.sys.path_max:0]u8 = undefined;
+    var link_z: [common.sys.path_max:0]u8 = undefined;
+    const rc = std.os.linux.symlinkat((try common.sys.z(&target_z, parent)).ptr, common.fsx.cwd, (try common.sys.z(&link_z, link)).ptr);
+    try std.testing.expect(std.os.linux.errno(rc) == .SUCCESS);
+
+    const before = try stateText(a, root);
+    const rows = unpublished(a, root, main_mod.listJournals(a, root));
+    _ = printUnpublished(a, rows);
+    _ = unpublishedDocument(a, rows);
+    const after = try stateText(a, root);
+    try std.testing.expectEqualStrings(before, after);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("r10", rows[0].run);
 }

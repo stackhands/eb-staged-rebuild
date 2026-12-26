@@ -1,8 +1,11 @@
 exit 0
 --- stdout
-usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT
+usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT [--unpublished]
+                              [--json]
 
 options:
   -h, --help            show this help message and exit
   --state-root STATE_ROOT
+  --unpublished         list each generation that was never published
+  --json                print that listing as one JSON document
 --- stderr

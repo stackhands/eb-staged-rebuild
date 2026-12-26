@@ -500,6 +500,67 @@ That run violates `SuccessfulChmodSetsMode`.
 `formal/PrepareContext-broken-type.cfg` sets `LoseExit` to true.
 That run violates `TypeOK`.
 
+`formal/Unpublished.lean` covers `unpublished` and `printUnpublished` in `zig/generations.zig`.
+`every_listed_generation_is_unpublished` holds for the sample.
+`every_listed_generation_is_unpublished_any` holds for any list of generations.
+`formal/Unpublished-broken-listed.lean` lists an on-disk generation that was published.
+`every_listed_generation_is_unpublished` and `every_listed_generation_is_unpublished_any` stay word for word.
+Lean rejects that file because `listed` keeps a generation that was published.
+`formal/Unpublished.tla` is the Temporal Logic of Actions model of the listing.
+`EveryListedIsUnpublished` says each listed run is an on-disk unpublished generation.
+`WritesNothing` says the state root and the generation set stay as the listing started.
+`formal/Unpublished.cfg` checks those invariants.
+`formal/Unpublished-broken-write.cfg` writes the state root after the listing.
+That run violates `WritesNothing`.
+`formal/Unpublished-broken-listed.cfg` lists a published generation.
+That run violates `EveryListedIsUnpublished`.
+`formal/Unpublished-broken-type.cfg` sets `LosePhase` to true.
+That run violates `TypeOK`.
+`a_relative_state_root_lists_an_absolute_path` says `unpublished` builds an absolute path from a relative state root and from an absolute state root.
+`formal/Unpublished-broken-path.lean` joins `generations` and the run id to the state root as given.
+Lean rejects `a_relative_state_root_lists_an_absolute_path`.
+`an_atime_change_leaves_the_state_record` says an atime change leaves the unchanged-state record as it was.
+`formal/Unpublished-broken-atime.lean` keeps atime in that record.
+Lean rejects `an_atime_change_leaves_the_state_record`.
+`a_ctime_change_moves_the_state_record` says a ctime change moves that record.
+`formal/Unpublished-broken-ctime.lean` leaves ctime out of that record.
+Lean rejects `a_ctime_change_moves_the_state_record`.
+`a_state_root_prefix_takes_the_next_token` says `listShowsNewOptions` takes the token after a unique prefix of `--state-root` as that option's value, and that `--state-root=VALUE` leaves the next token as an option.
+`formal/Unpublished-broken-prefix.lean` takes a value only after the exact option `--state-root`.
+Lean rejects `a_state_root_prefix_takes_the_next_token`.
+`an_option_prefix_shows_the_new_options` says a unique prefix of `--help` or `--unpublished` shows the new options unless it is the value of `--state-root`.
+`formal/Unpublished-broken-option-prefix.lean` shows the new options only for the exact `-h`, `--help` and `--unpublished`.
+Lean rejects `an_option_prefix_shows_the_new_options`.
+`unpublished_journals_come_from_the_absolute_state_root` says `list --unpublished` reads the run journals from the absolute state root that `unpublished` joins `generations` onto, and that `list` without `--unpublished` reads the state root as given.
+`formal/Unpublished-broken-root.lean` reads the unpublished journals from the state root as given.
+`formal/Unpublished-broken-plain.lean` reads the plain listing from the absolute state root.
+Lean rejects `unpublished_journals_come_from_the_absolute_state_root`.
+Each broken Lean file keeps its theorem word for word.
+`formal/UnpublishedPath.tla` is the Temporal Logic of Actions model of the unpublished path.
+`UnpublishedPathIsAbsolute` says that path is absolute.
+`formal/UnpublishedPath.cfg` generates 6 states and finds 4 distinct states.
+`formal/UnpublishedPath-broken-relative.cfg` sets `KeepRelative` to true and violates `UnpublishedPathIsAbsolute`.
+`formal/UnpublishedRecord.tla` is the Temporal Logic of Actions model of the unchanged-state records.
+`CtimeMovesRecord` says a ctime change moves the record.
+`AtimeLeavesRecord` says an atime change leaves the record.
+`formal/UnpublishedRecord.cfg` generates 9 states and finds 6 distinct states.
+`formal/UnpublishedRecord-broken-ctime.cfg` sets `DropCtime` to true and violates `CtimeMovesRecord`.
+`formal/UnpublishedRecord-broken-atime.cfg` sets `KeepAtime` to true and violates `AtimeLeavesRecord`.
+`formal/UnpublishedPrefix.tla` is the Temporal Logic of Actions model of `listShowsNewOptions`.
+`PrefixTakesNextToken` says the token after `--state-root` or a unique prefix of it is its value.
+`EqualsKeepsNextOption` says `--state-root=VALUE` leaves the next token as an option.
+`OptionPrefixShowsNew` says a unique prefix of `--help` or `--unpublished` after `--state-root=VALUE` shows the new options.
+`formal/UnpublishedPrefix.cfg` generates 90 states and finds 60 distinct states.
+`formal/UnpublishedPrefix-broken-exact.cfg` sets `ExactStateRoot` to true and violates `PrefixTakesNextToken`.
+`formal/UnpublishedPrefix-broken-equals.cfg` sets `EqualsTakesNext` to true and violates `EqualsKeepsNextOption`.
+`formal/UnpublishedPrefix-broken-option.cfg` sets `ExactOptionsOnly` to true and violates `OptionPrefixShowsNew`.
+`formal/UnpublishedRoot.tla` is the Temporal Logic of Actions model of the directory `cmdList` reads journals from.
+`JournalsFromAbsoluteRoot` says `list --unpublished` reads journals from the absolute state root that `unpublished` joins `generations` onto.
+`PlainListKeepsGivenRoot` says `list` without `--unpublished` reads the state root as given.
+`formal/UnpublishedRoot.cfg` generates 9 states and finds 6 distinct states.
+`formal/UnpublishedRoot-broken-given.cfg` sets `JournalsAsGiven` to true and violates `JournalsFromAbsoluteRoot`.
+`formal/UnpublishedRoot-broken-plain.cfg` sets `PlainAbsolute` to true and violates `PlainListKeepsGivenRoot`.
+
 `formal/StagedRuntime.lean` covers the runtime launches in `zig/builders.zig`, `zig/inuse.zig` and `zig/verify.zig`.
 `verify` passes `python` to `LMOD_CMD`, and the model of `parsePython` reads `os.environ` assignments.
 A bash assignment leaves `_LMFILES_` unset.
