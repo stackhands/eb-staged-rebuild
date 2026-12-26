@@ -26,7 +26,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zig-release-x86_64
-          path: zig-out/bin/eb-staged-rebuild
+          path: |
+            zig-out/bin/eb-staged-rebuild
+            zig-out/bin/fake-lmod
           if-no-files-found: error
 
   zig:
@@ -49,7 +51,7 @@ jobs:
         with:
           version: 0.17.1
           use-cache: true
-      - run: zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig
+      - run: zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig tests/builders_child.zig tests/fake_lmod.zig
       - name: fuse3 before the zig tests that compile faultfs
         run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config bubblewrap
       - name: user namespaces for the userns backend
@@ -65,7 +67,7 @@ jobs:
           name: zig-release-x86_64
           path: zig-out/bin
       - if: matrix.os == 'ubuntu-latest'
-        run: chmod +x zig-out/bin/eb-staged-rebuild
+        run: chmod +x zig-out/bin/eb-staged-rebuild zig-out/bin/fake-lmod
       - name: release binary on aarch64
         if: matrix.os != 'ubuntu-latest'
         run: zig build -Drelease=true
@@ -235,7 +237,7 @@ jobs:
         with:
           name: zig-release-x86_64
           path: zig-out/bin
-      - run: chmod +x zig-out/bin/eb-staged-rebuild
+      - run: chmod +x zig-out/bin/eb-staged-rebuild zig-out/bin/fake-lmod
       - name: rebuild stagedemo with the binary
         env:
           EB_STAGED_REBUILD_INTEGRATION: "1"
@@ -262,7 +264,7 @@ jobs:
         with:
           name: zig-release-x86_64
           path: zig-out/bin
-      - run: chmod +x zig-out/bin/eb-staged-rebuild
+      - run: chmod +x zig-out/bin/eb-staged-rebuild zig-out/bin/fake-lmod
       - name: the tutorial
         run: |
           export PATH="$PWD/zig-out/bin:${PATH}"

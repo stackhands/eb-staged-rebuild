@@ -77,6 +77,7 @@ pub fn main(init: std.process.Init) u8 {
     if (std.mem.eql(u8, name, "eb")) return handOff(io, env, python, std.fmt.allocPrint(a, "{s}/tests/fake_eb.py", .{repo}) catch return 1, args, a);
     if (std.mem.eql(u8, name, "ebstack")) return handOff(io, env, python, std.fmt.allocPrint(a, "{s}/tests/fake_eb_stack.py", .{repo}) catch return 1, args, a);
     if (std.mem.eql(u8, name, "keep-logs")) return handOff(io, env, python, std.fmt.allocPrint(a, "{s}/tests/fake_eb_keep_logs.py", .{repo}) catch return 1, args, a);
+    if (std.mem.eql(u8, name, "fake-lmod")) return @import("fake_lmod.zig").serve(a, io, env, args);
 
     if (std.mem.eql(u8, name, "prepare-fails") or std.mem.eql(u8, name, "prepare-later-fails")) return 42;
     if (std.mem.eql(u8, name, "prepare-later-ok")) return 0;

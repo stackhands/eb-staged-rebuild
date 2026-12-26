@@ -213,7 +213,56 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-mode.cfg", ".zig-cache/tlc-prepare-context-mode", "formal/PrepareContext.tla", 12, "Invariant SuccessfulChmodSetsMode is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-type.cfg", ".zig-cache/tlc-prepare-context-type", "formal/PrepareContext.tla", 12, "Invariant TypeOK is violated.");
 
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-dialect.lean", "lmodDialect = Dialect.python");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-child.lean", "startsInterpreter Child.inuse = false");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-load.lean", "loadAccepted true [Stmt.set lmfiles otherFile] = false");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-ready.lean", "holderReady 0 = false");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-builders.lean", "startsInterpreter Child.builders = false");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-lmod.lean", "startsInterpreter Child.lmod = false");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-short.lean", "holderReady holdSteps = true");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-refused.lean", "loadAccepted true [Stmt.set lmfiles staged] = true");
+    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-failed.lean", "loadAccepted false [Stmt.set lmfiles staged] = false");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime.cfg", ".zig-cache/tlc-staged-runtime", "formal/StagedRuntime.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-dialect.cfg", ".zig-cache/tlc-staged-runtime-dialect", "formal/StagedRuntime.tla", 12, "Invariant PythonDialect is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-child.cfg", ".zig-cache/tlc-staged-runtime-child", "formal/StagedRuntime.tla", 12, "Invariant NativeChildren is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-load.cfg", ".zig-cache/tlc-staged-runtime-load", "formal/StagedRuntime.tla", 12, "Invariant AcceptedIsStaged is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-ready.cfg", ".zig-cache/tlc-staged-runtime-ready", "formal/StagedRuntime.tla", 12, "Invariant ReadyNeedsLongPath is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-hold.cfg", ".zig-cache/tlc-staged-runtime-hold", "formal/StagedRuntime.tla", 12, "Invariant ReadyAfterHold is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-type.cfg", ".zig-cache/tlc-staged-runtime-type", "formal/StagedRuntime.tla", 12, "Invariant TypeOK is violated.");
+
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote.lean", null);
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-quote.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-slash.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-decimal.lean", "encode [2, 49] = [92, 48, 48, 50, 49]");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-module.lean", "relay moduleLiteral = some ([113, 34, 98, 92, 99, 1, 100, 2, 49, 101, 10, 102, 9, 103], [])");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-head.lean", "encode [2, 49] = [92, 48, 48, 50, 49]");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-stop.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-three.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-escape.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-plain.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-close.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-decode.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-letter.lean", "encode [1, 100] = [92, 49, 100]");
+    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-newline.lean", "encode [10] = [92, 10]");
+    addSpecTlc(b, formal, tla_jar, "formal/LuaQuote.cfg", ".zig-cache/tlc-lua-quote", "formal/LuaQuote.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/LuaQuote-broken-quote.cfg", ".zig-cache/tlc-lua-quote-quote", "formal/LuaQuote.tla", 12, "Invariant RoundTrip is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/LuaQuote-broken-slash.cfg", ".zig-cache/tlc-lua-quote-slash", "formal/LuaQuote.tla", 12, "Invariant RoundTrip is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/LuaQuote-broken-decimal.cfg", ".zig-cache/tlc-lua-quote-decimal", "formal/LuaQuote.tla", 12, "Invariant RoundTrip is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/LuaQuote-broken-module.cfg", ".zig-cache/tlc-lua-quote-module", "formal/LuaQuote.tla", 12, "Invariant ModuleSurvives is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/LuaQuote-broken-type.cfg", ".zig-cache/tlc-lua-quote-type", "formal/LuaQuote.tla", 12, "Invariant TypeOK is violated.");
+
+    const builders_child = b.addExecutable(.{
+        .name = "builders-child",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/builders_child.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    options.addOptionPath("builders_child", builders_child.getEmittedBin());
     const unit = b.addTest(.{ .root_module = mod });
+    unit.step.dependOn(&builders_child.step);
     const test_step = b.step("test", "Run the Zig unit tests");
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
@@ -225,6 +274,19 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
     });
     const double_exe = b.addExecutable(.{ .name = "golden-double", .root_module = double_mod });
+    const host_common = b.dependency("zig_common", .{ .target = b.graph.host, .optimize = .ReleaseSafe, .@"test-ops" = test_ops });
+    const fake_lmod_exe = b.addExecutable(.{
+        .name = "fake-lmod",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fake_lmod.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "zig_common", .module = host_common.module("zig_common") }},
+        }),
+    });
+    b.installArtifact(fake_lmod_exe);
+    const fake_lmod_unit = b.addTest(.{ .root_module = fake_lmod_exe.root_module });
+    test_step.dependOn(&b.addRunArtifact(fake_lmod_unit).step);
     golden_options.addOptionPath("double_path", double_exe.getEmittedBin());
     const tool_options = b.addOptions();
     tool_options.addOptionPath("tool_path", exe.getEmittedBin());

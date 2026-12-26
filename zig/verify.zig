@@ -10,8 +10,8 @@
 //! build directory or an EasyBuild temporary directory, and no RPATH or
 //! RUNPATH entry, symbolic link or prepared module file names a path under
 //! a temporary directory.
-//! modules: $LMOD_CMD loads each staged module file with the stage first on
-//! MODULEPATH, and each EBROOT* directory the load sets exists.
+//! modules: $LMOD_CMD python load loads each staged module file with the stage
+//! first on MODULEPATH, and each EBROOT* directory the load sets exists.
 //! access: the publishing user owns the staged tree and can write where
 //! publication renames and writes. Without a --prepare program, the staged
 //! tree has the live tree's owner, group, mode bits and ACLs, and nothing in
@@ -1011,7 +1011,7 @@ const Stage = struct {
             s.add(modules_check, "module file {s}: cannot run {s}: {s}", .{ rel, lmod, strerror(err) });
             return;
         };
-        const done = proc.run(a, exe, &.{ lmod, "bash", "load", name }, envp, .{
+        const done = proc.run(a, exe, &.{ lmod, "python", "load", name }, envp, .{
             .stdout_limit = 64 << 20,
             .stderr_limit = 16 << 20,
             .timeout_ms = lmod_timeout_s * 1000,
@@ -1032,8 +1032,10 @@ const Stage = struct {
         };
         const out = pytext.decodeReplace(a, done.stdout) catch oom();
         var values: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        while (lines.next()) |raw| if (assignment(std.mem.trim(u8, raw, " \t\r"))) |kv| values.put(a, kv[0], unquote(kv[1])) catch oom();
+        const changes = common.lmod.parsePython(a, out) catch oom();
+        for (changes) |c| {
+            if (c.value) |v| values.put(a, c.name, v) catch oom() else _ = values.orderedRemove(c.name);
+        }
         if (code != 0 or values.get("_LMFILES_") == null) {
             var said: std.ArrayList([]const u8) = .empty;
             const err_text = pytext.decodeReplace(a, done.stderr) catch oom();
@@ -1119,20 +1121,6 @@ fn nearestDir(path: []const u8) []const u8 {
     var directory = pdirname(path);
     while (!std.mem.eql(u8, directory, "/") and !isDir(directory)) directory = pdirname(directory);
     return directory;
-}
-
-/// NAME=VALUE; as Lmod's bash output assigns a variable.
-fn assignment(line: []const u8) ?[2][]const u8 {
-    if (line.len == 0 or !(std.ascii.isAlphabetic(line[0]) or line[0] == '_')) return null;
-    var i: usize = 1;
-    while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
-    if (i >= line.len or line[i] != '=' or line[line.len - 1] != ';' or line.len < i + 2) return null;
-    return .{ line[0..i], line[i + 1 .. line.len - 1] };
-}
-
-fn unquote(value: []const u8) []const u8 {
-    if (value.len >= 2 and value[0] == value[value.len - 1] and (value[0] == '\'' or value[0] == '"')) return value[1 .. value.len - 1];
-    return value;
 }
 
 /// The executable subprocess would run for `name`: a path as given, a bare
@@ -1879,12 +1867,20 @@ test "a prepared module past a small limit is refused through Stage.moduleFileWi
     try std.testing.expectEqualStrings(refusal, past.problems.items[0].message);
 }
 
-test "an Lmod assignment is NAME=VALUE; on its own line" {
-    try std.testing.expectEqualStrings("EBROOTX", assignment("EBROOTX=/a/b;").?[0]);
-    try std.testing.expectEqualStrings("/a/b", assignment("EBROOTX=/a/b;").?[1]);
-    try std.testing.expectEqualStrings("", assignment("X=;").?[1]);
-    try std.testing.expect(assignment("export EBROOTX;") == null);
-    try std.testing.expect(assignment("1X=a;") == null);
-    try std.testing.expect(assignment("X=a") == null);
-    try std.testing.expectEqualStrings("a b", unquote("'a b'"));
+test "Lmod's python output names the module file and EBROOT" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const changes = try common.lmod.parsePython(a,
+        \\import os
+        \\os.environ["EBROOTX"] = "/a/b";
+        \\os.environ["_LMFILES_"] = "/s/demo/1.lua";
+        \\del os.environ["OLD"];
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 3), changes.len);
+    try std.testing.expectEqualStrings("EBROOTX", changes[0].name);
+    try std.testing.expectEqualStrings("/a/b", changes[0].value.?);
+    try std.testing.expectEqualStrings("_LMFILES_", changes[1].name);
+    try std.testing.expect(changes[2].value == null);
 }
