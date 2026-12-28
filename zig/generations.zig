@@ -209,6 +209,24 @@ fn iso(a: Allocator, when: ?f64) []const u8 {
     return if (when) |w| admin.gmtimeStamp(a, w, true) else "-";
 }
 
+/// The published time as `print` writes it, or `-` when there is none.
+pub fn isoText(a: Allocator, when: ?f64) []const u8 {
+    return iso(a, when);
+}
+
+/// One generation line of `print`, without its newline.
+pub fn rowLine(a: Allocator, row: Row) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.print(a, "  {s:<12} {s:<20}  {s}  verify {s}", .{ row.state, iso(a, row.published_at), row.run orelse "-", verifyText(a, row.verify) }) catch oom();
+    if (!std.mem.eql(u8, row.state, "live")) out.print(a, "  {s}", .{row.path}) catch oom();
+    return out.items;
+}
+
+/// One line of `printUnpublished`, without its newline.
+pub fn unpublishedLine(a: Allocator, row: Unpublished) []const u8 {
+    return a.print("{s:<12} {s}  {s}", .{ row.state, row.run, row.path }) catch oom();
+}
+
 /// The lines `list` prints, as generations.py's format_generations prints
 /// them: each install path, then one line for each of its generations.
 pub fn print(a: Allocator, found: []const Group) []const u8 {
@@ -217,8 +235,7 @@ pub fn print(a: Allocator, found: []const Group) []const u8 {
     for (found) |g| {
         out.print(a, "{s}  {s}\n", .{ g.install, g.live }) catch oom();
         for (g.rows) |row| {
-            out.print(a, "  {s:<12} {s:<20}  {s}  verify {s}", .{ row.state, iso(a, row.published_at), row.run orelse "-", verifyText(a, row.verify) }) catch oom();
-            if (!std.mem.eql(u8, row.state, "live")) out.print(a, "  {s}", .{row.path}) catch oom();
+            out.appendSlice(a, rowLine(a, row)) catch oom();
             out.append(a, '\n') catch oom();
         }
     }
@@ -277,7 +294,10 @@ pub fn unpublished(a: Allocator, state_root: []const u8, journals: []const Py) [
 pub fn printUnpublished(a: Allocator, rows: []const Unpublished) []const u8 {
     if (rows.len == 0) return "no unpublished generations\n";
     var out: std.ArrayList(u8) = .empty;
-    for (rows) |row| out.print(a, "{s:<12} {s}  {s}\n", .{ row.state, row.run, row.path }) catch oom();
+    for (rows) |row| {
+        out.appendSlice(a, unpublishedLine(a, row)) catch oom();
+        out.append(a, '\n') catch oom();
+    }
     return out.items;
 }
 

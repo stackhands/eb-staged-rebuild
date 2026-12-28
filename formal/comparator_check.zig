@@ -13,6 +13,7 @@ const configs = [_][]const u8{
     "ComparatorChallenges/Module.json",
     "ComparatorChallenges/Journal.json",
     "ComparatorChallenges/Walk.json",
+    "ComparatorChallenges/ListSize.json",
 };
 
 const permitted = [_][]const u8{ "propext", "Quot.sound", "Classical.choice" };
@@ -168,7 +169,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (comparator == null) {
-        _ = try runChecked(ctx, &.{ "lake", "build", "FuzzInputs", "ComparatorChallenges" });
+        // `lake env lean` loads libraries that are already built.
+        // ListSize is its own library, and nothing else imports it, so the
+        // statement export cannot see it until this build installs the olean.
+        _ = try runChecked(ctx, &.{ "lake", "build", "FuzzInputs", "ComparatorChallenges", "ListSize" });
     }
     for (configs, 0..) |path, i| {
         const cfg = try readConfig(ctx, path);

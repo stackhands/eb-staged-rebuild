@@ -685,3 +685,21 @@ Each invariant has one `formal/FuzzInputs-broken-*.cfg` that violates it.
 `formal/ReplaceOracle.tla` models the same boundary on every text of four cells.
 `formal/ReplaceOracle.cfg` checks `TypeOK`, `OracleAgrees`, `MaskedBoundaryRewrites` and `PathBoundaryKeeps`.
 Each of those four invariants has one `formal/ReplaceOracle-broken-*.cfg` that violates it.
+
+`formal/ListSize.lean` covers the size accounting in `zig/listsize.zig`.
+It also covers `sizeOption` in `zig/main.zig`.
+`link_adds_nothing` says a symbolic link adds no bytes.
+`second_name_counted_once` says a second name of one inode adds no bytes.
+`other_mount_adds_nothing` says a child on another mount or a child mount root adds no bytes.
+`total_is_sum_of_listed` says the total grows by each listed size.
+`plain_listing_without_size` says a line without `--size` is the existing line and a line with `--size` gains the bytes.
+`short_s_stays_state_root` says `--s` stays a prefix of `--state-root`.
+`finished_walks_leave_no_ledger` says the ledger of each finished tree walk is freed.
+`formal/ComparatorChallenges/ListSize.lean` states the same seven theorems for Comparator.
+`formal/ListSize.tla` checks `TypeOK` and the same six properties over every listing of three entries.
+One of the six pool entries is a regular file on the listed mount and a mount root, so `OtherMountAddsNothing` leaves that file out.
+`OnMount` is the clause shared by `counts` and `enters`: on the listed mount and not a mount root.
+Each property has one `formal/ListSize-broken-*.cfg` that violates it.
+`formal/ListWalk.tla` opens and closes three tree walks and checks `TypeOK` and `FinishedWalksLeaveNoLedger`.
+`FinishedWalksLeaveNoLedger` says a closed walk holds no ledger.
+Each of those two invariants has one `formal/ListWalk-broken-*.cfg` that violates it.

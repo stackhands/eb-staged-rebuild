@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stackhands.github.io/eb-staged-rebuild/reference/json/list-size.schema.json",
+  "title": "eb-staged-rebuild list --size --json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "installs",
+    "kind",
+    "total"
+  ],
+  "properties": {
+    "installs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/install"
+      }
+    },
+    "kind": {
+      "const": "list-size"
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generations",
+        "install",
+        "live"
+      ],
+      "properties": {
+        "generations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/generation"
+          }
+        },
+        "install": {
+          "type": "string"
+        },
+        "live": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "path",
+        "published_at",
+        "run_id",
+        "state",
+        "verify"
+      ],
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "published_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "enum": [
+            "live",
+            "replaced",
+            "rolled back",
+            "rolling back",
+            "original",
+            "unknown"
+          ]
+        },
+        "verify": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

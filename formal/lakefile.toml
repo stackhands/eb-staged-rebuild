@@ -1,6 +1,6 @@
 name = "eb_staged_rebuild_formal"
 version = "0.1.0"
-defaultTargets = ["FuzzInputs", "ComparatorChallenges"]
+defaultTargets = ["FuzzInputs", "ComparatorChallenges", "ListSize"]
 
 [[lean_lib]]
 name = "FuzzInputs"
@@ -8,3 +8,6 @@ name = "FuzzInputs"
 [[lean_lib]]
 name = "ComparatorChallenges"
 globs = ["ComparatorChallenges.+"]
+
+[[lean_lib]]
+name = "ListSize"

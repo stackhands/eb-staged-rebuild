@@ -49,7 +49,7 @@ eb-staged-rebuild forward --list [--json] [--software DIR] [--state-root DIR]
 eb-staged-rebuild forward --users [--json] [--software DIR] [--state-root DIR]
 eb-staged-rebuild abi [--consumer FILE]... [--json] OLD NEW
 eb-staged-rebuild status --state-root DIR [--json] [RUN_ID]
-eb-staged-rebuild list --state-root DIR [--unpublished] [--json]
+eb-staged-rebuild list --state-root DIR [--unpublished] [--size] [--json]
 eb-staged-rebuild resolve MODULE_FILE
 #+end_example
 
@@ -591,7 +591,8 @@ Print, for each installation that the run journals of the state root name, its p
 |------------------+------------------------------------------------------------------------------------------------|
 | =--state-root=   | The state root; the default is =EB_STAGED_REBUILD_STATE_ROOT=, and one of the two is required. |
 | =--unpublished=  | List each generation under =generations/= that =list= leaves out because it was never published. |
-| =--json=         | With =--unpublished=, print that listing as one JSON document.                                 |
+| =--size=         | Print the bytes each listed install occupies.                                                    |
+| =--json=         | With =--unpublished= or =--size=, print that listing as one JSON document.                     |
 
 Without =--unpublished=, [[file:generations.org][The generations of an installation]] gives the columns and the states.
 With =--unpublished=, that page gives the text line, the row order and the plain run id.
@@ -599,12 +600,22 @@ With no journal, =list= prints =no generations=.
 It takes no lock.
 =--unpublished= takes no lock either, and prints =no unpublished generations= when none remain.
 The read leaves the state root unchanged.
-=--json= without =--unpublished= stays an unrecognized argument.
+=--json= without =--unpublished= or =--size= stays an unrecognized argument.
 Omitting =--unpublished= leaves the text =list= prints.
 =list --unpublished= reads the run journals from the absolute state root the generation path is joined onto.
 =list= without =--unpublished= reads the state root as given.
 A unique prefix of =--help= or =--unpublished= with no equals sign is that option.
 A unique prefix of =--state-root= with no equals sign is that option and takes the next token as its value.
+=--size= ends each generation line with two spaces, the bytes of that generation and =bytes=.
+The size is the sum of the =st_size= values of the regular files under the listed directory.
+Symbolic links are not followed, and a second name of one file in that directory is counted once.
+A child on another mount is not counted, including a same-device bind mount.
+A directory more than 64 levels below the listed directory is named on stderr and left out.
+The last line is =N bytes in total.=, the sum of the listed sizes.
+=--size= with =--unpublished= adds the same size to each unpublished generation.
+=--json= with =--size= prints one JSON document with =bytes= on each generation and =total=.
+=--si= and =--siz= name =--size=, and =--s= stays a prefix of =--state-root=.
+=list --help= keeps the help it prints without =--size=, and =list --size --help= shows =--size=.
 
 *** resolve
 
