@@ -78,6 +78,7 @@ jobs:
       - name: tests against the release and test-ops binaries
         run: |
           EB_STAGED_REBUILD_REQUIRE_TESTS=1 TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python -m unittest discover -s tests -v
+          TOOL_BIN="$PWD/out/bin/eb-staged-rebuild" python -m unittest -v tests.ledger_submitter
       - name: build.zig.zon's version and -Dcommit reach --version
         run: zig build build-version --summary all
       - name: the release binary against the golden files
