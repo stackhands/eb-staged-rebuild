@@ -59,6 +59,10 @@ Next == ReadChunk \/ EndOfFile \/ Done
 
 Spec == Init /\ [][Next]_vars
 
+\* A continuously enabled step eventually runs. Safety also holds during stalls.
+Completion == <>(phase \in {"done", "refused"})
+FairCompletion == WF_vars(Next) => Completion
+
 TypeOK ==
     /\ keep \in BOOLEAN
     /\ file \in Files
