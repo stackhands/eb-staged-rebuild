@@ -1,7 +1,7 @@
 import ComparatorChallenges.ListSizeModel
 
 theorem link_adds_nothing (e : SizeEntry) (es : List SizeEntry) :
-    sizeBytes ({ e with kind := .link } :: es) = sizeBytes es := .link } :: es) = sizeBytes es := by
+    sizeBytes ({ e with kind := .link } :: es) = sizeBytes es := by
   simp [sizeBytes, sizeLedger, sizeCounts]
 
 theorem second_name_counted_once (e : SizeEntry) (es : List SizeEntry) :
@@ -11,7 +11,6 @@ theorem second_name_counted_once (e : SizeEntry) (es : List SizeEntry) :
 
 theorem other_mount_adds_nothing (e : SizeEntry) (es : List SizeEntry) :
     sizeBytes ({ e with sameMount := false } :: es) = sizeBytes es ∧
-      sizeBytes ({ e with mountRoot := true } :: es) = sizeBytes es := false } :: es) = sizeBytes es ∧
       sizeBytes ({ e with mountRoot := true } :: es) = sizeBytes es := by
   simp [sizeBytes, sizeLedger, sizeCounts]
 
