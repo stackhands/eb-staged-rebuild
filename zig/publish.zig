@@ -123,9 +123,15 @@ pub fn loadConfig(a: Allocator, path_in: []const u8, why: *[]const u8) Error!Py 
         why.* = try a.print("ledger config {s} is not a JSON object", .{path});
         return error.Refused;
     }
-    for ([_][]const u8{ "eb_stack", "log", "key", "head" }) |k| {
-        const v = pyfmt.get(config, k);
-        if (v == null or v.? != .str or v.?.str.len == 0 or v.?.str[0] != '/') {
+    const delegated = pyfmt.get(config, "submitter") != null;
+    if (delegated and pyfmt.get(config, "key") != null) {
+        why.* = "ledger config submitter and key are mutually exclusive";
+        return error.Refused;
+    }
+    const writer: []const u8 = if (delegated) "submitter" else "key";
+    for ([_][]const u8{ "eb_stack", "log", writer, "head" }) |k| {
+        const path_arg = s(pyfmt.get(config, k));
+        if (!absoluteArgument(path_arg)) {
             why.* = try a.print("ledger config {s} must be an absolute path", .{k});
             return error.Refused;
         }
@@ -160,6 +166,21 @@ pub fn loadConfig(a: Allocator, path_in: []const u8, why: *[]const u8) Error!Py 
         why.* = "ledger config required must be true or false";
         return error.Refused;
     }
+    if (delegated) {
+        if (!absoluteArgument(s(pyfmt.get(config, "public_key")))) {
+            why.* = "ledger config submitter requires an absolute public_key";
+            return error.Refused;
+        }
+        const origin = s(pyfmt.get(config, "origin"));
+        if (origin.len == 0 or std.mem.findAny(u8, origin, "\x00\r\n") != null) {
+            why.* = "ledger config submitter requires an origin";
+            return error.Refused;
+        }
+        if (!pyfmt.get(config, "required").?.bool) {
+            why.* = "ledger config submitter requires acknowledged publication";
+            return error.Refused;
+        }
+    }
     if (pyfmt.get(config, "timeout") == null) config = dictSet(a, config, "timeout", .{ .int = 120 });
     const t = pyfmt.get(config, "timeout").?;
     if (!isPositiveTimeout(t)) {
@@ -168,6 +189,10 @@ pub fn loadConfig(a: Allocator, path_in: []const u8, why: *[]const u8) Error!Py 
     }
     config = dictSet(a, config, "path", Py.s(path));
     return config;
+}
+
+fn absoluteArgument(value: []const u8) bool {
+    return value.len > 0 and value[0] == '/' and std.mem.indexOfScalar(u8, value, 0) == null;
 }
 
 fn isPositiveTimeout(t: Py) bool {
@@ -200,6 +225,16 @@ fn timeoutText(a: Allocator, config: Py) []const u8 {
 }
 
 // ---- records --------------------------------------------------------------
+
+// Local writers keep their event names. A delegated receipt uses a stable
+// 32-byte id bound to the repository, release, target and operation.
+fn eventId(a: Allocator, config: Py, scope: []const u8, run_id: []const u8, rel: []const u8, stage: []const u8) Allocator.Error![]const u8 {
+    const name = try a.print("eb-staged-rebuild/{s}/{s}/{s}/{s}", .{ scope, run_id, rel, stage });
+    if (pyfmt.get(config, "submitter") == null) return name;
+    const parts = [_]Py{ Py.s("eb-staged-rebuild/event/1"), pyfmt.get(config, "origin").?, pyfmt.get(config, "stack").?, pyfmt.get(config, "target").?, Py.s(name) };
+    const digest = sha256HexText(try dumpsInline(a, .{ .list = &parts }, true));
+    return a.dupe(u8, &digest);
+}
 
 fn utc(a: Allocator, t: f64) []const u8 {
     const secs: u64 = @intFromFloat(@max(@floor(t), 0));
@@ -261,7 +296,7 @@ pub fn publicationRecords(a: Allocator, config: Py, journal: Py, stage: []const 
         const live = s(pyfmt.get(m, "live_software"));
         var build: std.ArrayList(Py.Entry) = .empty;
         try build.appendSlice(a, &.{
-            .{ .key = "event_id", .value = Py.s(try a.print("eb-staged-rebuild/{s}/{s}/{s}/{s}", .{ scope, run_id, rel, name })) },
+            .{ .key = "event_id", .value = Py.s(try eventId(a, config, scope, run_id, rel, name)) },
             .{ .key = "run_id", .value = Py.s(run_id) },
             .{ .key = "module_file", .value = Py.s(rel) },
             .{ .key = "tool", .value = Py.s("eb-staged-rebuild") },
@@ -350,7 +385,7 @@ pub fn retireRecords(
 
     var build: std.ArrayList(Py.Entry) = .empty;
     try build.appendSlice(a, &.{
-        .{ .key = "event_id", .value = Py.s(try a.print("eb-staged-rebuild/{s}/{s}/{s}/{s}", .{ scope, run_id, mod_name, event_stage })) },
+        .{ .key = "event_id", .value = Py.s(try eventId(a, config, scope, run_id, mod_name, event_stage)) },
         .{ .key = "run_id", .value = Py.s(run_id) },
         .{ .key = "module_file", .value = Py.s(mod_path) },
         .{ .key = "tool", .value = Py.s("eb-staged-rebuild") },
@@ -413,7 +448,7 @@ pub fn forwardRecords(
 
     var build: std.ArrayList(Py.Entry) = .empty;
     try build.appendSlice(a, &.{
-        .{ .key = "event_id", .value = Py.s(try a.print("eb-staged-rebuild/{s}/{s}/{s}/{s}", .{ scope, run_id, mod_name, event_stage })) },
+        .{ .key = "event_id", .value = Py.s(try eventId(a, config, scope, run_id, mod_name, event_stage)) },
         .{ .key = "run_id", .value = Py.s(run_id) },
         .{ .key = "module_file", .value = Py.s(mod_path) },
         .{ .key = "tool", .value = Py.s("eb-staged-rebuild") },
@@ -912,6 +947,17 @@ pub fn deliver(a: Allocator, env_envp: common.proc.Envp, run_dir: []const u8, co
                 ev = dictSet(a, ev, "status", Py.s("pending"));
             } else {
                 try requireAck(a, config, ev, why);
+                if (pyfmt.get(config, "submitter") != null) {
+                    // A resumed exchange must not trust an editable acknowledgement.
+                    const index = pyfmt.get(receipt.?, "index").?.int;
+                    verifyAt(a, env_envp, config, @intCast(index)) catch |err| switch (err) {
+                        error.Publisher => {
+                            why.* = last_publisher_error;
+                            return error.Refused;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                }
                 continue;
             }
         }
@@ -945,7 +991,7 @@ pub fn deliver(a: Allocator, env_envp: common.proc.Envp, run_dir: []const u8, co
         const prev_attempts = pyfmt.get(ev, "attempts") orelse Py{ .int = 0 };
         const attempts: i64 = (if (prev_attempts == .int) prev_attempts.int else 0) + 1;
         ev = dictSet(a, ev, "attempts", .{ .int = attempts });
-        const receipt = append(a, env_envp, config, record_path) catch |err| switch (err) {
+        const receipt = append(a, env_envp, config, record_path, record) catch |err| switch (err) {
             error.Publisher => {
                 ev = dictSet(a, ev, "error", Py.s(last_publisher_error));
                 events[i] = ev;
@@ -1129,16 +1175,29 @@ fn parseSummary(line: []const u8) ?struct { replayed: bool, index: u64, id: []co
     return .{ .replayed = replayed, .index = index, .id = id, .size = size, .root = root };
 }
 
-fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const u8) error{ Publisher, OutOfMemory }!Py {
+fn verifyAt(a: Allocator, envp: common.proc.Envp, config: Py, index: u64) error{ Publisher, OutOfMemory }!void {
+    var pkb: std.ArrayList(u8) = .empty;
+    try pyfmt.str(&pkb, a, pyfmt.get(config, "public_key"));
+    const argv = [_][]const u8{ s(pyfmt.get(config, "eb_stack")), "ledger", "verify", "--log", s(pyfmt.get(config, "log")), "--public-key", pkb.items, "--record", try a.print("{d}", .{index}), "--head", s(pyfmt.get(config, "head")), "--origin", s(pyfmt.get(config, "origin")) };
+    const n: usize = if (pyfmt.get(config, "submitter") != null) argv.len else argv.len - 2;
+    const v = try bounded(a, envp, argv[0..n], config);
+    if (v.code != 0) return publisherError(a, "eb-stack ledger verify exited {d}: {s}", .{ v.code, lastChars(std.mem.trim(u8, v.stderr, " \t\n\r"), 500) });
+}
+
+fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const u8, expected: Py) error{ Publisher, OutOfMemory }!Py {
     const ebs = s(pyfmt.get(config, "eb_stack"));
     const head = s(pyfmt.get(config, "head"));
     const log_path = s(pyfmt.get(config, "log"));
-    const argv = [_][]const u8{ ebs, "ledger", "append", record_path, "--log", log_path, "--key", s(pyfmt.get(config, "key")), "--head-out", head };
-    const r = try bounded(a, envp, &argv, config);
+    const local = [_][]const u8{ ebs, "ledger", "append", record_path, "--log", log_path, "--key", s(pyfmt.get(config, "key")), "--head-out", head };
+    const remote = [_][]const u8{ s(pyfmt.get(config, "submitter")), "ledger", "append", record_path, "--log", log_path, "--head-out", head, "--origin", s(pyfmt.get(config, "origin")) };
+    const delegated = pyfmt.get(config, "submitter") != null;
+    const r = try bounded(a, envp, if (delegated) &remote else &local, config);
+    if (delegated and r.code != 0) return publisherError(a, "ledger submitter exited {d}", .{r.code});
     if (r.code != 0) return publisherError(a, "eb-stack ledger append exited {d}: {s}", .{ r.code, lastChars(std.mem.trim(u8, r.stderr, " \t\n\r"), 500) });
     const out = std.mem.trim(u8, r.stdout, " \t\n\r");
     const first = out[0 .. std.mem.findAny(u8, out, "\n\r") orelse out.len];
     const m = parseSummary(first) orelse {
+        if (delegated) return publisherError(a, "ledger submitter printed no receipt", .{});
         var rp: std.ArrayList(u8) = .empty;
         try common.pytext.reprStr(&rp, a, lastChars(out, 500));
         return publisherError(a, "eb-stack ledger append printed no receipt: {s}", .{rp.items});
@@ -1148,6 +1207,8 @@ fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const
         error.SymLink => return publisherError(a, "cannot read {s}: symlink", .{record_path}),
         else => return publisherError(a, "cannot read {s}", .{record_path}),
     };
+    if (delegated and !try sameRecord(a, rec, expected))
+        return publisherError(a, "ledger submission changed the pending record", .{});
     const logged = readLogObject(a, log_path, m.index) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SymLink => return publisherError(a, "cannot read ledger {s}: symlink", .{log_path}),
@@ -1171,15 +1232,8 @@ fn append(a: Allocator, envp: common.proc.Envp, config: Py, record_path: []const
     }
     if (!try logNamesRecord(a, logged, rec, m.index, m.id)) return publisherError(a, "ledger record {d} is not the appended record", .{m.index});
     const pk = pyfmt.get(config, "public_key");
-    var verified = false;
-    if (pk != null and pyfmt.truthy(pk)) {
-        var pkb: std.ArrayList(u8) = .empty;
-        try pyfmt.str(&pkb, a, pk);
-        const vargv = [_][]const u8{ ebs, "ledger", "verify", "--log", log_path, "--public-key", pkb.items, "--record", try a.print("{d}", .{m.index}), "--head", head };
-        const v = try bounded(a, envp, &vargv, config);
-        if (v.code != 0) return publisherError(a, "eb-stack ledger verify exited {d}: {s}", .{ v.code, lastChars(std.mem.trim(u8, v.stderr, " \t\n\r"), 500) });
-        verified = true;
-    }
+    const verified = pk != null and pyfmt.truthy(pk);
+    if (verified) try verifyAt(a, envp, config, m.index);
     return .{ .dict = try a.dupe(Py.Entry, &.{
         .{ .key = "index", .value = .{ .int = @intCast(m.index) } },
         .{ .key = "id", .value = Py.s(try a.dupe(u8, m.id)) },

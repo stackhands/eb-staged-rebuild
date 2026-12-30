@@ -34,7 +34,9 @@ cat /opt/site/etc/ledger.json
 |--------------+-------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =eb_stack=   | required          | The absolute path of the eb-stack executable.                                                                                                                |
 | =log=        | required          | The absolute path of the ledger, a JSON Lines file, which =eb-stack ledger append= creates.                                                                  |
-| =key=        | required          | The absolute path of the Ed25519 signing key, PKCS#8 PEM. eb-stack refuses a key inside the log's directory.                                                 |
+| =key=        | local writer      | Absolute path of the Ed25519 private key outside the log directory. |
+| =submitter=  | separate writer   | Absolute path to the program that submits an event without a signing key. |
+| =origin=     | with submitter    | Log name shared by the submitter and verifier. |
 | =head=       | required          | The absolute path of the file that eb-stack writes the signed head to after each record.                                                                     |
 | =public_key= | none              | The absolute path of the public key. With it, each receipt is also proven with =eb-stack ledger verify=.                                                     |
 | =actor=      | required          | Who the records name, such as =alice=.                                                                                                                       |
@@ -47,6 +49,35 @@ cat /opt/site/etc/ledger.json
 - =actor=, =stack= and =target= must be strings that are not empty.
 - Other keys are not used, but are part of the configuration the run compares.
 - A value that breaks a rule stops the run before its build with =eb-staged-rebuild: ledger config KEY must be ...=, which names the rule, and exit status 2.
+
+*** An isolated publisher
+
+Use =submitter= in place of =key= when a separate service holds the signing
+key. Give every target its own configuration. Set =public_key= to the
+trusted Ed25519 public key and =origin= to the log name. The default
+=required= is true. A submitter requires that setting.
+
+For each event, the program calls the absolute executable directly.
+
+#+begin_example
+SUBMITTER ledger append RECORD --log LOG --head-out HEAD --origin ORIGIN
+#+end_example
+
+The submitter forwards the request through the site's authenticated
+transport. The publisher checks the event against the job and returns
+the append summary that =eb-stack ledger append= prints. Before returning
+success the submitter must expose the published log, tiles and head at
+the configured paths. Keep the signing key outside the build environment.
+
+The builder compares the returned record with the queued event. It runs
+the configured =eb_stack= with =ledger verify=, the pinned public key and
+the same origin. A failed delivery leaves the event pending with status
+75. Run =resume= with the same configuration. The builder verifies saved
+acknowledgements again before proceeding.
+
+A local writer keeps its readable event names. For a submitter the
+event ID is a SHA-256 digest over the origin, release, target and stable
+event name. A retry uses that same ID.
 
 ** See also
 

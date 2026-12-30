@@ -1,0 +1,5 @@
+[version]
+files = [
+  "README.md",
+  "docs/orgmode/tutorials/first-staged-rebuild.org",
+]
