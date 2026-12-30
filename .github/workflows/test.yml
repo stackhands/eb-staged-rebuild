@@ -106,10 +106,8 @@ jobs:
         uses: ./.github/actions/pinned-ledger
       - name: the release binary carries no test hooks
         run: |
-          ! grep -aq EB_STAGED_REBUILD_ACL_MODEL zig-out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_FAIL_AT zig-out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_PAUSE_AT zig-out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_NOW zig-out/bin/eb-staged-rebuild
+          bash tools/check-release zig-out/bin/eb-staged-rebuild
+          python3 tests/test_release_controls.py
           ! zig build -Dtest-ops -Drelease=true
       - name: the -Dtest-ops test artifact
         run: zig build -Dtest-ops

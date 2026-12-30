@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The release binary must omit the controls compiled into test builds.
+set -euo pipefail
+export LC_ALL=C
+binary=${1:?usage: bash tools/check-release BINARY}
+if [[ -L $binary || ! -f $binary || ! -s $binary || ! -r $binary ]]; then
+    printf 'Expected a readable, nonempty binary at %s\n' "$binary" >&2
+    exit 2
+fi
+controls=(
+    EB_STAGED_REBUILD_ACL_MODEL
+    EB_STAGED_REBUILD_ACL_FAULT
+    EB_STAGED_REBUILD_ACL_STORE
+    EB_STAGED_REBUILD_FAIL_AT
+    EB_STAGED_REBUILD_PAUSE_AT
+    EB_STAGED_REBUILD_PAUSE_READY
+    EB_STAGED_REBUILD_PAUSE_SECONDS
+    EB_STAGED_REBUILD_NOW
+)
+for control in "${controls[@]}"; do
+    if grep -aF -- "$control" "$binary" >/dev/null; then
+        printf '%s contains %s\n' "$binary" "$control" >&2
+        exit 1
+    elif [[ $? -ne 1 ]]; then
+        printf 'Cannot check %s for %s\n' "$binary" "$control" >&2
+        exit 2
+    fi
+done
