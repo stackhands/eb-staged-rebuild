@@ -15,6 +15,7 @@ const admin = @import("admin.zig");
 const engine = @import("engine.zig");
 const generations = @import("generations.zig");
 const listsize = @import("listsize.zig");
+const unfinished = @import("unfinished.zig");
 const build_options = @import("build_options");
 const pathwalk = @import("pathwalk.zig");
 const forward_mod = @import("forward.zig");
@@ -111,6 +112,53 @@ const status_options =
 ;
 const status_help = status_usage ++ status_options;
 const status_help_default = status_usage_default ++ status_options;
+/// argparse 3.14 starts the positionals on a new line once the usage wraps.
+const status_usage_unfinished =
+    \\usage: eb-staged-rebuild status [-h] --state-root STATE_ROOT [--unfinished]
+    \\                                [--json]
+    \\                                [run_id]
+    \\
+;
+const status_help_unfinished = status_usage_unfinished ++
+    \\
+    \\positional arguments:
+    \\  run_id
+    \\
+    \\options:
+    \\  -h, --help            show this help message and exit
+    \\  --state-root STATE_ROOT
+    \\  --unfinished          list only the runs that still need an operator
+    \\  --json                print one JSON document
+    \\
+;
+
+/// True when `arg` is `--unfinished`, with or without `=VALUE`.
+/// A prefix of it is not: `status --u` stays an unrecognized argument.
+fn unfinishedOption(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--unfinished") or std.mem.startsWith(u8, arg, "--unfinished=");
+}
+
+/// True when a `status` invocation names `--unfinished`.
+/// The token after `--state-root` or a prefix of it is its value, and
+/// nothing after `--` is an option.
+/// Any other `status` invocation keeps the usage and the options it has.
+fn statusAsksUnfinished(args: []const []const u8) bool {
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "status")) return false;
+    var value = false;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (value) {
+            value = false;
+            continue;
+        }
+        if (stateRootOption(arg)) {
+            value = true;
+            continue;
+        }
+        if (unfinishedOption(arg)) return true;
+    }
+    return false;
+}
 const list_usage_plain = "usage: eb-staged-rebuild list [-h] --state-root STATE_ROOT\n";
 const list_help_plain = list_usage_plain ++
     \\
@@ -676,6 +724,7 @@ fn statusDocument(a: Allocator, journals: []const Py) Py {
 fn cmdStatus(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
     const sr = StateRoot.of(env, status_usage, status_help);
     const state_root = nonEmpty(sub.value("state-root")) orelse sr.default orelse refuse("--state-root is required", .{});
+    if (sub.seen("unfinished")) return cmdStatusUnfinished(a, sub, env, state_root);
     var journals = listJournals(a, state_root);
     if (sub.positional(0)) |want| {
         var keep: std.ArrayList(Py) = .empty;
@@ -694,59 +743,98 @@ fn cmdStatus(a: Allocator, sub: *const argparse.Parsed, env: probe.Env) u8 {
         return 0;
     }
     var b: std.ArrayList(u8) = .empty;
-    for (journals) |j| {
-        const kind = pyfmt.get(j, "kind");
-        if (kind != null and kind.? == .str and std.mem.eql(u8, kind.?.str, "retire")) {
-            pyfmt.str(&b, a, pyfmt.get(j, "run_id")) catch oom();
-            b.appendSlice(a, "  ") catch oom();
-            pyfmt.str(&b, a, pyfmt.get(j, "state")) catch oom();
-            b.appendSlice(a, "  retire  ") catch oom();
-            pyfmt.str(&b, a, pyfmt.get(j, "module_path")) catch oom();
-            line(a, &b);
-            b.appendSlice(a, "  software directory ") catch oom();
-            pyfmt.str(&b, a, pyfmt.get(j, "software_dir")) catch oom();
-            line(a, &b);
-            continue;
-        }
-        if (kind != null and kind.? == .str and std.mem.eql(u8, kind.?.str, "forward")) {
-            cli.put(1, forward_mod.statusText(a, j));
-            continue;
-        }
-        const plan = pyfmt.get(j, "modules_plan");
-        const mods: []const Py = if (pyfmt.truthy(plan)) switch (plan.?) {
-            .list => |l| l,
-            else => typeError("modules_plan is not a list"),
-        } else &.{};
-        var published: usize = 0;
-        for (mods) |m| {
-            if (m != .dict) typeError("a modules_plan entry is not an object");
-            if (pyfmt.get(m, "status")) |s| if (s == .str and std.mem.eql(u8, s.str, "published")) {
-                published += 1;
-            };
-        }
-        pyfmt.str(&b, a, pyfmt.get(j, "run_id")) catch oom();
-        b.appendSlice(a, "  ") catch oom();
-        pyfmt.str(&b, a, pyfmt.get(j, "state")) catch oom();
-        b.appendSlice(a, "  backend=") catch oom();
-        pyfmt.str(&b, a, pyfmt.get(j, "backend")) catch oom();
-        b.print(a, "  modules={d}/{d}", .{ published, mods.len }) catch oom();
-        line(a, &b);
-        if (pyfmt.truthy(pyfmt.get(j, "message"))) {
-            b.appendSlice(a, "  ") catch oom();
-            pyfmt.str(&b, a, pyfmt.get(j, "message")) catch oom();
-            line(a, &b);
-        }
-        for (mods) |m| {
-            b.appendSlice(a, "  ") catch oom();
-            pyfmt.leftPad(&b, a, pyfmt.get(m, "status"), 10) catch typeError("unsupported format string passed to the status value's __format__");
-            b.append(a, ' ') catch oom();
-            pyfmt.str(&b, a, pyfmt.get(m, "rel")) catch oom();
-            b.appendSlice(a, "  live=") catch oom();
-            pyfmt.str(&b, a, pyfmt.get(m, "live_software")) catch oom();
-            b.appendSlice(a, " retired=") catch oom();
-            pyfmt.str(&b, a, pyfmt.get(m, "retired")) catch oom();
-            line(a, &b);
-        }
+    for (journals) |j| statusJournal(a, &b, j);
+    return 0;
+}
+
+/// The lines status prints for one journal.
+fn statusJournal(a: Allocator, buf: *std.ArrayList(u8), j: Py) void {
+    const kind = pyfmt.get(j, "kind");
+    if (kind != null and kind.? == .str and std.mem.eql(u8, kind.?.str, "retire")) {
+        pyfmt.str(buf, a, pyfmt.get(j, "run_id")) catch oom();
+        buf.appendSlice(a, "  ") catch oom();
+        pyfmt.str(buf, a, pyfmt.get(j, "state")) catch oom();
+        buf.appendSlice(a, "  retire  ") catch oom();
+        pyfmt.str(buf, a, pyfmt.get(j, "module_path")) catch oom();
+        line(a, buf);
+        buf.appendSlice(a, "  software directory ") catch oom();
+        pyfmt.str(buf, a, pyfmt.get(j, "software_dir")) catch oom();
+        line(a, buf);
+        return;
+    }
+    if (kind != null and kind.? == .str and std.mem.eql(u8, kind.?.str, "forward")) {
+        cli.put(1, forward_mod.statusText(a, j));
+        return;
+    }
+    const plan = pyfmt.get(j, "modules_plan");
+    const mods: []const Py = if (pyfmt.truthy(plan)) switch (plan.?) {
+        .list => |l| l,
+        else => typeError("modules_plan is not a list"),
+    } else &.{};
+    var published: usize = 0;
+    for (mods) |m| {
+        if (m != .dict) typeError("a modules_plan entry is not an object");
+        if (pyfmt.get(m, "status")) |s| if (s == .str and std.mem.eql(u8, s.str, "published")) {
+            published += 1;
+        };
+    }
+    pyfmt.str(buf, a, pyfmt.get(j, "run_id")) catch oom();
+    buf.appendSlice(a, "  ") catch oom();
+    pyfmt.str(buf, a, pyfmt.get(j, "state")) catch oom();
+    buf.appendSlice(a, "  backend=") catch oom();
+    pyfmt.str(buf, a, pyfmt.get(j, "backend")) catch oom();
+    buf.print(a, "  modules={d}/{d}", .{ published, mods.len }) catch oom();
+    line(a, buf);
+    if (pyfmt.truthy(pyfmt.get(j, "message"))) {
+        buf.appendSlice(a, "  ") catch oom();
+        pyfmt.str(buf, a, pyfmt.get(j, "message")) catch oom();
+        line(a, buf);
+    }
+    for (mods) |m| {
+        buf.appendSlice(a, "  ") catch oom();
+        pyfmt.leftPad(buf, a, pyfmt.get(m, "status"), 10) catch typeError("unsupported format string passed to the status value's __format__");
+        buf.append(a, ' ') catch oom();
+        pyfmt.str(buf, a, pyfmt.get(m, "rel")) catch oom();
+        buf.appendSlice(a, "  live=") catch oom();
+        pyfmt.str(buf, a, pyfmt.get(m, "live_software")) catch oom();
+        buf.appendSlice(a, " retired=") catch oom();
+        pyfmt.str(buf, a, pyfmt.get(m, "retired")) catch oom();
+        line(a, buf);
+    }
+}
+
+/// status --unfinished: the journals that still need an operator, each
+/// followed by the command that moves it on or the stop that holds it.
+fn cmdStatusUnfinished(a: Allocator, sub: *const argparse.Parsed, env: probe.Env, state_root: []const u8) u8 {
+    var runs: std.ArrayList([]const u8) = .empty;
+    var journals: std.ArrayList(Py) = .empty;
+    const want = sub.positional(0);
+    const every = journalsUnder(a, state_root, .plain);
+    for (every) |listed| {
+        if (want) |id| if (!admin.eqlStr(pyfmt.get(listed.journal, "run_id"), id)) continue;
+        runs.append(a, listed.run) catch oom();
+        journals.append(a, listed.journal) catch oom();
+    }
+    if (want) |id| if (journals.items.len == 0) refuse("no journal for {s}", .{id});
+    var ctx = adminCtx(a, env);
+    const rows = unfinished.selectAmong(&ctx, state_root, runs.items, journals.items, journalsOf(a, every));
+    if (sub.seen("json")) {
+        const kept = a.alloc(Py, rows.len) catch oom();
+        for (rows, kept) |row, *slot| slot.* = row.journal;
+        const doc = unfinished.document(a, statusDocument(a, kept), rows);
+        const out = json.dumps(a, doc, 2, true) catch return 1;
+        cli.put(1, out);
+        cli.put(1, "\n");
+        return 0;
+    }
+    if (rows.len == 0) {
+        cli.put(1, "no unfinished runs\n");
+        return 0;
+    }
+    var b: std.ArrayList(u8) = .empty;
+    for (rows) |row| {
+        statusJournal(a, &b, row.journal);
+        cli.put(1, unfinished.nextLine(a, row));
     }
     return 0;
 }
@@ -1433,7 +1521,11 @@ fn exitParse(a: Allocator, outcome: *argparse.ParseOutcome) noreturn {
 }
 
 fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
-    const status_sr = StateRoot.of(env, status_usage, status_help);
+    const status_unfinished = statusAsksUnfinished(args);
+    const status_sr = if (status_unfinished)
+        StateRoot.of(env, status_usage_unfinished, status_help_unfinished)
+    else
+        StateRoot.of(env, status_usage, status_help);
     const resume_sr = StateRoot.of(env, resume_usage, resume_help);
     const rollback_sr = StateRoot.of(env, rollback_usage, rollback_help);
     const gc_sr = StateRoot.of(env, gc_usage, gc_help);
@@ -1617,12 +1709,17 @@ fn runCli(a: Allocator, args: []const []const u8, env: probe.Env) u8 {
         stateOpt(status_sr.default != null),
         .{ .name = "json", .kind = .flag },
     };
+    const status_opts_unfinished = [_]argparse.OptionSpec{
+        stateOpt(status_sr.default != null),
+        .{ .name = "unfinished", .kind = .flag },
+        .{ .name = "json", .kind = .flag },
+    };
     const status_pos = [_]argparse.PositionalSpec{.{ .name = "run_id", .arity = .optional_one }};
     const status_spec = argparse.CommandSpec{
         .prog = prog ++ " status",
         .usage = status_sr.usage,
         .help = status_sr.help,
-        .options = &status_opts,
+        .options = if (status_unfinished) &status_opts_unfinished else &status_opts,
         .positionals = &status_pos,
     };
 
@@ -1755,6 +1852,7 @@ test {
     _ = @import("inuse.zig");
     _ = generations;
     _ = listsize;
+    _ = unfinished;
     _ = admin;
     _ = engine;
     _ = modulefile;
@@ -1807,6 +1905,12 @@ test "with a default, --state-root is in brackets and the usage wraps as argpars
         \\                            [--keep N] [--check-in-use]
         \\
     , StateRoot.bracketed(gc_usage));
+    try expect(
+        \\usage: eb-staged-rebuild status [-h] [--state-root STATE_ROOT] [--unfinished]
+        \\                                [--json]
+        \\                                [run_id]
+        \\
+    , StateRoot.bracketed(status_usage_unfinished));
     try expect(
         \\usage: eb-staged-rebuild retire [-h] [--state-root STATE_ROOT]
         \\                                --module-file MODULE_FILE [--reason REASON]
@@ -2268,4 +2372,304 @@ test "list --size reports the bytes of each listed install" {
     try std.testing.expect(std.mem.indexOf(u8, udoc.out, "\"total\": 3") != null);
     const uplain = try captureList(a, &.{ "list", "--state-root", state, "--unpublished", "--json" }, env);
     try std.testing.expect(std.mem.indexOf(u8, uplain.out, "bytes") == null);
+}
+
+test "statusAsksUnfinished reads only --unfinished on status" {
+    try std.testing.expect(statusAsksUnfinished(&.{ "status", "--unfinished" }));
+    try std.testing.expect(statusAsksUnfinished(&.{ "status", "--state-root", "/st", "--json", "--unfinished" }));
+    try std.testing.expect(statusAsksUnfinished(&.{ "status", "--unfinished=1" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "status", "--u" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "status", "--unfinishe" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "status", "--unfinishedx" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "status", "--state-root", "--unfinished" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "status", "--s", "--unfinished" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "status", "--", "--unfinished" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{ "list", "status", "--unfinished" }));
+    try std.testing.expect(!statusAsksUnfinished(&.{}));
+    try std.testing.expect(std.mem.indexOf(u8, status_help, "--unfinished") == null);
+    try std.testing.expect(std.mem.indexOf(u8, status_help_default, "--unfinished") == null);
+    try std.testing.expect(std.mem.indexOf(u8, status_help_unfinished, "--unfinished") != null);
+}
+
+test "status --unfinished lists the runs that need an operator and their next command" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-status-unfinished-cli");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try mkdirList(".zig-cache");
+    try mkdirList(root);
+    const software = try std.fs.path.join(a, &.{ root, "software" });
+    const live = try std.fs.path.join(a, &.{ software, "1" });
+    const hidden = try std.fs.path.join(a, &.{ software, ".1.r3" });
+    try mkdirList(software);
+    try mkdirList(live);
+    try mkdirList(hidden);
+    const stamp = try std.fs.path.join(a, &.{ hidden, ".eb-staged-rebuild-complete" });
+    const fd = try sys.openat(fsx.cwd, stamp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "{\"run_id\":\"r3\"}\n");
+    sys.close(fd);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    try writeListJournal(a, state, "r1", "{\"schema\":2,\"run_id\":\"r1\",\"state\":\"failed\",\"backend\":\"bwrap\"}\n");
+    try writeListJournal(a, state, "r2", "{\"schema\":2,\"run_id\":\"r2\",\"state\":\"complete\",\"backend\":\"bwrap\"}\n");
+    const stamped = try std.fmt.allocPrint(a, "{{\"schema\":2,\"run_id\":\"r3\",\"state\":\"complete\",\"backend\":\"bwrap\",\"modules_plan\":[{{\"rel\":\"demo/1\",\"status\":\"published\",\"live_software\":\"{s}\",\"retired\":\"{s}\"}}]}}\n", .{ live, hidden });
+    try writeListJournal(a, state, "r3", stamped);
+    try writeListJournal(a, state, "r4", "{\"schema\":2,\"run_id\":\"r4\",\"state\":\"rolling_back\",\"rollback_to\":\"r2\",\"backend\":\"bwrap\"}\n");
+
+    var empty_env: [1:null]?[*:0]const u8 = .{null};
+    const env: probe.Env = .{ .envp = &empty_env };
+    const plain = try captureList(a, &.{ "status", "--state-root", state }, env);
+    try std.testing.expectEqual(@as(u8, 0), plain.code);
+    try std.testing.expect(std.mem.indexOf(u8, plain.out, "r2  complete") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.out, "next:") == null);
+
+    var root_word: std.ArrayList(u8) = .empty;
+    unfinished.appendWord(a, &root_word, state);
+    const got = try captureList(a, &.{ "status", "--state-root", state, "--unfinished" }, env);
+    try std.testing.expectEqual(@as(u8, 0), got.code);
+    const w = root_word.items;
+    const want = try std.fmt.allocPrint(a, "r1  failed  backend=bwrap  modules=0/0\n" ++
+        "  next: eb-staged-rebuild resume --state-root {s} r1\n" ++
+        "r3  complete  backend=bwrap  modules=1/1\n" ++
+        "  published  demo/1  live={s} retired={s}\n" ++
+        "  next: eb-staged-rebuild rollback --state-root {s} r3\n" ++
+        "r4  rolling_back  backend=bwrap  modules=0/0\n" ++
+        "  next: eb-staged-rebuild rollback --state-root {s} --to r2\n", .{ w, live, hidden, w, w });
+    try std.testing.expectEqualStrings(want, got.out);
+
+    const doc = try captureList(a, &.{ "status", "--state-root", state, "--unfinished", "--json" }, env);
+    try std.testing.expectEqual(@as(u8, 0), doc.code);
+    const parsed = try json.toPy(a, try json.parse(a, doc.out));
+    const runs = pyfmt.get(parsed, "runs").?.list;
+    try std.testing.expectEqual(@as(usize, 3), runs.len);
+    try std.testing.expectEqualStrings("r1", pyfmt.get(runs[0], "run_id").?.str);
+    try std.testing.expectEqualStrings("r4", pyfmt.get(runs[2], "run_id").?.str);
+    const first = try std.fmt.allocPrint(a, "eb-staged-rebuild resume --state-root {s} r1", .{root_word.items});
+    try std.testing.expectEqualStrings(first, pyfmt.get(runs[0], "next").?.str);
+
+    const done = try captureList(a, &.{ "status", "--state-root", state, "--unfinished", "r2" }, env);
+    try std.testing.expectEqual(@as(u8, 0), done.code);
+    try std.testing.expectEqualStrings("no unfinished runs\n", done.out);
+
+    const one = try captureList(a, &.{ "status", "--state-root", state, "--unfinished", "r1" }, env);
+    try std.testing.expectEqual(@as(u8, 0), one.code);
+    const want_one = try std.fmt.allocPrint(a, "r1  failed  backend=bwrap  modules=0/0\n  next: {s}\n", .{first});
+    try std.testing.expectEqualStrings(want_one, one.out);
+
+    const lock = try std.fs.path.join(a, &.{ state, ".lock" });
+    try std.testing.expectEqualStrings("missing", lstatKind(lock));
+
+    const stops = try std.fs.path.join(a, &.{ root, "stops" });
+    try writeListJournal(a, stops, "s1", "{\"schema\":2,\"run_id\":\"s1\",\"state\":\"rolling_back\",\"rollback_to\":\"r2\",\"backend\":\"bwrap\",\"landed_stopped\":true}\n");
+    try writeListJournal(a, stops, "s2", "{\"schema\":2,\"run_id\":\"s2\",\"state\":\"rolling_back\",\"rollback_to\":\"r2\",\"backend\":\"bwrap\"}\n");
+    const held = try captureList(a, &.{ "status", "--state-root", stops, "--unfinished", "s2" }, env);
+    try std.testing.expectEqual(@as(u8, 0), held.code);
+    try std.testing.expectEqualStrings("s2  rolling_back  backend=bwrap  modules=0/0\n  next: intervention: the run stops for intervention and keeps the landed names\n", held.out);
+
+    const over = try std.fs.path.join(a, &.{ root, "over" });
+    try writeListJournal(a, over, "g", "{\"schema\":2,\"run_id\":\"g\",\"state\":\"complete\",\"completed_at\":1,\"backend\":\"bwrap\",\"modules_plan\":[{\"live_software\":\"/sw/a\",\"rel\":\"a\",\"retired\":\"/old/g\",\"status\":\"published\"}]}\n");
+    try writeListJournal(a, over, "c", "{\"schema\":2,\"run_id\":\"c\",\"state\":\"complete\",\"completed_at\":2,\"backend\":\"bwrap\",\"landed_stopped\":true,\"modules_plan\":[{\"live_software\":\"/sw/a\",\"rel\":\"a\",\"retired\":\"/old/c\",\"status\":\"published\"}]}\n");
+    try writeListJournal(a, over, "r", "{\"schema\":2,\"run_id\":\"r\",\"state\":\"rolling_back\",\"rollback_to\":\"g\",\"backend\":\"bwrap\"}\n");
+    const over_got = try captureList(a, &.{ "status", "--state-root", over, "--unfinished", "r" }, env);
+    try std.testing.expectEqual(@as(u8, 0), over_got.code);
+    try std.testing.expectEqualStrings("r  rolling_back  backend=bwrap  modules=0/0\n  next: intervention: the run stops for intervention and keeps the landed names\n", over_got.out);
+    const over_json = try captureList(a, &.{ "status", "--state-root", over, "--unfinished", "--json" }, env);
+    try std.testing.expectEqual(@as(u8, 0), over_json.code);
+    const over_doc = try json.toPy(a, try json.parse(a, over_json.out));
+    for (pyfmt.get(over_doc, "runs").?.list) |run| {
+        const next = pyfmt.get(run, "next").?.str;
+        try std.testing.expect(std.mem.startsWith(u8, next, "intervention: ") or std.mem.startsWith(u8, next, "eb-staged-rebuild "));
+        if (admin.eqlStr(pyfmt.get(run, "run_id"), "r") or admin.eqlStr(pyfmt.get(run, "run_id"), "c"))
+            try std.testing.expectEqualStrings("intervention: the run stops for intervention and keeps the landed names", next);
+    }
+}
+
+fn waitStatusChild(pid: linux.pid_t) !u8 {
+    var st: i32 = 0;
+    while (true) {
+        const wr = linux.waitpid(pid, &st, 0);
+        if (linux.errno(wr) == .INTR) continue;
+        if (linux.errno(wr) != .SUCCESS) return error.Wait;
+        const bits: u32 = @bitCast(st);
+        if (!linux.W.IFEXITED(bits)) return error.Wait;
+        return linux.W.EXITSTATUS(bits);
+    }
+}
+
+/// stdout, stderr and the exit status of one invocation.
+/// runCli exits the process on a usage error and on a refusal, so the
+/// invocation runs in a child.
+/// The output files sit in dir, which belongs to one test process.
+fn captureStatus(a: Allocator, dir: []const u8, args: []const []const u8, env: probe.Env) !struct { code: u8, out: []u8, err: []u8 } {
+    const out_path = try std.fs.path.join(a, &.{ dir, "stdout" });
+    const err_path = try std.fs.path.join(a, &.{ dir, "stderr" });
+    const out_fd = try sys.openat(fsx.cwd, out_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(out_fd);
+    const err_fd = try sys.openat(fsx.cwd, err_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(err_fd);
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return error.Fork;
+    if (pid_rc == 0) {
+        if (linux.errno(linux.dup2(out_fd, 1)) != .SUCCESS) linux.exit_group(97);
+        if (linux.errno(linux.dup2(err_fd, 2)) != .SUCCESS) linux.exit_group(97);
+        linux.exit_group(runCli(a, args, env));
+    }
+    const code = try waitStatusChild(@intCast(pid_rc));
+    if (linux.lseek(out_fd, 0, linux.SEEK.SET) != 0) return error.Unreadable;
+    if (linux.lseek(err_fd, 0, linux.SEEK.SET) != 0) return error.Unreadable;
+    return .{
+        .code = code,
+        .out = try fsx.readAll(a, out_fd, 1 << 16),
+        .err = try fsx.readAll(a, err_fd, 1 << 16),
+    };
+}
+
+fn statusUsageError(a: Allocator, usage: []const u8, message: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}eb-staged-rebuild status: error: {s}\n", .{ usage, message });
+}
+
+test "status --unfinished parses its options, lists retire and forward records, and refuses a malformed journal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try @import("scratch_test.zig").alloc(a, "esr-status-unfinished-parse");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try mkdirList(root);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    try writeListJournal(a, state, "r1", "{\"schema\":2,\"run_id\":\"r1\",\"state\":\"failed\",\"backend\":\"bwrap\"}\n");
+    try writeListJournal(a, state, "r2", "{\"schema\":2,\"run_id\":\"r2\",\"state\":\"complete\",\"backend\":\"bwrap\"}\n");
+    try writeListJournal(a, state, "r5", "{\"schema\":2,\"run_id\":\"r5\",\"state\":7,\"backend\":\"bwrap\"}\n");
+
+    var empty_env: [1:null]?[*:0]const u8 = .{null};
+    const env: probe.Env = .{ .envp = &empty_env };
+    const t = std.testing;
+
+    const before = try stateRootDigest(a, state);
+    const plain = try captureStatus(a, root, &.{ "status", "--state-root", state }, env);
+    try t.expectEqual(@as(u8, 0), plain.code);
+    try t.expectEqualStrings("", plain.err);
+    try t.expect(std.mem.indexOf(u8, plain.out, "r5  7") != null);
+
+    var root_word: std.ArrayList(u8) = .empty;
+    unfinished.appendWord(a, &root_word, state);
+    const want = try std.fmt.allocPrint(a, "r1  failed  backend=bwrap  modules=0/0\n  next: eb-staged-rebuild resume --state-root {s} r1\n", .{root_word.items});
+    const state_equals = try std.fmt.allocPrint(a, "--state-root={s}", .{state});
+    const same = [_][]const []const u8{
+        &.{ "status", "--state-root", state, "--unfinished" },
+        &.{ "status", "--state-root", state, "--unfinished", "--unfinished" },
+        &.{ "status", "--unfinished", "--state-root", state },
+        &.{ "status", state_equals, "--unfinished" },
+        &.{ "status", "--state-root", state, "--unfinished", "--unfinished", "r1" },
+    };
+    for (same) |args| {
+        const got = try captureStatus(a, root, args, env);
+        try t.expectEqual(@as(u8, 0), got.code);
+        try t.expectEqualStrings("", got.err);
+        try t.expectEqualStrings(want, got.out);
+    }
+
+    const json_a = try captureStatus(a, root, &.{ "status", "--state-root", state, "--unfinished", "--json" }, env);
+    const json_b = try captureStatus(a, root, &.{ "status", "--state-root", state, "--json", "--unfinished" }, env);
+    try t.expectEqual(@as(u8, 0), json_a.code);
+    try t.expectEqualStrings("", json_a.err);
+    try t.expectEqualStrings(json_a.out, json_b.out);
+    const parsed = try json.toPy(a, try json.parse(a, json_a.out));
+    const runs = pyfmt.get(parsed, "runs").?.list;
+    try t.expectEqual(@as(usize, 1), runs.len);
+    try t.expectEqualStrings("r1", pyfmt.get(runs[0], "run_id").?.str);
+    try t.expect(pyfmt.get(runs[0], "next") != null);
+
+    const finished_json = try captureStatus(a, root, &.{ "status", "--state-root", state, "--unfinished", "--json", "r2" }, env);
+    try t.expectEqual(@as(u8, 0), finished_json.code);
+    try t.expectEqualStrings("{\n  \"runs\": []\n}\n", finished_json.out);
+
+    const missing = try captureStatus(a, root, &.{ "status", "--state-root", state, "missing" }, env);
+    const missing_u = try captureStatus(a, root, &.{ "status", "--state-root", state, "--unfinished", "missing" }, env);
+    try t.expectEqual(@as(u8, 2), missing.code);
+    try t.expect(std.mem.indexOf(u8, missing.err, "no journal for missing") != null);
+    try t.expectEqual(missing.code, missing_u.code);
+    try t.expectEqualStrings("", missing_u.out);
+    try t.expectEqualStrings(missing.err, missing_u.err);
+
+    const after_dd = try captureStatus(a, root, &.{ "status", "--state-root", state, "--", "--unfinished" }, env);
+    try t.expectEqual(@as(u8, 2), after_dd.code);
+    try t.expect(std.mem.indexOf(u8, after_dd.err, "no journal for --unfinished") != null);
+
+    for ([_][]const u8{ "--u", "--unfinishe" }) |short| {
+        const got = try captureStatus(a, root, &.{ "status", "--state-root", state, short }, env);
+        try t.expectEqual(@as(u8, 2), got.code);
+        try t.expectEqualStrings("", got.out);
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s}{s}: error: unrecognized arguments: {s}\n", .{ top_usage, prog, short }), got.err);
+    }
+    const required = "the following arguments are required: --state-root";
+    const short_bare = try captureStatus(a, root, &.{ "status", "--u" }, env);
+    try t.expectEqual(@as(u8, 2), short_bare.code);
+    try t.expectEqualStrings(try statusUsageError(a, status_usage, required), short_bare.err);
+    const need_root_u = try captureStatus(a, root, &.{ "status", "--unfinished" }, env);
+    try t.expectEqual(@as(u8, 2), need_root_u.code);
+    try t.expectEqualStrings(try statusUsageError(a, status_usage_unfinished, required), need_root_u.err);
+
+    const explicit = try captureStatus(a, root, &.{ "status", "--unfinished=1" }, env);
+    try t.expectEqual(@as(u8, 2), explicit.code);
+    try t.expectEqualStrings("", explicit.out);
+    try t.expectEqualStrings(try statusUsageError(a, status_usage_unfinished, "argument --unfinished: ignored explicit argument '1'"), explicit.err);
+    const explicit_empty = try captureStatus(a, root, &.{ "status", "--unfinished=" }, env);
+    try t.expectEqual(@as(u8, 2), explicit_empty.code);
+    try t.expectEqualStrings(try statusUsageError(a, status_usage_unfinished, "argument --unfinished: ignored explicit argument ''"), explicit_empty.err);
+
+    const help = try captureStatus(a, root, &.{ "status", "--help" }, env);
+    try t.expectEqual(@as(u8, 0), help.code);
+    try t.expectEqualStrings(status_help, help.out);
+    const help_u = try captureStatus(a, root, &.{ "status", "--unfinished", "--help" }, env);
+    try t.expectEqual(@as(u8, 0), help_u.code);
+    try t.expectEqualStrings(status_help_unfinished, help_u.out);
+
+    const root_env = try std.fmt.allocPrintSentinel(a, "EB_STAGED_REBUILD_STATE_ROOT={s}", .{state}, 0);
+    var envp: [2:null]?[*:0]const u8 = .{ root_env.ptr, null };
+    const with_root: probe.Env = .{ .envp = &envp };
+    const from_env_u = try captureStatus(a, root, &.{ "status", "--unfinished" }, with_root);
+    try t.expectEqual(@as(u8, 0), from_env_u.code);
+    try t.expectEqualStrings(want, from_env_u.out);
+    const help_env_u = try captureStatus(a, root, &.{ "status", "--help", "--unfinished" }, with_root);
+    try t.expectEqualStrings(StateRoot.of(with_root, status_usage_unfinished, status_help_unfinished).help, help_env_u.out);
+
+    const after = try stateRootDigest(a, state);
+    try t.expectEqualSlices(u8, &before, &after);
+
+    const kinds = try std.fs.path.join(a, &.{ root, "kinds" });
+    try writeListJournal(a, kinds, "j1", "{\"schema\":2,\"run_id\":\"j1\",\"kind\":\"retire\",\"state\":\"retiring\",\"module_path\":\"/m/demo.lua\",\"software_dir\":\"/sw/demo\",\"ledger_config\":\"/ledger.json\",\"ledger_policy\":{}}\n");
+    try writeListJournal(a, kinds, "j2", "{\"schema\":2,\"run_id\":\"j2\",\"kind\":\"retire\",\"state\":\"retired\",\"module_path\":\"/m/demo.lua\",\"software_dir\":\"/sw/demo\"}\n");
+    try writeListJournal(a, kinds, "j3", "{\"schema\":2,\"run_id\":\"j3\",\"kind\":\"forward\",\"state\":\"publishing\",\"software\":\"/sw\",\"modules\":\"/mods\",\"module\":\"demo/1\",\"new_target\":\"/base/demo/1\",\"module_file\":\"/mods/demo/1.lua\",\"reason\":\"moved on\",\"modules_plan\":[{\"rel\":\"demo/1\",\"status\":\"published\",\"live_software\":\"/sw/demo/1\",\"retired\":\"/sw/demo/.1.j3\"}]}\n");
+    var kinds_word: std.ArrayList(u8) = .empty;
+    unfinished.appendWord(a, &kinds_word, kinds);
+    const k = kinds_word.items;
+    const want_kinds = try std.fmt.allocPrint(a, "j1  retiring  retire  /m/demo.lua\n" ++
+        "  software directory /sw/demo\n" ++
+        "  next: eb-staged-rebuild retire --state-root {s} --module-file /m/demo.lua\n" ++
+        "j3  publishing  forward  demo/1\n" ++
+        "  live /sw/demo/1 -> /base/demo/1; before: missing\n" ++
+        "  reason: moved on\n" ++
+        "  next: eb-staged-rebuild forward --state-root {s} --software /sw --modules /mods --module demo/1 --to /base/demo/1 --module-file /mods/demo/1.lua --reason 'moved on'\n", .{ k, k });
+    const listed = try captureStatus(a, root, &.{ "status", "--state-root", kinds, "--unfinished" }, env);
+    try t.expectEqual(@as(u8, 0), listed.code);
+    try t.expectEqualStrings("", listed.err);
+    try t.expectEqualStrings(want_kinds, listed.out);
+
+    const malformed = [_][2][]const u8{
+        .{ "{", "not valid JSON" },
+        .{ "[1]\n", "not a JSON object" },
+        .{ "{\"schema\":9,\"run_id\":\"r1\"}\n", "journal schema 9 is not 2 or 4" },
+        .{ "{\"schema\":2,\"run_id\":\"r1\",\"state\":\"failed\",\"modules_plan\":\"nope\"}\n", "journal modules_plan is not a list" },
+    };
+    for (malformed, 0..) |case, i| {
+        const bad = try std.fmt.allocPrint(a, "{s}/bad{d}", .{ root, i });
+        try writeListJournal(a, bad, "r1", case[0]);
+        const bad_plain = try captureStatus(a, root, &.{ "status", "--state-root", bad }, env);
+        const bad_u = try captureStatus(a, root, &.{ "status", "--state-root", bad, "--unfinished" }, env);
+        try t.expectEqual(@as(u8, 2), bad_plain.code);
+        try t.expect(std.mem.indexOf(u8, bad_plain.err, case[1]) != null);
+        try t.expectEqual(bad_plain.code, bad_u.code);
+        try t.expectEqualStrings("", bad_u.out);
+        try t.expectEqualStrings(bad_plain.err, bad_u.err);
+    }
 }

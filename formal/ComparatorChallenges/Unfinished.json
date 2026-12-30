@@ -1,0 +1,24 @@
+{
+  "challenge_module": "ComparatorChallenges.Unfinished",
+  "solution_module": "Unfinished",
+  "theorem_names": [
+    "every_state_is_classified",
+    "resume_states_name_resume",
+    "interrupted_rollback_names_rollback",
+    "selected_is_ordered_subset",
+    "selected_holds_every_unfinished",
+    "plain_status_without_unfinished",
+    "only_full_unfinished_option",
+    "landed_stop_names_intervention",
+    "held_resume_names_intervention",
+    "shared_landed_stop_names_intervention",
+    "complete_landed_stop_names_intervention"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

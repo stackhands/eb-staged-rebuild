@@ -1,0 +1,21 @@
+{
+  "challenge_module": "ComparatorChallenges.Unpublished",
+  "solution_module": "Unpublished",
+  "theorem_names": [
+    "every_listed_generation_is_unpublished",
+    "every_listed_generation_is_unpublished_any",
+    "a_relative_state_root_lists_an_absolute_path",
+    "an_atime_change_leaves_the_state_record",
+    "a_ctime_change_moves_the_state_record",
+    "a_state_root_prefix_takes_the_next_token",
+    "an_option_prefix_shows_the_new_options",
+    "unpublished_journals_come_from_the_absolute_state_root"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

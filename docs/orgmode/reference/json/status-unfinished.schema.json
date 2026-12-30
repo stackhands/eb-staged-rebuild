@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stackhands.github.io/eb-staged-rebuild/reference/json/status-unfinished.schema.json",
+  "title": "eb-staged-rebuild status --unfinished --json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runs"],
+  "properties": {
+    "runs": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/rebuild_run" },
+          { "$ref": "#/$defs/retire_run" },
+          { "$ref": "#/$defs/forward_run" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "module_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["live_software", "rel", "retired", "status"],
+      "properties": {
+        "live_software": { "type": ["string", "null"] },
+        "rel": { "type": ["string", "null"] },
+        "retired": { "type": ["string", "null"] },
+        "status": { "type": ["string", "null"] }
+      }
+    },
+    "rebuild_run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "kind",
+        "message",
+        "modules",
+        "modules_published",
+        "modules_total",
+        "next",
+        "run_id",
+        "state"
+      ],
+      "properties": {
+        "backend": { "type": ["string", "null"] },
+        "kind": { "type": "string" },
+        "message": { "type": ["string", "null"] },
+        "modules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/module_row" }
+        },
+        "modules_published": { "type": "integer", "minimum": 0 },
+        "modules_total": { "type": "integer", "minimum": 0 },
+        "next": {
+          "type": "string",
+          "anyOf": [
+            { "pattern": "^eb-staged-rebuild (resume|rollback|retire|forward) " },
+            {
+              "enum": [
+                "intervention: the run stops for intervention and keeps the landed names",
+                "intervention: staged directory needs intervention",
+                "intervention: the journal records stage_scan_error, so resume refuses this run"
+              ]
+            }
+          ]
+        },
+        "run_id": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
+      }
+    },
+    "forward_run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "live_software",
+        "message",
+        "module",
+        "new_target",
+        "next",
+        "old_kind",
+        "old_target",
+        "reason",
+        "retired",
+        "run_id",
+        "state"
+      ],
+      "properties": {
+        "kind": { "const": "forward" },
+        "live_software": { "type": ["string", "null"] },
+        "message": { "type": ["string", "null"] },
+        "module": { "type": ["string", "null"] },
+        "new_target": { "type": ["string", "null"] },
+        "next": { "type": "string", "pattern": "^eb-staged-rebuild (resume|rollback|retire|forward) " },
+        "old_kind": { "enum": ["missing", "directory", "link", null] },
+        "old_target": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] },
+        "retired": { "type": ["string", "null"] },
+        "run_id": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
+      }
+    },
+    "retire_run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "module_path", "next", "run_id", "software_dir", "state"],
+      "properties": {
+        "kind": { "const": "retire" },
+        "module_path": { "type": ["string", "null"] },
+        "next": { "type": "string", "pattern": "^eb-staged-rebuild (resume|rollback|retire|forward) " },
+        "run_id": { "type": ["string", "null"] },
+        "software_dir": { "type": ["string", "null"] },
+        "state": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

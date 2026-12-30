@@ -2,14 +2,7 @@
   Data invariants for readHashed in zig/run.zig.
 -/
 
-def moduleByteLimit : Nat := 1073741824
-
-structure Hasher (σ : Type) where
-  update : σ → List Nat → σ
-
-def hashChunks (h : Hasher σ) (s : σ) : List (List Nat) → σ
-  | [] => s
-  | c :: cs => hashChunks h (h.update s c) cs
+import ComparatorChallenges.ReadHashedModel
 
 theorem chunked_hash_equals_concatenation (h : Hasher σ)
     (hnil : ∀ s, h.update s [] = s)
@@ -23,9 +16,6 @@ theorem chunked_hash_equals_concatenation (h : Hasher σ)
     simp only [hashChunks, List.flatten_cons]
     rw [ih, hassoc]
 
-def accept (total n limit : Nat) : Bool :=
-  decide (total + n ≤ limit)
-
 theorem length_above_cap_is_refused (total n : Nat) (h : moduleByteLimit < total + n) :
     accept total n moduleByteLimit = false := by
   simp [accept]
@@ -34,13 +24,6 @@ theorem length_above_cap_is_refused (total n : Nat) (h : moduleByteLimit < total
 theorem length_within_cap_is_accepted (total n : Nat) (h : total + n ≤ moduleByteLimit) :
     accept total n moduleByteLimit = true := by
   simp [accept, h]
-
-def retain (keep : Bool) (kept chunk : List Nat) : List Nat :=
-  if keep then kept ++ chunk else kept
-
-def retainAll (keep : Bool) (kept : List Nat) : List (List Nat) → List Nat
-  | [] => kept
-  | c :: cs => retainAll keep (retain keep kept c) cs
 
 theorem kept_bytes_equal_hashed_bytes (kept : List Nat) (cs : List (List Nat)) :
     retainAll true kept cs = kept ++ cs.flatten := by

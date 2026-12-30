@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-partial", "formal/ReferenceScan-partial-broken.cfg", "formal/ReferenceScan.tla", "OnePastIsPartial");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-short", "formal/ReferenceScan-short-broken.cfg", "formal/ReferenceScan.tla", "ShorterIsWhole");
 
-    try expectOk(gpa, io, &.{ "lean", "ModuleFile.lean" }, formal, "ModuleFile.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "ModuleFile.lean" }, formal, "ModuleFile.lean");
     try expectFail(gpa, io, &.{ "lean", "ModuleFile-exact-broken.lean" }, formal, "accept 0 moduleByteLimit moduleByteLimit = true");
     try expectFail(gpa, io, &.{ "lean", "ModuleFile-past-broken.lean" }, formal, "accept moduleByteLimit 1 moduleByteLimit = false");
     try expectFail(gpa, io, &.{ "lean", "ModuleFile-land-broken.lean" }, formal, "accept (moduleByteLimit - moduleChunk) moduleChunk moduleByteLimit = true");
@@ -208,7 +208,7 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-restore", "formal/ClosedParent-restore-broken.cfg", "formal/ClosedParent.tla", "RestoreRefusalMatches");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-type", "formal/ClosedParent-type-broken.cfg", "formal/ClosedParent.tla", "TypeOK");
 
-    try expectOk(gpa, io, &.{ "lean", "Unpublished.lean" }, formal, "Unpublished.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "Unpublished.lean" }, formal, "Unpublished.lean");
     try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-listed.lean" }, formal, "((listed sample).all fun g => unpublished g.state) = true");
     try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-path.lean" }, formal, "unpublishedPath workCwd");
     try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-ctime.lean" }, formal, "stateRecord");

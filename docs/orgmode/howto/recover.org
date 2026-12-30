@@ -69,6 +69,11 @@ The run's journal in the state root records how far it got, and =resume= goes on
    #+end_example
 
    Without a name, =status= lists every run of the state root.
+   =status --unfinished= lists only the runs that still need an operator, each with its next step.
+   =next: intervention:= and a reason follow a run whose journal records a stop such as =landed_stopped=.
+   A =rolling_back= journal also gets that line when a later =complete= journal on one of the target's install paths records =landed_stopped=, because =rollback --to= stops on that journal.
+   The next step follows from the journal's kind, state and recorded stops.
+   The named command still runs its own checks and may refuse.
    A run that stopped part way shows the state it stopped in: =created= or =building= while the build ran, =built= or =publishing= once it had finished.
 2. Correct what made the build fail.
    Here, put the source back:

@@ -703,3 +703,30 @@ Each property has one `formal/ListSize-broken-*.cfg` that violates it.
 `formal/ListWalk.tla` opens and closes three tree walks and checks `TypeOK` and `FinishedWalksLeaveNoLedger`.
 `FinishedWalksLeaveNoLedger` says a closed walk holds no ledger.
 Each of those two invariants has one `formal/ListWalk-broken-*.cfg` that violates it.
+
+`formal/Unfinished.lean` covers `next`, `select`, `selectAmong` and `targetLanded` in `zig/unfinished.zig`.
+It also covers `cmdStatus` and `unfinishedOption` in `zig/main.zig`.
+`every_state_is_classified` says which kind and state pairs of a journal still need an operator.
+It compares `uNext` with `uNeeds` in `formal/ComparatorChallenges/UnfinishedModel.lean`.
+`EveryStateIsClassified` likewise compares `NextOf` with `Needs`.
+`resume_states_name_resume` says a journal names `resume` exactly when it is a rebuild journal in a state that `resumeLocked` in `zig/run.zig` rebuilds or publishes, and it records no stop.
+`interrupted_rollback_names_rollback` says an interrupted rollback names `rollback`, and `rollback --to` when the journal records a target.
+`selected_is_ordered_subset` says the listed journals are a subsequence of the full list.
+`selected_holds_every_unfinished` says every unfinished journal of the full list is listed, and no other.
+`plain_status_without_unfinished` says `status` without `--unfinished` lists every journal.
+`only_full_unfinished_option` says only the full name `--unfinished` selects the option.
+`landed_stop_names_intervention` says a rebuild journal with `landed_stopped` names intervention in every state.
+`held_resume_names_intervention` says a rebuild journal names intervention when `seal_stopped` or `stage_scan_error` blocks `resume` in its state.
+`shared_landed_stop_names_intervention` says a landed stop on one `rolling_back` journal also stops the others that roll back to the same target.
+`complete_landed_stop_names_intervention` says a `rolling_back` journal names intervention when a complete journal that `runsOver` picks records `landed_stopped`.
+`uHeld` models `seal_stopped` in `built` and `publishing` and `stage_scan_error` in `created`, `building` and `failed`.
+In `uAmong`, every journal with a target rolls back to the same one.
+`uCovers` uses `canRepeat` on a complete rebuild journal as the `runsOver` pick.
+`uNext` uses `canRepeat` for retire and forward journals, and a complete rebuild journal keeps that flag for this pick.
+`formal/ComparatorChallenges/Unfinished.lean` states and proves the same eleven theorems for Comparator.
+`formal/Unfinished.tla` walks every pair of journals drawn from each kind and state, with the recorded stops, and checks `TypeOK` and the same eleven properties.
+`repeat` on a complete rebuild journal whose stop is `landed` is that `runsOver` pick.
+Each property has one `formal/Unfinished-broken-*.cfg` that violates it.
+
+`formal/Unpublished.lean`, `formal/ModuleFile.lean` and `formal/ReadHashed.lean` now import their definitions from `formal/ComparatorChallenges/`.
+`formal/ComparatorChallenges/Unpublished.lean`, `formal/ComparatorChallenges/ModuleFile.lean` and `formal/ComparatorChallenges/ReadHashed.lean` state and prove their 19 theorems for Comparator.

@@ -8,6 +8,7 @@ Use this to run the fuzz tests of eb-staged-rebuild.
 The tests feed arbitrary bytes to the module file parser and the value formatter.
 They also feed the ELF readers, the journal loaders and the ledger configuration loader.
 The path walkers and the /proc readers have targets of their own.
+The selection of =status --unfinished= has a target in =zig/fuzz_unfinished_test.zig=, and its seeds are byte literals in that file.
 Every test that opens a path keeps that open inside its scratch tree.
 
 ** Steps

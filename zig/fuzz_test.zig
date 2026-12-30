@@ -4,4 +4,5 @@
 test {
     _ = @import("fuzz_parsers_test.zig");
     _ = @import("fuzz_files_test.zig");
+    _ = @import("fuzz_unfinished_test.zig");
 }
