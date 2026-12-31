@@ -86,6 +86,9 @@ The first Lean run needs the network to install that toolchain.
 `zig build comparator` checks the Lean 4 theorems against `formal/ComparatorChallenges/`.
 `zig build fuzz` runs the fuzz tests in safe optimization.
 `-Dfuzz-limit` sets the fuzz bound from 1 to 1000000 and defaults to 1000.
+`zig build fuzz-corpus-check` fails when `zig/fuzz_corpus/` contains a binary file, a `.bin` or `.gz` name in any letter case, a directory or a symlink.
+It also fails on a file larger than 64 KiB, on an empty directory, and when the path `zig/fuzz_corpus` is absent, a file or a symlink.
+Each test run under `zig build test`, `zig build fuzz-tests`, `zig build fuzz-size` and `zig build fuzz` waits for that check to pass.
 
 ```bash
 zig build formal -Dtla2tools=/path/to/tla2tools.jar

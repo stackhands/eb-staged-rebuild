@@ -277,3 +277,51 @@ test "the scratch gate refuses a NUL byte, an absolute path, a climb and a link"
     try testing.expect(!scratch.staysInside(s.fd, "out"));
     try testing.expect(!scratch.staysInside(s.fd, "self/b"));
 }
+
+test "the ELF, journal, configuration and path seeds reach their readers" {
+    try corpus.replay(&elf_seeds, &.{max_input}, fuzzElf);
+    try corpus.replay(&doc_seeds, &.{max_input}, fuzzConfig);
+    try corpus.replay(&path_seeds, &.{512}, fuzzPaths);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [max_input]u8 = undefined;
+    const s = try Scratch.init(a, "seeds");
+    defer s.deinit();
+    const path = try fixed(s, a, "input");
+
+    const names = [_]?[]const u8{ "libdemo.so.1", null, null, null, null };
+    for (elf_seeds, names) |framed, want| {
+        try s.write("input", try corpus.payload(framed, &buf));
+        const opened = try fsx.openRegularNoAtime(fsx.cwd, path, false);
+        defer sys.close(opened.fd);
+        const got = soname.sonameOf(a, opened.fd);
+        if (want) |name| {
+            try testing.expectEqualStrings(name, got orelse return error.TestUnexpectedResult);
+        } else {
+            try testing.expect(got == null);
+        }
+    }
+
+    const journal = try fixed(s, a, "runs/r1/journal.json");
+    const loads = [_]u8{ 0, 0, 2, 2, 2, 2, 2, 2 };
+    for (doc_seeds, loads, 0..) |framed, want, i| {
+        const raw = try corpus.payload(framed, &buf);
+        try s.write("runs/r1/journal.json", raw);
+        try testing.expectEqual(want, try loadInChild(.journal, a, s, journal));
+        try s.write("input", raw);
+        var why: []const u8 = "";
+        if (i == 3) {
+            const config = try publish.loadConfig(a, path, &why);
+            try testing.expectEqualStrings("/usr/bin/eb-stack", pyfmt.get(config, "eb_stack").?.str);
+        } else {
+            try testing.expectError(error.Refused, publish.loadConfig(a, path, &why));
+        }
+    }
+
+    const inside = [_]bool{ true, true, true, false, false, false, false, false, false, true };
+    for (path_seeds, inside) |framed, want| {
+        try testing.expectEqual(want, scratch.staysInside(s.fd, try corpus.payload(framed, buf[0..512])));
+    }
+}

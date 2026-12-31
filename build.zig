@@ -102,6 +102,19 @@ fn fuzzModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
 }
 
+/// Make every run that `step` starts, directly or through another named
+/// step, wait for `gate`.
+fn gateRuns(step: *std.Build.Step, gate: *std.Build.Step) void {
+    for (step.dependencies.items) |dep| {
+        if (dep == gate) continue;
+        switch (dep.tag) {
+            .top_level => gateRuns(dep, gate),
+            .run => dep.dependOn(gate),
+            else => {},
+        }
+    }
+}
+
 /// The static binary, stripped unless built for debugging, with the
 /// commit -Dcommit names, or with -Dtest-ops the test artifact; and the
 /// steps docs, test and formal.
@@ -449,6 +462,29 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-type.cfg", ".zig-cache/tlc-recover-stop-type", "formal/RecoverStop.tla", 12, "Invariant TypeOK is violated.");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ClosedParentModel.lean");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ClosedParent.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/FuzzSeedsModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "FuzzSeeds.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/FuzzSeeds.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-bytes.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-order.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-fit.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-name.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-content.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-other.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-plain.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-first.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-gate.lean", "Tactic `decide` proved");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.cfg", ".zig-cache/tlc-fuzz-seeds", "formal/FuzzSeeds.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-bytes.cfg", ".zig-cache/tlc-fuzz-seeds-bytes", "formal/FuzzSeeds.tla", 12, "Invariant SeedsKept is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-order.cfg", ".zig-cache/tlc-fuzz-seeds-order", "formal/FuzzSeeds.tla", 12, "Invariant OrderKept is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-fit.cfg", ".zig-cache/tlc-fuzz-seeds-fit", "formal/FuzzSeeds.tla", 12, "Invariant SlicesFit is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-name.cfg", ".zig-cache/tlc-fuzz-seeds-name", "formal/FuzzSeeds.tla", 12, "Invariant BinaryNameRefused is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-content.cfg", ".zig-cache/tlc-fuzz-seeds-content", "formal/FuzzSeeds.tla", 12, "Invariant BinaryContentRefused is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-other.cfg", ".zig-cache/tlc-fuzz-seeds-other", "formal/FuzzSeeds.tla", 12, "Invariant OtherEntryRefused is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-plain.cfg", ".zig-cache/tlc-fuzz-seeds-plain", "formal/FuzzSeeds.tla", 12, "Invariant PlainCorpusAccepted is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-first.cfg", ".zig-cache/tlc-fuzz-seeds-first", "formal/FuzzSeeds.tla", 12, "Invariant StopsAtFirstRefusal is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-gate.cfg", ".zig-cache/tlc-fuzz-seeds-gate", "formal/FuzzSeeds.tla", 12, "Invariant EveryRunGated is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-type.cfg", ".zig-cache/tlc-fuzz-seeds-type", "formal/FuzzSeeds.tla", 12, "Invariant TypeOK is violated.");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-gate.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-link.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-safe.lean", "Tactic `decide` proved");
@@ -506,6 +542,18 @@ pub fn build(b: *std.Build) void {
     comparator.dependOn(&comparator_run.step);
     formal.dependOn(comparator);
 
+    const corpus_mod = b.createModule(.{
+        .root_source_file = b.path("zig/fuzz_corpus_check.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const corpus_exe = b.addExecutable(.{ .name = "fuzz-corpus-check", .root_module = corpus_mod });
+    const corpus_run = b.addRunArtifact(corpus_exe);
+    corpus_run.setCwd(b.path("."));
+    corpus_run.has_side_effects = true;
+    corpus_run.expectExitCode(0);
+    b.step("fuzz-corpus-check", "Refuse a binary file, a .bin or .gz name in any letter case, a directory or a symlink in zig/fuzz_corpus/").dependOn(&corpus_run.step);
+
     const fuzz_replay = b.addTest(.{ .root_module = fuzzModule(b, target, optimize, test_ops, options.createModule()) });
     test_step.dependOn(&b.addRunArtifact(fuzz_replay).step);
 
@@ -531,6 +579,8 @@ pub fn build(b: *std.Build) void {
     const run_size_fuzz = b.addRunArtifact(size_fuzz);
     test_step.dependOn(&run_size_fuzz.step);
     b.step("fuzz-size", "Run the list --size accounting fuzz test, built with LLVM").dependOn(&run_size_fuzz.step);
+    gateRuns(test_step, &corpus_run.step);
+    run_fuzz_tests.step.dependOn(&corpus_run.step);
 
     const fuzz_limit = b.option(u32, "fuzz-limit", "Iterations of zig build fuzz, from 1 to 1000000") orelse 1000;
     if (fuzz_limit == 0 or fuzz_limit > 1_000_000) {
@@ -555,5 +605,6 @@ pub fn build(b: *std.Build) void {
     fuzz_run.setCwd(b.path("."));
     fuzz_run.has_side_effects = true;
     fuzz_run.expectExitCode(0);
+    fuzz_run.step.dependOn(&corpus_run.step);
     b.step("fuzz", "Fuzz the eb-staged-rebuild parsers in safe optimization with a bounded --fuzz limit").dependOn(&fuzz_run.step);
 }

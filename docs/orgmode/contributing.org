@@ -64,7 +64,11 @@ zig build formal -Dtla2tools=/path/to/tla2tools.jar
 
 =zig build fuzz= runs the fuzz tests in safe optimization.
 =-Dfuzz-limit= sets the iteration bound from 1 to 1000000 and defaults to 1000.
-=zig build test= replays the seeds in =zig/fuzz_corpus/=.
+=zig build test= replays the seeds in =zig/fuzz_corpus.zig= and =zig/fuzz_corpus/=.
+=zig build fuzz-corpus-check= fails when =zig/fuzz_corpus/= contains a binary file, a =.bin= or =.gz= name in any letter case, a directory or a symlink.
+It also fails on a file larger than 64 KiB, on an empty directory, and when the path =zig/fuzz_corpus= is absent, a file or a symlink.
+Each test run under =zig build test=, =zig build fuzz-tests=, =zig build fuzz-size= and =zig build fuzz= waits for that check to pass.
+Write a seed that is not plain text as a byte literal or a string in =zig/fuzz_corpus.zig=.
 =zig build comparator= checks the Lean 4 solutions against =formal/ComparatorChallenges/=.
 [[file:howto/fuzz-the-staged-rebuild-inputs.org][Fuzz the staged rebuild inputs]] has the commands.
 

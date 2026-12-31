@@ -752,3 +752,29 @@ Each property has one `formal/RecoverStop-broken-*.cfg` that violates it.
 
 `formal/ClosedParent.lean` now imports its definitions from `formal/ComparatorChallenges/ClosedParentModel.lean`.
 `formal/ComparatorChallenges/ClosedParent.lean` states its eight theorems with their proofs for Comparator.
+
+`formal/FuzzSeeds.lean` has nine theorems over Lean 4 definitions written after `raw`, `seed`, `entry`, `checkFrames`, `checkFile`, `checkEntry` and `checkDir` in `zig/fuzz_corpus.zig` and `gateRuns` in `build.zig`.
+Those definitions take the kind of each name and content as given and leave out the 64 KiB limit.
+`moved_seed_keeps_bytes` states that a sample seed of four bytes moved from a file into source keeps those bytes and is stored in source.
+`moved_seeds_keep_their_order` states that three sample seeds replay in their old order, and an entry of two seeds frames them in the order given.
+`seed_slices_fit_their_buffers` states that sample slice lengths up to their buffer sizes pass, while a longer slice and an extra slice fail.
+`binary_name_refused` states that `fsCheckFile` refuses a binary name with either kind of content.
+`binary_content_refused` states that `fsCheckFile` refuses binary content under a plain name.
+`other_entry_refused` states that `fsCheckEntry` and `fsCheckDir` refuse an entry other than a regular file.
+`plain_file_accepted` states that `fsCheckFile` accepts one plain-text file and `fsCheckDir` accepts two.
+`corpus_check_stops_at_first_refusal` states that `fsCheckDir` returns the first refusal in two sample lists.
+`every_run_waits_for_corpus` states that none of three test runs starts after a refusal, and all three start after a clean corpus.
+Each theorem has one `formal/FuzzSeeds-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/FuzzSeeds.lean` states the same nine theorems with their proofs for Comparator.
+`formal/FuzzSeeds.tla` moves two seeds into source, scans a corpus of two entries and starts up to two test runs.
+It checks `TypeOK` and nine properties.
+`SeedsKept` requires that the two seeds stored in source are the two seeds of the old files.
+`OrderKept` requires that those two seeds stay in their old order.
+`SlicesFit` requires that the length of the stored seed fits the buffer of the fuzz test.
+`BinaryNameRefused` requires that the scan refuses a corpus with a binary name.
+`BinaryContentRefused` requires that the scan refuses a corpus with binary content.
+`OtherEntryRefused` requires that the scan refuses a corpus with an entry other than a regular file.
+`PlainCorpusAccepted` requires that the scan accepts a corpus of two plain-text files.
+`StopsAtFirstRefusal` requires that the scan stops at the first bad entry and reports that entry.
+`EveryRunGated` requires that a test run starts only after the scan, and only when both entries are plain text.
+Each property has one `formal/FuzzSeeds-broken-*.cfg` that violates it.
