@@ -21,8 +21,12 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `RecoverStop.lean` | `refused_plain_recovery_needs_intervention`, `refused_linked_recovery_stays_failed`, `preview_gives_the_recovery_outcome`, `preview_records_and_moves_nothing`, `recovery_keeps_both_trees`, `failed_retry_flush_needs_intervention`, `only_a_plain_stop_is_recorded`, `recorded_stop_keeps_the_names`, `recorded_stop_skips_the_restore`, `both_refusals_exit_2` |
 | `ClosedParent.lean` | `preview_parent_matches_rollback`, `preview_names_a_closed_parent`, `preview_closed_parent_exits_2`, `preview_leaves_a_missing_lock_missing`, `preview_lock_matches_rollback_on_a_missing_lock`, `preview_restore_refusal_matches_rollback`, `preview_names_the_restore_of_a_closed_run_directory`, `preview_names_the_restore_of_a_restored_tree` |
 | `FuzzSeeds.lean` | `moved_seed_keeps_bytes`, `moved_seeds_keep_their_order`, `seed_slices_fit_their_buffers`, `binary_name_refused`, `binary_content_refused`, `other_entry_refused`, `plain_file_accepted`, `corpus_check_stops_at_first_refusal`, `every_run_waits_for_corpus` |
+| `CanonicalPath.lean` | `missing_absolute_tool_bin_keeps_its_path`, `missing_absolute_golden_repo_keeps_its_path`, `missing_absolute_golden_double_keeps_its_path`, `missing_absolute_path_is_arena_owned`, `existing_absolute_path_is_arena_owned` |
+| `ToolPath.lean` | `override_is_the_tool`, `unset_tool_is_the_emitted_binary`, `empty_override_is_kept`, `golden_cli_leaves_the_installed_binary`, `install_step_writes_the_installed_binary` |
+| `PrepareContext.lean` | `failed_chmod_exits_1`, `successful_chmod_sets_mode_0750` |
+| `JsonEscape.lean` | `quote_and_backslash_are_escaped`, `short_controls_use_their_letters`, `other_controls_use_hex`, `printable_ascii_stays`, `non_ascii_uses_hex`, `above_ffff_is_a_surrogate_pair`, `hex_digits_are_lowercase`, `invalid_bytes_use_hex`, `bytes_follow_escape` |
 
-The last eight challenges import their own vocabulary from the matching `*Model.lean` file.
+The last twelve challenges import their own vocabulary from the matching `*Model.lean` file.
 Their solutions sit in `formal/` under the same file names.
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.

@@ -208,7 +208,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-count.cfg", ".zig-cache/tlc-golden-cli-count", "formal/GoldenCli.tla", 12, "Invariant CountAdvances is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-type.cfg", ".zig-cache/tlc-golden-cli-type", "formal/GoldenCli.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "ToolPath.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ToolPathModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ToolPath.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ToolPath.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-override.lean", "toolSource (some \"zig-out/bin/eb-staged-rebuild\") \".zig-cache/o/eb-staged-rebuild\" = \"zig-out/bin/eb-staged-rebuild\"");
     addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-unset.lean", "toolSource none \".zig-cache/o/eb-staged-rebuild\" = \".zig-cache/o/eb-staged-rebuild\"");
     addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-install.lean", "installedAfterGolden goldenDependsOnInstall \"release\" \"debug\" = \"release\"");
@@ -217,7 +219,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-unset.cfg", ".zig-cache/tlc-tool-path-unset", "formal/ToolPath.tla", 12, "Invariant UnsetUsesEmitted is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-install.cfg", ".zig-cache/tlc-tool-path-install", "formal/ToolPath.tla", 12, "Invariant InstalledStays is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-type.cfg", ".zig-cache/tlc-tool-path-type", "formal/ToolPath.tla", 12, "Invariant TypeOK is violated.");
-    addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CanonicalPathModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "CanonicalPath.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CanonicalPath.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath-broken-alias.lean", "heldText (afterPut false \"/esr-missing-absolute/tool-bin32\") = \"/esr-missing-absolute/tool-bin32\"");
     addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath-broken-existing.lean", "(canonical true (absolute true \"/cwd\" (start \"/repo\"))).held = Cell.arena");
     addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath.cfg", ".zig-cache/tlc-canonical-path", "formal/CanonicalPath.tla", 0, "");
@@ -226,7 +230,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-existing.cfg", ".zig-cache/tlc-canonical-path-existing", "formal/CanonicalPath.tla", 12, "Invariant ExistingPathIsArenaOwned is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-type.cfg", ".zig-cache/tlc-canonical-path-type", "formal/CanonicalPath.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/JsonEscapeModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "JsonEscape.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/JsonEscape.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-tab.lean", "escape 9 = [92, 116]");
     addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-delete.lean", "escape 127 = [92, 117, 48, 48, 55, 102]");
     addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-latin.lean", "escape 233 = [92, 117, 48, 48, 101, 57]");
@@ -244,7 +250,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-byte.cfg", ".zig-cache/tlc-json-escape-byte", "formal/JsonEscape.tla", 12, "Invariant InvalidBytes is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-utf8.cfg", ".zig-cache/tlc-json-escape-utf8", "formal/JsonEscape.tla", 12, "Invariant ByteWalk is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/PrepareContextModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "PrepareContext.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/PrepareContext.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext-broken-failure.lean", "(prepareContext [(true, 493), (false, 493)]).exit = 1");
     addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext-broken-mode.lean", "(prepareContext [(true, 493)]).modes = [488]");
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext.cfg", ".zig-cache/tlc-prepare-context", "formal/PrepareContext.tla", 0, "");

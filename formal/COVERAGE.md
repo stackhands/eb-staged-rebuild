@@ -778,3 +778,7 @@ It checks `TypeOK` and nine properties.
 `StopsAtFirstRefusal` requires that the scan stops at the first bad entry and reports that entry.
 `EveryRunGated` requires that a test run starts only after the scan, and only when both entries are plain text.
 Each property has one `formal/FuzzSeeds-broken-*.cfg` that violates it.
+
+`formal/CanonicalPath.lean`, `formal/ToolPath.lean`, `formal/PrepareContext.lean` and `formal/JsonEscape.lean` now import their definitions from the matching `*Model.lean` file in `formal/ComparatorChallenges/`.
+`formal/ComparatorChallenges/CanonicalPath.lean`, `formal/ComparatorChallenges/ToolPath.lean`, `formal/ComparatorChallenges/PrepareContext.lean` and `formal/ComparatorChallenges/JsonEscape.lean` state their 21 theorems with their proofs for Comparator.
+Each of those 21 theorems checks fixed example values of the Lean 4 definitions.

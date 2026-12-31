@@ -21,6 +21,10 @@ const configs = [_][]const u8{
     "ComparatorChallenges/RecoverStop.json",
     "ComparatorChallenges/ClosedParent.json",
     "ComparatorChallenges/FuzzSeeds.json",
+    "ComparatorChallenges/CanonicalPath.json",
+    "ComparatorChallenges/ToolPath.json",
+    "ComparatorChallenges/PrepareContext.json",
+    "ComparatorChallenges/JsonEscape.json",
 };
 
 const permitted = [_][]const u8{ "propext", "Quot.sound", "Classical.choice" };
@@ -179,7 +183,7 @@ pub fn main(init: std.process.Init) !void {
         // `lake env lean` loads libraries that are already built.
         // Each solution is its own library, and nothing else imports it, so the
         // statement export cannot see it until this build installs the olean.
-        _ = try runChecked(ctx, &.{ "lake", "build", "FuzzInputs", "ComparatorChallenges", "ListSize", "Unfinished", "Unpublished", "ModuleFile", "ReadHashed", "RecoverStop", "ClosedParent", "FuzzSeeds" });
+        _ = try runChecked(ctx, &.{ "lake", "build", "FuzzInputs", "ComparatorChallenges", "ListSize", "Unfinished", "Unpublished", "ModuleFile", "ReadHashed", "RecoverStop", "ClosedParent", "FuzzSeeds", "CanonicalPath", "ToolPath", "PrepareContext", "JsonEscape" });
     }
     for (configs, 0..) |path, i| {
         const cfg = try readConfig(ctx, path);
