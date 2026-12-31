@@ -1,0 +1,21 @@
+{
+  "challenge_module": "ComparatorChallenges.ClosedParent",
+  "solution_module": "ClosedParent",
+  "theorem_names": [
+    "preview_parent_matches_rollback",
+    "preview_names_a_closed_parent",
+    "preview_closed_parent_exits_2",
+    "preview_leaves_a_missing_lock_missing",
+    "preview_lock_matches_rollback_on_a_missing_lock",
+    "preview_restore_refusal_matches_rollback",
+    "preview_names_the_restore_of_a_closed_run_directory",
+    "preview_names_the_restore_of_a_restored_tree"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

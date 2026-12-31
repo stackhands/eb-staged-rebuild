@@ -1,6 +1,6 @@
 name = "eb_staged_rebuild_formal"
 version = "0.1.0"
-defaultTargets = ["FuzzInputs", "ComparatorChallenges", "ListSize", "Unfinished", "Unpublished", "ModuleFile", "ReadHashed"]
+defaultTargets = ["FuzzInputs", "ComparatorChallenges", "ListSize", "Unfinished", "Unpublished", "ModuleFile", "ReadHashed", "RecoverStop", "ClosedParent"]
 
 [[lean_lib]]
 name = "FuzzInputs"
@@ -23,3 +23,9 @@ name = "ModuleFile"
 
 [[lean_lib]]
 name = "ReadHashed"
+
+[[lean_lib]]
+name = "RecoverStop"
+
+[[lean_lib]]
+name = "ClosedParent"

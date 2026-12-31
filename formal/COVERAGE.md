@@ -730,3 +730,25 @@ Each property has one `formal/Unfinished-broken-*.cfg` that violates it.
 
 `formal/Unpublished.lean`, `formal/ModuleFile.lean` and `formal/ReadHashed.lean` now import their definitions from `formal/ComparatorChallenges/`.
 `formal/ComparatorChallenges/Unpublished.lean`, `formal/ComparatorChallenges/ModuleFile.lean` and `formal/ComparatorChallenges/ReadHashed.lean` state and prove their 19 theorems for Comparator.
+
+`formal/RecoverStop.lean` covers `recoverEntries`, `previewRecover`, `PreviewDisk.recover` and `previewHoldRename` in `zig/swap.zig`.
+It also covers `recoverPair`, `swapPair`, `persistLandedStop` and `stopIfLanded` in `zig/run.zig`, `outcome` in `zig/admin.zig`, and `recoverInterrupted` and `swapDirectories` in zig-common's `src/swap.zig`.
+A plain pair has two directories, and a linked pair has a symbolic link in one place.
+`refused_plain_recovery_needs_intervention` says a refused rename in the recovery of a plain pair needs intervention and sets the stop flag of `landedStop`.
+`refused_linked_recovery_stays_failed` says a refused first rename of a linked pair is still a plain failure.
+`preview_gives_the_recovery_outcome` says the preview gives the outcome of the recovery for an open parent and for a closed one.
+`preview_records_and_moves_nothing` says the preview records no stop and moves no tree.
+`recovery_keeps_both_trees` says where the old tree 17 and the new tree 42 sit after a recovery.
+`failed_retry_flush_needs_intervention` says a failed parent flush on a retry of a finished swap with its intent still on disk needs intervention.
+`only_a_plain_stop_is_recorded` says the journal records a stop exactly when a rename of a plain recovery is refused.
+`recorded_stop_keeps_the_names` says a later command leaves the names alone once the stop is recorded.
+`recorded_stop_skips_the_restore` says a failure inside the steps of `publish` or `rollbackRun` leads to no restore after such a stop.
+`both_refusals_exit_2` says both kinds of refusal exit 2.
+Each theorem has one `formal/RecoverStop-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/RecoverStop.lean` states the same ten theorems with their proofs for Comparator.
+`formal/RecoverStop.tla` runs a preview, a recovery or such a retry, the journal record and a later command, and checks `TypeOK` and the same ten properties.
+The preview in both files foresees only a refused first rename, as `previewHoldRename` does.
+Each property has one `formal/RecoverStop-broken-*.cfg` that violates it.
+
+`formal/ClosedParent.lean` now imports its definitions from `formal/ComparatorChallenges/ClosedParentModel.lean`.
+`formal/ComparatorChallenges/ClosedParent.lean` states its eight theorems with their proofs for Comparator.

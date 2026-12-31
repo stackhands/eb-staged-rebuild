@@ -9,6 +9,8 @@ The tests feed arbitrary bytes to the module file parser and the value formatter
 They also feed the ELF readers, the journal loaders and the ledger configuration loader.
 The path walkers and the /proc readers have targets of their own.
 The selection of =status --unfinished= has a target in =zig/fuzz_unfinished_test.zig=, and its seeds are byte literals in that file.
+The recovery of an interrupted fallback swap has a target in =zig/fuzz_recover_test.zig=, also with byte literal seeds.
+It compares both previews with the real recovery and then refuses one rename of a second recovery.
 Every test that opens a path keeps that open inside its scratch tree.
 
 ** Steps

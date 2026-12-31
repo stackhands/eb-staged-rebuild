@@ -58,6 +58,7 @@ After a crash in the middle of an exchange, the journal alone cannot say whether
 The trees say it: before a run publishes, it writes =.eb-staged-rebuild-complete= into its new tree, with its run id, and the hidden name of that tree has the run id too.
 =resume= reads the stamps of the two trees, at the stable path and at the hidden name, and finds the new one; a pair it cannot tell apart, such as two trees with the run's stamp, is left to the operator, with =cannot identify old and staged trees=.
 After the three renames that replace an exchange on some filesystems, the hold name =.VERSION.RUN_ID.fallback-old= is what tells =resume= to put the names back first.
+If a rename that puts a pair of directories back from that hold name fails, the journal records =landed_stopped= and the run waits for the operator.
 
 *** Retire records
 

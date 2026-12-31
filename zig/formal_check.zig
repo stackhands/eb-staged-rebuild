@@ -109,7 +109,7 @@ pub fn main(init: std.process.Init) !void {
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-parent-broken.lean" }, formal, "case left");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-missing-broken.lean" }, formal, "⊢ False");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-rofs-broken.lean" }, formal, "p : Parent\n⊢ False");
-    try expectOk(gpa, io, &.{ "lean", "ClosedParent.lean" }, formal, "ClosedParent.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "ClosedParent.lean" }, formal, "ClosedParent.lean");
     try expectFailGoal(gpa, io, &.{ "lean", "ClosedParent-broken.lean" }, formal, "0 = rollbackErrno writable op");
     try expectFail(gpa, io, &.{ "lean", "ClosedParent-lock-broken.lean" }, formal, "lockLeft false true false = false");
     try expectFail(gpa, io, &.{ "lean", "ClosedParent-restore-broken.lean" }, formal, "previewRefusal true false false true false = Refusal.restore");

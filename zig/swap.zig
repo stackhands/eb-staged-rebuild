@@ -239,10 +239,12 @@ fn previewHold(a: Allocator, other: []const u8) Error![]const u8 {
 /// The refusal of the first rename that takes a pair back from its hold.
 /// `disk` is the name on `fd` that holds the entry the rename calls `from`.
 /// recoverInterrupted moves a plain pair and names only `from`; entryRename names both paths.
+/// A plain pair returns error.NeedsIntervention, because a refused rename leaves the hold occupied and recoverInterrupted then stops for intervention.
+/// A pair with a symbolic link returns error.Failed, as entryRestore does.
 fn previewHoldRename(a: Allocator, fd: sys.fd_t, disk: []const u8, from: []const u8, to: []const u8, plain: bool, why: *Why) Error!void {
     if (ops.rename != stock_rename) return;
     const e = renameErrno(fd, baseName(disk), "") orelse return;
-    if (plain) return entryFail(a, why, error.Failed, "{s}", .{main_mod.errnoPath(a, e, from)});
+    if (plain) return entryFail(a, why, error.NeedsIntervention, "{s}", .{main_mod.errnoPath(a, e, from)});
     return entryFail(a, why, error.Failed, "cannot rename {s} to {s}: [Errno {d}] {s}", .{ from, to, @backingInt(e), sys.errnoText(e) orelse @tagName(e) });
 }
 
@@ -1277,6 +1279,7 @@ test "a preview refuses a hold in a parent of mode 0555 as the recovery does" {
         var zb: [sys.path_max:0]u8 = undefined;
         try atomic.makedirs(kept);
         defer {
+            clearLandedStop();
             _ = linux.fchmodat(common.fsx.cwd, (sys.z(&zb, base) catch unreachable).ptr, 0o755);
             common.fsx.deleteTree(a, common.fsx.cwd, base) catch {};
         }
@@ -1290,12 +1293,87 @@ test "a preview refuses a hold in a parent of mode 0555 as the recovery does" {
         var one: Why = .{};
         var chain: Why = .{};
         var disk: PreviewDisk = .{ .a = a };
-        try testing.expectError(error.Failed, recoverEntries(a, live, other, &real));
-        try testing.expectError(error.Failed, previewRecover(a, live, other, &one));
-        try testing.expectError(error.Failed, disk.recover(live, other, &chain));
+        const want: Error = if (plain) error.NeedsIntervention else error.Failed;
+        clearLandedStop();
+        try testing.expectError(want, previewRecover(a, live, other, &one));
+        try testing.expectError(want, disk.recover(live, other, &chain));
+        try testing.expect(!landedStop());
+        try testing.expectError(want, recoverEntries(a, live, other, &real));
+        try testing.expectEqual(plain, landedStop());
         try testing.expect(std.mem.indexOf(u8, real.msg, "[Errno 13] Permission denied") != null);
         try testing.expectEqualStrings(real.msg, one.msg);
         try testing.expectEqualStrings(real.msg, chain.msg);
         try testing.expect(!disk.missing(hold));
     };
+}
+
+test "a refused recovery rename stops for intervention while the hold stays occupied" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    defer {
+        ops.* = .{};
+        clearLandedStop();
+    }
+    for ([_]struct { swapped: bool, call: usize }{
+        .{ .swapped = false, .call = 1 },
+        .{ .swapped = true, .call = 1 },
+        .{ .swapped = true, .call = 2 },
+    }) |case| {
+        const p = try testPair(a, "recover-refused");
+        defer common.fsx.deleteTree(a, common.fsx.cwd, p.base) catch {};
+        const hold = try a.print("{s}" ++ fallback_hold_suffix, .{p.staged});
+        try realRename(p.live, hold);
+        if (case.swapped) try realRename(p.staged, p.live);
+        calls = 0;
+        failing_call = case.call;
+        ops.rename = failingRename;
+        clearLandedStop();
+        var why: Why = .{};
+        try testing.expectError(error.NeedsIntervention, recoverEntries(a, p.live, p.staged, &why));
+        try testing.expect(landedStop());
+        try testing.expectEqual(case.call, calls);
+        ops.* = .{};
+        try testing.expectEqualStrings("old\n", try payload(a, hold));
+        const moved = case.swapped and case.call == 1;
+        try testing.expectEqualStrings(if (moved) "missing" else "dir", kindOf(p.staged));
+        try testing.expectEqualStrings(if (moved) "dir" else "missing", kindOf(p.live));
+        try testing.expectEqualStrings("new\n", try payload(a, if (moved) p.live else p.staged));
+        clearLandedStop();
+        try recoverEntries(a, p.live, p.staged, &why);
+        try expectOriginal(a, p);
+    }
+}
+
+test "a failed parent flush on a landed retry stops for intervention and keeps the intent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const p = try testPair(a, "landed-retry");
+    defer common.fsx.deleteTree(a, common.fsx.cwd, p.base) catch {};
+    defer {
+        ops.* = .{};
+        clearLandedStop();
+    }
+    const before_live = try common.fsx.statAt(common.fsx.cwd, p.live, false);
+    const before_staged = try common.fsx.statAt(common.fsx.cwd, p.staged, false);
+    try realRename(p.live, try a.print("{s}/aside", .{p.base}));
+    try realRename(p.staged, p.live);
+    try realRename(try a.print("{s}/aside", .{p.base}), p.staged);
+    const intent = try a.print("{s}.swap-intent", .{p.staged});
+    var note: atomic.Why = .{};
+    try atomic.atomicWrite(a, intent, try a.print("exchange\n{d}:{d}\n{d}:{d}\n", .{ before_live.dev, before_live.ino, before_staged.dev, before_staged.ino }), .{}, &note);
+    calls = 0;
+    failing_call = 1;
+    ops.sync_dir = failingSync;
+    var why: Why = .{};
+    try testing.expectError(error.NeedsIntervention, swapDirectories(a, p.live, p.staged, true, true, .{}, "swap", &why));
+    try testing.expect(landedStop());
+    ops.* = .{};
+    try testing.expectEqualStrings("file", kindOf(intent));
+    try expectSwapped(a, p);
+    try testing.expectEqual(Method.@"renameat2-exchange", try swapDirectories(a, p.live, p.staged, true, true, .{}, "swap", &why));
+    try testing.expect(!landedStop());
+    try testing.expectEqualStrings("missing", kindOf(intent));
+    try expectSwapped(a, p);
 }

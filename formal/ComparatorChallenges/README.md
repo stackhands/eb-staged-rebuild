@@ -18,8 +18,10 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `Unpublished.lean` | `every_listed_generation_is_unpublished`, `every_listed_generation_is_unpublished_any`, `a_relative_state_root_lists_an_absolute_path`, `an_atime_change_leaves_the_state_record`, `a_ctime_change_moves_the_state_record`, `a_state_root_prefix_takes_the_next_token`, `an_option_prefix_shows_the_new_options`, `unpublished_journals_come_from_the_absolute_state_root` |
 | `ModuleFile.lean` | `exact_cap_is_accepted`, `one_past_cap_is_refused`, `chunk_that_lands_on_cap_is_accepted`, `chunk_that_passes_cap_is_refused`, `chunked_hash_equals_concatenation`, `scanned_bytes_equal_concatenation` |
 | `ReadHashed.lean` | `chunked_hash_equals_concatenation`, `length_above_cap_is_refused`, `length_within_cap_is_accepted`, `kept_bytes_equal_hashed_bytes`, `unkept_retains_nothing` |
+| `RecoverStop.lean` | `refused_plain_recovery_needs_intervention`, `refused_linked_recovery_stays_failed`, `preview_gives_the_recovery_outcome`, `preview_records_and_moves_nothing`, `recovery_keeps_both_trees`, `failed_retry_flush_needs_intervention`, `only_a_plain_stop_is_recorded`, `recorded_stop_keeps_the_names`, `recorded_stop_skips_the_restore`, `both_refusals_exit_2` |
+| `ClosedParent.lean` | `preview_parent_matches_rollback`, `preview_names_a_closed_parent`, `preview_closed_parent_exits_2`, `preview_leaves_a_missing_lock_missing`, `preview_lock_matches_rollback_on_a_missing_lock`, `preview_restore_refusal_matches_rollback`, `preview_names_the_restore_of_a_closed_run_directory`, `preview_names_the_restore_of_a_restored_tree` |
 
-The last five challenges import their own vocabulary from the matching `*Model.lean` file.
+The last seven challenges import their own vocabulary from the matching `*Model.lean` file.
 Their solutions sit in `formal/` under the same file names.
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
