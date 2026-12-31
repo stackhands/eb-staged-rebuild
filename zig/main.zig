@@ -2085,9 +2085,27 @@ fn hashStateDir(hasher: *std.crypto.hash.sha2.Sha256, a: Allocator, dir_path: []
     }
 }
 
+const capture_tag = "esr-capture-out";
+
+/// A new, empty file for one capture, unlinked as soon as it is open.
+/// Each call gets its own file, and closing the descriptor frees it.
+fn openCaptureFile(a: Allocator) !sys.fd_t {
+    const path = try @import("scratch_test.zig").alloc(a, capture_tag);
+    defer a.free(path);
+    // TRUNC empties a file that an earlier process with this pid left.
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
+    errdefer sys.close(fd);
+    try sys.unlinkat(fsx.cwd, path, 0);
+    return fd;
+}
+
+fn readCapture(a: Allocator, fd: sys.fd_t) ![]u8 {
+    if (linux.lseek(fd, 0, linux.SEEK.SET) != 0) return error.Unreadable;
+    return fsx.readAll(a, fd, 1 << 16);
+}
+
 fn captureList(a: Allocator, args: []const []const u8, env: probe.Env) !struct { code: u8, out: []u8 } {
-    const path = ".zig-cache/esr-list-out-absroot";
-    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd = try openCaptureFile(a);
     defer sys.close(fd);
     const saved = try sys.call(linux.dup, .{@as(linux.fd_t, 1)});
     const saved_fd: linux.fd_t = @intCast(saved);
@@ -2095,8 +2113,44 @@ fn captureList(a: Allocator, args: []const []const u8, env: probe.Env) !struct {
     _ = try sys.call(linux.dup2, .{ fd, @as(linux.fd_t, 1) });
     const code = runCli(a, args, env);
     _ = sys.call(linux.dup2, .{ saved_fd, @as(linux.fd_t, 1) }) catch unreachable;
-    if (linux.lseek(fd, 0, linux.SEEK.SET) != 0) return error.Unreadable;
-    return .{ .code = code, .out = try fsx.readAll(a, fd, 1 << 16) };
+    return .{ .code = code, .out = try readCapture(a, fd) };
+}
+
+test "each capture file keeps only its own output and leaves no name behind" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const path = try @import("scratch_test.zig").alloc(a, capture_tag);
+
+    const first = try openCaptureFile(a);
+    defer sys.close(first);
+    try sys.writeAll(first, "first capture, long output\n");
+    const second = try openCaptureFile(a);
+    defer sys.close(second);
+    try sys.writeAll(second, "second\n");
+    try sys.writeAll(first, "tail\n");
+
+    try std.testing.expectEqualStrings("first capture, long output\ntail\n", try readCapture(a, first));
+    try std.testing.expectEqualStrings("second\n", try readCapture(a, second));
+    try std.testing.expect(fsx.statAt(fsx.cwd, path, false) == error.NotFound);
+
+    const root = try @import("scratch_test.zig").alloc(a, "esr-capture-own");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try writeListJournal(a, root, "r10", "{\"schema\":2,\"run_id\":\"r10\",\"state\":\"built\",\"software\":\"/sw\"}\n");
+    const parent = try std.fs.path.join(a, &.{ root, "generations" });
+    try mkdirList(parent);
+    const generation = try std.fs.path.join(a, &.{ parent, "r10" });
+    try mkdirList(generation);
+
+    var empty_env: [1:null]?[*:0]const u8 = .{null};
+    const env: probe.Env = .{ .envp = &empty_env };
+    const listed = try captureList(a, &.{ "list", "--state-root", root, "--unpublished" }, env);
+    try std.testing.expectEqual(@as(u8, 0), listed.code);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "built        r10  {s}\n", .{admin.abspath(a, generation)}), listed.out);
+    const none = try captureList(a, &.{ "list", "--state-root", try std.fs.path.join(a, &.{ root, "nosuch" }) }, env);
+    try std.testing.expectEqual(@as(u8, 0), none.code);
+    try std.testing.expectEqualStrings("no generations\n", none.out);
+    try std.testing.expect(fsx.statAt(fsx.cwd, path, false) == error.NotFound);
 }
 
 fn runListQuiet(a: Allocator, args: []const []const u8, env: probe.Env) !u8 {
@@ -2314,7 +2368,6 @@ test "list --size reports the bytes of each listed install" {
     const a = arena_state.allocator();
     const root = try @import("scratch_test.zig").alloc(a, "esr-list-size-cli");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
-    try mkdirList(".zig-cache");
     try mkdirList(root);
     const software = try std.fs.path.join(a, &.{ root, "software" });
     const live = try std.fs.path.join(a, &.{ software, "demo", "1" });
@@ -2397,7 +2450,6 @@ test "status --unfinished lists the runs that need an operator and their next co
     const a = arena_state.allocator();
     const root = try @import("scratch_test.zig").alloc(a, "esr-status-unfinished-cli");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
-    try mkdirList(".zig-cache");
     try mkdirList(root);
     const software = try std.fs.path.join(a, &.{ root, "software" });
     const live = try std.fs.path.join(a, &.{ software, "1" });

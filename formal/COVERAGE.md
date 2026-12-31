@@ -782,3 +782,24 @@ Each property has one `formal/FuzzSeeds-broken-*.cfg` that violates it.
 `formal/CanonicalPath.lean`, `formal/ToolPath.lean`, `formal/PrepareContext.lean` and `formal/JsonEscape.lean` now import their definitions from the matching `*Model.lean` file in `formal/ComparatorChallenges/`.
 `formal/ComparatorChallenges/CanonicalPath.lean`, `formal/ComparatorChallenges/ToolPath.lean`, `formal/ComparatorChallenges/PrepareContext.lean` and `formal/ComparatorChallenges/JsonEscape.lean` state their 21 theorems with their proofs for Comparator.
 Each of those 21 theorems checks fixed example values of the Lean 4 definitions.
+
+`formal/CaptureFiles.lean` has four theorems over Lean 4 definitions written after `openCaptureFile`, `readCapture` and `captureList` in `zig/main.zig`.
+The definitions cover two captures and two sample outputs.
+They cover five of the 20 possible orders of the open, write and read steps of those two captures.
+Each of the four theorems ranges over every value of its arguments, and none has a hypothesis.
+`each_capture_reads_its_own_output` states that after each of the five orders, and for every pair of sample outputs, each capture reads back the bytes it wrote.
+`other_capture_leaves_content` states that for every pair of sample outputs, the content of one capture stays the bytes it wrote after the other capture opens and writes, in both directions.
+`writes_read_back_in_order` states that for every pair of sample outputs, two writes to one capture read back in the order written.
+`read_frees_only_its_own_file` states that for each capture, its file is open once opened, and reading it closes that file and leaves the file of the other capture open.
+The first three theorems compare against `capWant`, a copy of the sample bytes in `capBytes`.
+Each theorem has one `formal/CaptureFiles-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/CaptureFiles.lean` states the same four theorems with their proofs for Comparator.
+`formal/CaptureFiles.tla` follows two processes that each open a capture file, write two values, read the file and close it.
+Each of the two processes takes one of two sample outputs, so the checker starts from four states.
+It checks `TypeOK` and four properties.
+`OwnOutputOnly` requires that each process that has read its file got exactly the two values it wrote, in order.
+`ContentIsOwn` requires that the file of each process contains exactly the values that process has written so far, in order.
+`OrderKept` requires that when a process has read two values, they come in the order it wrote them.
+`OpenUntilClosed` requires that the file of each process is open from its open step until its close step, and closed otherwise.
+Each property has one `formal/CaptureFiles-broken-*.cfg` that violates it.
+`formal/CaptureFiles-broken-own.cfg` sends both processes to one shared file.

@@ -25,8 +25,9 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `ToolPath.lean` | `override_is_the_tool`, `unset_tool_is_the_emitted_binary`, `empty_override_is_kept`, `golden_cli_leaves_the_installed_binary`, `install_step_writes_the_installed_binary` |
 | `PrepareContext.lean` | `failed_chmod_exits_1`, `successful_chmod_sets_mode_0750` |
 | `JsonEscape.lean` | `quote_and_backslash_are_escaped`, `short_controls_use_their_letters`, `other_controls_use_hex`, `printable_ascii_stays`, `non_ascii_uses_hex`, `above_ffff_is_a_surrogate_pair`, `hex_digits_are_lowercase`, `invalid_bytes_use_hex`, `bytes_follow_escape` |
+| `CaptureFiles.lean` | `each_capture_reads_its_own_output`, `other_capture_leaves_content`, `writes_read_back_in_order`, `read_frees_only_its_own_file` |
 
-The last twelve challenges import their own vocabulary from the matching `*Model.lean` file.
+The last thirteen challenges import their own vocabulary from the matching `*Model.lean` file.
 Their solutions sit in `formal/` under the same file names.
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
