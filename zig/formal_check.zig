@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-limit", "formal/ModuleFile-limit-broken.cfg", "formal/ModuleFile.tla", "WithinLimit");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-type", "formal/ModuleFile-type-broken.cfg", "formal/ModuleFile.tla", "TypeOK");
 
-    try expectOk(gpa, io, &.{ "lean", "RollbackPreview.lean" }, formal, "RollbackPreview.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "RollbackPreview.lean" }, formal, "RollbackPreview.lean");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-exit-broken.lean" }, formal, "exitCode true true = 2");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-write-broken.lean" }, formal, "previewWrites false = false");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-name-broken.lean" }, formal, "namesRestore false = true");

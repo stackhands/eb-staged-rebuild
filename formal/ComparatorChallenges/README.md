@@ -29,8 +29,9 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `StagedRuntime.lean` | `verify_asks_lmod_in_python`, `builders_child_is_native`, `inuse_holder_is_native`, `lmod_double_is_native`, `ready_after_long_path`, `no_ready_before_long_path`, `staged_load_is_accepted`, `failed_load_is_refused`, `other_module_file_is_refused`, `bash_line_does_not_name_the_staged_file`, `deletion_drops_the_staged_file` |
 | `UnlinkIntent.lean` | `preview_unlink_matches_unlinkat`, `preview_unlink_names_a_closed_parent`, `preview_unlink_names_an_immutable_parent`, `preview_unlink_names_a_sticky_parent`, `preview_unlink_names_a_read_only_filesystem`, `preview_unlink_keeps_a_missing_name`, `preview_unlink_names_a_read_only_mount_for_a_missing_name`, `preview_unlink_keeps_a_missing_parent` |
 | `ReferenceScan.lean` | `exact_limit_is_complete`, `one_past_is_partial`, `shorter_is_whole` |
+| `RollbackPreview.lean` | `refused_preview_exits_2`, `preview_writes_nothing`, `preview_names_the_restore`, `preview_lock_leaves_disk`, `commit_lock_writes_lock_files`, `preview_reads_hold_as_live`, `preview_reads_recovered_other`, `preview_treats_pending_as_delivered`, `preview_refuses_a_held_lock`, `chain_preview_recovers_the_live_hold`, `chain_preview_refuses_an_unreadable_swap_intent`, `chain_preview_refuses_an_intent_it_cannot_clear`, `chain_preview_matches_rollback_on_swap_intents`, `chain_preview_intent_writes_nothing`, `chain_preview_clears_an_unreadable_done_intent`, `chain_preview_reads_the_exchanged_entry`, `chain_preview_reads_a_recovered_hold`, `chain_preview_reads_the_entry_on_the_disk`, `chain_preview_refusal_names_no_undo`, `restored_preview_refuses_a_directory_intent`, `one_run_preview_matches_rollback_refusal`, `one_run_preview_reports_a_failed_restore` |
 
-The last sixteen challenges import their own vocabulary from the matching `*Model.lean` file.
+The last seventeen challenges import their own vocabulary from the matching `*Model.lean` file.
 Their solutions sit in `formal/` under the same file names.
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.

@@ -502,6 +502,8 @@ pub fn build(b: *std.Build) void {
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnlinkIntent.lean");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReferenceScanModel.lean");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReferenceScan.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/RollbackPreviewModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/RollbackPreview.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-own.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-other.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-order.lean", "Tactic `decide` proved");

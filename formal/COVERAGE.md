@@ -810,3 +810,11 @@ The function names in those theorems mean the Lean 4 functions.
 Three of the 22 theorems range over every value of their arguments without a hypothesis, all three in `formal/UnlinkIntent.lean`.
 Six have a hypothesis, five in `formal/UnlinkIntent.lean` and `shorter_is_whole` in `formal/ReferenceScan.lean`.
 The other 13 check fixed example values, all 11 of `formal/StagedRuntime.lean` and two of `formal/ReferenceScan.lean`.
+
+`formal/RollbackPreview.lean` now imports its definitions from `formal/ComparatorChallenges/RollbackPreviewModel.lean`.
+`formal/ComparatorChallenges/RollbackPreview.lean` states its 22 theorems with their proofs for Comparator.
+The function names in those theorems mean the Lean 4 functions.
+Seven of the 22 theorems range over every value of their parameters without a hypothesis.
+Six of those seven fix at least one other argument, and three of them compare two Lean 4 functions.
+One theorem, `preview_reads_hold_as_live`, has a hypothesis in each of its two parts.
+The other 14 check fixed example values.
