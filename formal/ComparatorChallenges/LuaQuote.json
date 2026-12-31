@@ -1,0 +1,26 @@
+{
+  "challenge_module": "ComparatorChallenges.LuaQuote",
+  "solution_module": "LuaQuote",
+  "theorem_names": [
+    "encode_head",
+    "digits_stop",
+    "digits_three",
+    "decodeBody_escape",
+    "decodeBody_plain",
+    "decodeBody_close",
+    "decodeBody_encode",
+    "lua_quote_round_trips",
+    "quote_backslash_and_control_round_trip",
+    "control_before_digit_takes_three_digits",
+    "control_before_letter_takes_short_escape",
+    "newline_is_backslash_newline",
+    "module_escapes_survive"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

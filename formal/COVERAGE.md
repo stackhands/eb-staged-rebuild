@@ -818,3 +818,10 @@ Seven of the 22 theorems range over every value of their parameters without a hy
 Six of those seven fix at least one other argument, and three of them compare two Lean 4 functions.
 One theorem, `preview_reads_hold_as_live`, has a hypothesis in each of its two parts.
 The other 14 check fixed example values.
+
+`formal/LuaQuote.lean` now imports its definitions from `formal/ComparatorChallenges/LuaQuoteModel.lean`.
+`formal/ComparatorChallenges/LuaQuote.lean` states its 13 theorems with their proofs for Comparator.
+The function names in those theorems mean the Lean 4 functions.
+Two of the 13 theorems, `digits_three` and `decodeBody_close`, range over every value of their parameters without a hypothesis, and each fixes another argument.
+Six have a hypothesis.
+The other five check fixed example values.

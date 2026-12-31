@@ -280,7 +280,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-hold.cfg", ".zig-cache/tlc-staged-runtime-hold", "formal/StagedRuntime.tla", 12, "Invariant ReadyAfterHold is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-type.cfg", ".zig-cache/tlc-staged-runtime-type", "formal/StagedRuntime.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/LuaQuoteModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "LuaQuote.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/LuaQuote.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-quote.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
     addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-slash.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
     addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-decimal.lean", "encode [2, 49] = [92, 48, 48, 50, 49]");
