@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     }
     std.debug.print("lean --version ok\n", .{});
 
-    try expectOk(gpa, io, &.{ "lean", "ReferenceScan.lean" }, formal, "ReferenceScan.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "ReferenceScan.lean" }, formal, "ReferenceScan.lean");
     try expectFail(gpa, io, &.{ "lean", "ReferenceScan-exact-broken.lean" }, formal, "referencePartial scanLimit scanLimit = false");
     try expectFail(gpa, io, &.{ "lean", "ReferenceScan-covered-broken.lean" }, formal, "referenceCovered scanLimit scanLimit = scanLimit");
     try expectFail(gpa, io, &.{ "lean", "ReferenceScan-one-past-broken.lean" }, formal, "referencePartial (scanLimit + 1) scanLimit = true");
@@ -104,7 +104,7 @@ pub fn main(init: std.process.Init) !void {
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-restored-broken.lean" }, formal, "restoredIntent Intent.directory false = 2");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-refusal-broken.lean" }, formal, "previewRefusal true Intent.directory false = rollbackRefusal true Intent.directory");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-stuck-broken.lean" }, formal, "previewStuck true true false = rollbackStuck true true");
-    try expectOk(gpa, io, &.{ "lean", "UnlinkIntent.lean" }, formal, "UnlinkIntent.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "UnlinkIntent.lean" }, formal, "UnlinkIntent.lean");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-broken.lean" }, formal, "= unlinkErrno p n");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-parent-broken.lean" }, formal, "case left");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-missing-broken.lean" }, formal, "⊢ False");

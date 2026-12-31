@@ -803,3 +803,10 @@ It checks `TypeOK` and four properties.
 `OpenUntilClosed` requires that the file of each process is open from its open step until its close step, and closed otherwise.
 Each property has one `formal/CaptureFiles-broken-*.cfg` that violates it.
 `formal/CaptureFiles-broken-own.cfg` sends both processes to one shared file.
+
+`formal/StagedRuntime.lean`, `formal/UnlinkIntent.lean` and `formal/ReferenceScan.lean` now import their definitions from the matching `*Model.lean` file in `formal/ComparatorChallenges/`.
+`formal/ComparatorChallenges/StagedRuntime.lean`, `formal/ComparatorChallenges/UnlinkIntent.lean` and `formal/ComparatorChallenges/ReferenceScan.lean` state their 22 theorems with their proofs for Comparator.
+The function names in those theorems mean the Lean 4 functions.
+Three of the 22 theorems range over every value of their arguments without a hypothesis, all three in `formal/UnlinkIntent.lean`.
+Six have a hypothesis, five in `formal/UnlinkIntent.lean` and `shorter_is_whole` in `formal/ReferenceScan.lean`.
+The other 13 check fixed example values, all 11 of `formal/StagedRuntime.lean` and two of `formal/ReferenceScan.lean`.

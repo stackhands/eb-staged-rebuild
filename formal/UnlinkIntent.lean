@@ -4,37 +4,7 @@
   PreviewDisk.previewClearIntent in zig/swap.zig.
 -/
 
-inductive Name where
-  | missing
-  | regular
-  | directory
-  deriving DecidableEq, Repr
-
-structure Parent where
-  readOnly : Bool
-  immutable : Bool
-  writable : Bool
-  stickyBlocked : Bool
-  locked : Bool
-  deriving DecidableEq, Repr
-
-/-- The errno unlinkat returns for the swap-intent name. -/
-def unlinkErrno (p : Parent) (n : Name) (parentMissing : Bool := false) : Nat :=
-  if parentMissing then 0
-  else if p.readOnly then 30
-  else if n == Name.missing then 0
-  else if p.immutable then 1
-  else if !p.writable then 13
-  else if p.stickyBlocked || p.locked then 1
-  else if n == Name.directory then 21
-  else 0
-
-/-- The errno the preview reports for the same name.
-`directoryOnly` is the retired check that names only a directory. -/
-def previewErrno (p : Parent) (n : Name) (directoryOnly : Bool) (parentMissing : Bool := false) : Nat :=
-  if parentMissing then 0
-  else if directoryOnly then (if n == Name.directory then 21 else 0)
-  else unlinkErrno p n
+import ComparatorChallenges.UnlinkIntentModel
 
 theorem preview_unlink_matches_unlinkat (p : Parent) (n : Name) :
     previewErrno p n false = unlinkErrno p n := by

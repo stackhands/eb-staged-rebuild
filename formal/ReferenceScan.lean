@@ -2,13 +2,7 @@
   Data invariants for referencePartial and referenceCovered in zig/verify.zig.
 -/
 
-def scanLimit : Nat := 67108864
-
-def referencePartial (size limit : Nat) : Bool :=
-  decide (size > limit)
-
-def referenceCovered (size limit : Nat) : Nat :=
-  min size limit
+import ComparatorChallenges.ReferenceScanModel
 
 theorem exact_limit_is_complete :
     referencePartial scanLimit scanLimit = false ∧

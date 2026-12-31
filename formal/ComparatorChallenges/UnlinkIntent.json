@@ -1,0 +1,21 @@
+{
+  "challenge_module": "ComparatorChallenges.UnlinkIntent",
+  "solution_module": "UnlinkIntent",
+  "theorem_names": [
+    "preview_unlink_matches_unlinkat",
+    "preview_unlink_names_a_closed_parent",
+    "preview_unlink_names_an_immutable_parent",
+    "preview_unlink_names_a_sticky_parent",
+    "preview_unlink_names_a_read_only_filesystem",
+    "preview_unlink_keeps_a_missing_name",
+    "preview_unlink_names_a_read_only_mount_for_a_missing_name",
+    "preview_unlink_keeps_a_missing_parent"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

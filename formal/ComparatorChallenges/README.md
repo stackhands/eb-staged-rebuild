@@ -26,8 +26,11 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `PrepareContext.lean` | `failed_chmod_exits_1`, `successful_chmod_sets_mode_0750` |
 | `JsonEscape.lean` | `quote_and_backslash_are_escaped`, `short_controls_use_their_letters`, `other_controls_use_hex`, `printable_ascii_stays`, `non_ascii_uses_hex`, `above_ffff_is_a_surrogate_pair`, `hex_digits_are_lowercase`, `invalid_bytes_use_hex`, `bytes_follow_escape` |
 | `CaptureFiles.lean` | `each_capture_reads_its_own_output`, `other_capture_leaves_content`, `writes_read_back_in_order`, `read_frees_only_its_own_file` |
+| `StagedRuntime.lean` | `verify_asks_lmod_in_python`, `builders_child_is_native`, `inuse_holder_is_native`, `lmod_double_is_native`, `ready_after_long_path`, `no_ready_before_long_path`, `staged_load_is_accepted`, `failed_load_is_refused`, `other_module_file_is_refused`, `bash_line_does_not_name_the_staged_file`, `deletion_drops_the_staged_file` |
+| `UnlinkIntent.lean` | `preview_unlink_matches_unlinkat`, `preview_unlink_names_a_closed_parent`, `preview_unlink_names_an_immutable_parent`, `preview_unlink_names_a_sticky_parent`, `preview_unlink_names_a_read_only_filesystem`, `preview_unlink_keeps_a_missing_name`, `preview_unlink_names_a_read_only_mount_for_a_missing_name`, `preview_unlink_keeps_a_missing_parent` |
+| `ReferenceScan.lean` | `exact_limit_is_complete`, `one_past_is_partial`, `shorter_is_whole` |
 
-The last thirteen challenges import their own vocabulary from the matching `*Model.lean` file.
+The last sixteen challenges import their own vocabulary from the matching `*Model.lean` file.
 Their solutions sit in `formal/` under the same file names.
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.

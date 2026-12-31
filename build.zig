@@ -260,7 +260,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-mode.cfg", ".zig-cache/tlc-prepare-context-mode", "formal/PrepareContext.tla", 12, "Invariant SuccessfulChmodSetsMode is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-type.cfg", ".zig-cache/tlc-prepare-context-type", "formal/PrepareContext.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/StagedRuntimeModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "StagedRuntime.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/StagedRuntime.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-dialect.lean", "lmodDialect = Dialect.python");
     addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-child.lean", "startsInterpreter Child.inuse = false");
     addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-load.lean", "loadAccepted true [Stmt.set lmfiles otherFile] = false");
@@ -496,6 +498,10 @@ pub fn build(b: *std.Build) void {
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CaptureFilesModel.lean");
     addLakeLean(b, formal, &lean_pin.step, "CaptureFiles.lean");
     addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CaptureFiles.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnlinkIntentModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnlinkIntent.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReferenceScanModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReferenceScan.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-own.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-other.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-order.lean", "Tactic `decide` proved");

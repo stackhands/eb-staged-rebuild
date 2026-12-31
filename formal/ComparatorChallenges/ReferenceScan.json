@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.ReferenceScan",
+  "solution_module": "ReferenceScan",
+  "theorem_names": [
+    "exact_limit_is_complete",
+    "one_past_is_partial",
+    "shorter_is_whole"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}
