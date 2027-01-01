@@ -2,6 +2,107 @@
 
 <!-- towncrier release notes start -->
 
+## 3.7.0 (2027-01-01)
+
+### Features
+
+- Send staged changes to a separate ledger publisher without giving the builder a signing key. Verify acknowledgements with the pinned public key before the exchange and on resume.
+- `list --size` ends each generation line with the bytes of that generation and ends the listing with `N bytes in total.`.
+  `--json` with `--size` prints one JSON document with `bytes` on each generation and `total`.
+  Without `--size`, the stdout, stderr and exit status of `list` stay as they were.
+  Each tree walk of `list --size` frees its paths and inode ledger before the next walk.
+- `list --unpublished` lists each generation a run left under `generations/` and that `list` leaves out.
+  The listing is read-only, takes no lock, and leaves the state root unchanged.
+  `--json` prints that listing as one JSON document.
+- `rollback --dry-run` prints the runs a rollback would undo and the trees and module files it would restore.
+  The preview does no swap, writes no journal, writes no ledger record, and creates no lock file.
+  A rollback that would be refused is refused with the same message and the same exit status.
+  A chain preview reads the swap intent of every pair a rollback to a generation would swap.
+  That preview refuses an unreadable swap intent on a later retired path with the same message and the same exit status.
+  A swap intent that a rollback to a generation cannot clear on a pair that the rollback counts as done is refused the same way.
+  A later pair reads its intent against the entries the earlier exchange left, including an entry that sits on a hold.
+  A preview names the errno that `unlinkat` would return for a swap intent, with the same message and the same exit status as that rollback.
+  That rollback falls back to `restorePublished`, which stops on the same swap intent, so the preview prints the refusal of `restorePublished`.
+  A missing swap intent on a read-only mount is refused with Errno 30: `unlinkat` checks the mount before looking up the name.
+  A directory of mode 0555 that cannot accept a write the rollback would make is refused with Errno 13, with the same message and the same exit status as that rollback.
+  When a lock file is absent and the state root cannot create it, the preview names Errno 13 and exits 2.
+  When that state root can accept the lock file, the preview leaves the lock file missing.
+  When a state root is absent and its parent cannot create it, the preview names Errno 13 and exits 2.
+  The changed behaviour has Lean 4 and Temporal Logic of Actions checks in `formal/`.
+- `status --unfinished` lists only the journals that still need an operator and ends each with its next step.
+  A recorded stop such as `landed_stopped` replaces that command with `intervention:` and its reason.
+  A `rolling_back` journal also gets that line when a later `complete` journal on one of the target's install paths records `landed_stopped`, because `rollback --to` stops on that journal.
+  `--json` with `--unfinished` adds that step as `next` to each run.
+  Without `--unfinished`, the stdout, stderr and exit status of `status` stay as they were.
+- `zig build fuzz` runs the fuzz tests of the eb-staged-rebuild parsers and path walkers in safe optimization.
+  `-Dfuzz-limit` sets the bound from 1 to 1000000 and defaults to 1000.
+  `zig build comparator` checks the new Lean 4 theorems against `formal/ComparatorChallenges/`.
+  `replacePath` keeps a marker that a module file already holds.
+  It picks a marker byte absent from the file, the old root and the new root, so the rewrite leaves that marker in place.
+  It refuses an old root that contains NUL and an empty new root.
+  The fuzz oracle `expectedReplace` rewrites an old root that an existing new root follows, as `replacePath` does.
+
+### Fixes
+
+- A failed rename while a pair of directories is put back from its fallback hold name now records `landed_stopped` in the journal.
+  The command exits 2 with the error of that rename when the record is saved, and with the error of the save when it is not.
+  A later `resume`, `rollback` or `rollback --dry-run` of that run stops for intervention and moves nothing.
+  The preview that meets the failure gives the same internal error class as that recovery and records nothing.
+  zig-common is pinned to commit 163e657, which brings this stop.
+- Check every release binary for test controls before packaging. A matching control or a read error stops the build.
+
+### Documentation
+
+- Keep the version examples in the install guide, command reference and download instructions in step with the release.
+
+### Miscellaneous
+
+- Nine of the 32 seeds in `zig/fuzz_corpus/` are now byte literals and strings in `zig/fuzz_corpus.zig`.
+  Seven contain binary bytes, and `empty.bin` and `module-masked.bin` move because their names end in `.bin`.
+  The other 23 seeds stay as plain-text files.
+  Every seed keeps its bytes and its place in each fuzz test.
+  `zig build fuzz-corpus-check` refuses a binary file in `zig/fuzz_corpus/`, a `.bin` or `.gz` name in any letter case, a directory and a symlink.
+  Each test run under `zig build test`, `zig build fuzz-tests`, `zig build fuzz-size` and `zig build fuzz` waits for that check to pass.
+- The `list` and `status` unit tests in `zig/main.zig` now capture output in a separate file for each call.
+  Before, every call wrote to `.zig-cache/esr-list-out-absroot`, so test processes that `zig build test` runs in parallel could read each other's output.
+- The formal checks in CI take the same `tla2tools.jar` from a fixed version of the `tlaplus.vscode-ide` extension on Open VSX; the v1.8.0 release asset is replaced in place.
+- The long-path unit test in `zig/inuse.zig` now runs a copy of the Zig program `builders-child` in place of the host's `/bin/sleep`.
+  The Rust coreutils `sleep` exits when its own path is too long, so that test could fail.
+  Eight unit tests in `zig/inuse.zig` now take one shared lock, so only one of them runs at a time across parallel test processes.
+  Each child process that these tests start now dies with its test process, so a killed test run leaves that lock free.
+- The reference scan reads a staged file in 64 KiB chunks up to 64 MiB.
+  A file of exactly 64 MiB is scanned.
+  A longer file is still reported as only partly scanned.
+- `run`, `resume` and `rollback` hash a module file in 64 KiB chunks.
+  A hash-only check reads through a 64 KiB buffer and keeps no bytes.
+  The prepared module file that publish writes is still held, and its sha256 is the digest of those same bytes.
+  The chunked module-file hash in `zig/run.zig` has Lean 4 and Temporal Logic of Actions checks in `formal/`.
+- `verify` reads a prepared module file in 64 KiB chunks up to 1 GiB.
+  The sha256 and the reference scan stay the same.
+  A longer file is refused.
+- `zig build comparator` also checks the 13 theorems of `formal/LuaQuote.lean`.
+- `zig build comparator` also checks the 21 theorems of `formal/CanonicalPath.lean`, `formal/ToolPath.lean`, `formal/PrepareContext.lean` and `formal/JsonEscape.lean`.
+- `zig build comparator` also checks the 22 theorems of `formal/RollbackPreview.lean`.
+- `zig build comparator` also checks the 22 theorems of `formal/StagedRuntime.lean`, `formal/UnlinkIntent.lean` and `formal/ReferenceScan.lean`.
+- `zig build formal` rejects a broken variant of each `readHashed` property in `formal/`.
+- `zig build golden-cli` and `zig build build-version` run the golden command-line tests and the version check in Zig.
+  `formal/GoldenCli.lean` checks the golden label names, the difference count, the version line, and the prepare, bwrap and unshare doubles.
+  `formal/GoldenCli.tla` checks the label count, the version line, the difference count, and the prepare-ok counter in Temporal Logic of Actions.
+  When `TOOL_BIN`, `GOLDEN_REPO` or `GOLDEN_DOUBLE` is a missing absolute path, `tests/golden_cli.zig` keeps that path text after the environment map stores that path again.
+  `formal/CanonicalPath.lean` checks that a missing absolute `TOOL_BIN`, `GOLDEN_REPO` or `GOLDEN_DOUBLE` keeps its path text after the environment map stores that path again, and that a missing or existing absolute path is an arena allocation.
+  `formal/CanonicalPath.tla` checks that a missing absolute path keeps its text, that a missing absolute path is an arena allocation, and that an existing absolute path is an arena allocation, in Temporal Logic of Actions.
+  `dumpString` in `tests/golden_double.zig` escapes controls and non-ASCII characters as Python `json.dumps` does.
+  `jsonString` in `tests/golden_cli.zig` calls `dumpString`, so `ledgerEdit` and `renamePrepared` rewrite JSON with that spelling.
+  `formal/JsonEscape.lean` checks that `dumpString` writes the short escapes, lowercase `\u00XX` for other controls and U+007F, `\uXXXX` for other non-ASCII code points through U+FFFF, a surrogate pair above U+FFFF, and `\u00XX` for a byte that is not valid UTF-8.
+  `formal/JsonEscape.tla` checks those same escapes in Temporal Logic of Actions.
+  `prepare-context` in `tests/golden_double.zig` returns 1 when `linux.chmod` fails on a staged path, as the Python `prepare-context` double on develop raises when `os.chmod` fails.
+  `formal/PrepareContext.lean` checks that a failed `linux.chmod` makes `prepare-context` exit 1 and that a successful `linux.chmod` sets mode 0750.
+  `formal/PrepareContext.tla` checks that a failed `linux.chmod` leaves the exit at 1 and that a successful `linux.chmod` sets mode 0750, in Temporal Logic of Actions.
+- verify loads modules through Lmod's python output, and the builders and inuse tests start their children in Zig.
+  The Lmod double decodes Lua string escapes in a module file, then writes each name, value, module path and module name with Lua `%q` encoding.
+  Lean 4 and Temporal Logic of Actions checks cover that load, those children and that encoding.
+
+
 ## 3.6.4 (2026-12-23)
 
 ### Fixes
