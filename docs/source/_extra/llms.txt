@@ -10,3 +10,5 @@
 - [Reference](https://stackhands.github.io/eb-staged-rebuild/reference/index.html)
 - [Design](https://stackhands.github.io/eb-staged-rebuild/explanation/index.html)
 - [Source](https://github.com/stackhands/eb-staged-rebuild)
+- [Agent Skills Manifest](https://stackhands.github.io/eb-staged-rebuild/.well-known/agent-skills/index.json)
+- [Security Policy](https://stackhands.github.io/eb-staged-rebuild/.well-known/security.txt)
