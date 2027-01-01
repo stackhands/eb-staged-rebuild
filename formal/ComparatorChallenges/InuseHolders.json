@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.InuseHolders",
+  "solution_module": "InuseHolders",
+  "theorem_names": [
+    "chosen_holder_runs_at_scan",
+    "scan_follows_start_or_refusal",
+    "idle_trees_stay_unused",
+    "both_processes_finish",
+    "lock_passes_on_after_kill"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}
