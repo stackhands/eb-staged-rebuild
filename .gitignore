@@ -8,6 +8,9 @@ build/
 .pytest_cache/
 .zig-cache/
 zig-out/
+# The release workflow installs the command and its support files here.
+/out/bin/
+/out/share/
 zig-pkg/
 .golden-metadata/
 /eb_staged_rebuild/bin/
