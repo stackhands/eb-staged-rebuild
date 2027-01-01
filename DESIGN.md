@@ -55,7 +55,7 @@ The module preflight runs `eb --dry-run` against the live tree. With
 modules, such as the build dependencies of an installed toolchain, which the
 build does not install. When it marks a module `[ ]`, the preflight runs
 `eb --extended-dry-run --stop=fetch --ignore-locks`, in which EasyBuild
-resolves the dependencies as the build does and names each module it builds,
+resolves the dependencies as the build does and names each module to build,
 and leaves out the modules it does not build. The tool does not resolve
 dependencies itself. EasyBuild 5.4.2 takes an install lock in the live tree in
 that mode and keeps it; `--ignore-locks` takes none. With `bwrap`, EasyBuild
@@ -71,7 +71,7 @@ root that is the stage or the live software tree itself is refused: the live
 directory of a plan is always under the software root and never the root.
 It also has to be the install path of one of the modules the run recorded
 when it started (`module_rels`: the `--module` values and the modules the
-dry run listed for the build); a staged module file that names any other
+dry run listed for the build); a staged module file pointing to any other
 directory, such as another installed package, fails the run before a swap.
 The planner verifies that the staged install is complete. The
 planner writes a run marker into the staged install; a sealed install gets
@@ -153,7 +153,7 @@ refuses, so a later run of the same installation is rolled back first.
 the account that runs it and neither group nor others may write them; one
 that fails refuses the pass, and so does a journal that records another
 state root than the one `gc` was given. `gc` only removes the hidden retired sibling
-recorded in a journal. It never removes the stable path. The default grace, 144 hours, is an assumed longest
+recorded in a journal. It never removes the stable path. The default grace, 144 hours, allows a longest
 job of 120 hours plus a 24-hour margin. The 120 hours were not measured at a
 site; an operator sets the grace to the site's longest job plus a margin. Each
 run records its grace in the journal, and `gc` keeps the run's trees that
@@ -286,7 +286,7 @@ one is closed in this tree, or kept on purpose.
 16. Closed. `--run-id`, `--lock-timeout`, `--skip-live-check`, `--eb`, `EB_STAGED_REBUILD_EB`, `EB_STAGED_REBUILD_STATE_ROOT`, and `EB_STAGED_REBUILD_GRACE_HOURS` are documented.
 17. Closed for the collector: `gc` keeps the state-root lock until collection finishes. Intended for the rest: two state roots are two locks, even when both runs name the same live trees. One state root per live tree is the deployment rule.
 18. Closed. The explanation of `atomic_write` is its docstring.
-19. Intended. One unreadable journal makes `status` stop. A partial list would hide the broken run.
+19. Intended. One unreadable journal makes `status` stop. A partial list would omit the broken run.
 20. Intended. A crash during planning can leave prepared module files while the journal still says `building`. `resume` from `building` rebuilds that generation.
 21. Intended. `resolve` calls a directory complete when it contains install metadata, including the run marker written before publish. The marker means the tree is complete. The marker does not mean the tree is already the live path.
 22. Closed. With integration enabled, missing `eb` or Lmod fails the test. The bubblewrap case skips when that probe fails, and the documentation's contributing page says so.

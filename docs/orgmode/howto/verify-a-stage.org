@@ -25,7 +25,7 @@ export EASYBUILD_UMASK=077
 
 ** Steps
 
-1. Run the rebuild with =--verify=. It builds, and stops before the exchange:
+1. Run the rebuild with =--verify=. The build completes and stops before the exchange:
 
    #+begin_src bash
    eb-staged-rebuild run --software /opt/site/software --modules /opt/site/modules --run-id example-6 \
@@ -219,7 +219,7 @@ As the run recorded no build or temporary directories and no EESSI roots for the
 | Message                                                                                                 | Cause                                                                                                                              | What to do                                                                                          |
 |---------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------|
 | =eb-staged-rebuild: verify: elf: FILE: LIBRARY not found (no RPATH or RUNPATH)=                         | The loader would not find a library that the program or library =FILE= needs.                                                      | Build again with the dependency loaded, or with an RPATH; =(no RPATH or RUNPATH)= says it had none. |
-| =eb-staged-rebuild: verify: elf: FILE: LIBRARY resolves to PATH, outside the stage, ...=                | The library comes from somewhere a job on another node may not have, such as the build host's =/usr/lib64=, while EESSI is in use. | Build against the library of the stack.                                                             |
+| =eb-staged-rebuild: verify: elf: FILE: LIBRARY resolves to PATH, outside the stage, ...=                | The library comes from somewhere a job on another node may not have, such as the compiling node's =/usr/lib64=, while EESSI is in use. | Build against the library of the stack.                                                             |
 | =eb-staged-rebuild: verify: references: FILE: names PATH, in the build directory DIR=                   | A file outside =easybuild/= names a path in EasyBuild's build directory, which EasyBuild removes.                                  | Correct the file, or the easyconfig that wrote it, and build again.                                 |
 | =eb-staged-rebuild: verify: modules: module file REL: Lmod did not load NAME: ...=                      | Lmod refused the new module file, with its own message.                                                                            | Correct the easyconfig, and build again with a new run.                                             |
 | =eb-staged-rebuild: verify: access: INSTALL: the staged tree has mode MODE and the live tree MODE; ...= | Without =--prepare=, the new tree would change what group and other users may do with the installation.                            | Correct the modes in the generation, or let a =--prepare= program set them.                         |

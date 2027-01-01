@@ -24,7 +24,7 @@ The preview holds the state root's existing lock files without creating a state 
 A rollback that would be refused is refused with the same message and the same exit status.
 A swap intent that a one-run rollback cannot clear is refused with the same message and the same exit status, whether or not the tree is already restored.
 That message names the errno that =unlinkat= would return.
-A missing swap intent on a read-only mount is refused with Errno 30, because =unlinkat= checks the mount before it looks the name up.
+A missing swap intent on a read-only mount is refused with Errno 30: =unlinkat= checks the mount before looking up the name.
 A directory that cannot accept a write the rollback would make, such as one of mode 0555, is refused with Errno 13 and exit status 2.
 That covers the parent of the tree, of the module file and of a module link, the run directory, and the state root when a lock file is missing.
 When the closed directory is the parent of a pair of directories left at a hold name, the preview exits 2 with the same message as =rollback= and records nothing.
@@ -33,7 +33,7 @@ When a lock file is absent and the state root cannot create it, the preview name
 When that state root can accept the lock file, the preview leaves the lock file missing.
 When a state root is absent and its parent cannot create it, the preview names Errno 13 and exits 2.
 An interrupted fallback swap is read as the rollback would recover it, and the hold stays where it is.
-Undelivered ledger outbox events are read as delivered.
+Pending ledger outbox events are treated as sent.
 
 #+begin_src bash
 eb-staged-rebuild rollback --state-root /opt/site/.eb-staged-rebuild --dry-run example-3
@@ -206,7 +206,7 @@ Each further =rollback --latest= rolls back the next one; with no =complete= run
 | =eb-staged-rebuild: run RUN_ID cannot roll back MODULE_FILE: PATH holds the tree of run LATER; roll back LATER first=                                    | A later run of the same installation replaced the run's tree.                                                          | Roll back =LATER=, then this run; nothing was changed.                                  |
 | =eb-staged-rebuild: run RUN_ID cannot roll back MODULE_FILE: PATH is not the tree it published=                                                          | Something other than a run replaced the tree at the stable path, or removed its =.eb-staged-rebuild-complete=.         | Find out what is at =PATH=; nothing was changed.                                        |
 | =eb-staged-rebuild: run RUN_ID was not rolled back: N ledger event(s) not acknowledged (...); run rollback again=, exit 75                               | The run records its publications in a ledger that did not acknowledge the rollback's record.                           | Make the ledger reachable, and run the same command again; nothing was changed.         |
-| =eb-staged-rebuild: run RUN_ID rolled back; replacement kept at its retired path; N ledger event(s) not acknowledged (...); run rollback again=, exit 75 | The rollback is done, but a ledger with ="required": false= did not acknowledge its records.                           | Make the ledger reachable, and run the same command again to deliver them.              |
+| =eb-staged-rebuild: run RUN_ID rolled back; replacement kept at its retired path; N ledger event(s) not acknowledged (...); run rollback again=, exit 75 | The rollback is done, but a ledger with ="required": false= did not acknowledge its records.                           | Make the ledger reachable, and run the same command again to send them.                 |
 | =eb-staged-rebuild: no journal at PATH=                                                                                                                  | No run of that name in that state root.                                                                                | Check the name with =status=, and the state root.                                       |
 | =eb-staged-rebuild: journal PATH belongs to uid N, not to uid M, which runs this command; it is not read=, or the same for =run directory PATH= | The journal names the programs the command runs, and another user could have changed this one. | Compare the journal with what the run was given; then =chown= it to the account that runs the tool, or =chmod go-w= it and its directory. |
 | =eb-staged-rebuild: journal PATH has mode MODE, which lets group or others write it; it is not read. ...=, or the same for =run directory PATH= | The journal names the programs the command runs, and another user could have changed this one. | Compare the journal with what the run was given; then =chown= it to the account that runs the tool, or =chmod go-w= it and its directory. |

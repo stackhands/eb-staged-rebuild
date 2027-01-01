@@ -33,16 +33,16 @@ give back    local/software/demo/1  ->  base/software/demo/1
 Taking over builds the new tree as a generation inside the same software tree, at =software/NAME/.VERSION.RUN_ID=, and points the link at it.
 The hidden sibling keeps the generation on the same file system and under the same CPU-target tree as the link, and the leading dot keeps it from being a module name that Lmod or EasyBuild lists.
 Giving back points the link at the base tree again; the generation stays where it is, and =gc= collects it by the rules that cover every hidden tree, the grace period, the usage log and =--check-in-use=.
-The consumer built before either change never needs a rebuild, because the path in its =RPATH= keeps its meaning.
+The consumer built before either change never needs a rebuild; the path in its =RPATH= keeps its meaning.
 
-The build records the live path as its own prefix: the staged tree names the generation path while it builds, and =run= rewrites that path to the live path before the link moves, so the files of the generation name =software/NAME/VERSION=.
+The build records the live path as its own prefix: the staged tree names the generation path during compilation, and =run= rewrites that path to the live path before the link moves, so the files of the generation name =software/NAME/VERSION=.
 The =bwrap= backend binds the real path over a temporary one, and cannot mount on a symbolic link, so =run= refuses it for a forwarder and names =--backend installpath=, where the rewrite does the work.
 
 ** Why the stable path stays a link
 
 Several production parallel file systems refuse =renameat2(RENAME_EXCHANGE)=; IBM Spectrum Scale (GPFS) returns =EINVAL=.
 The fallback for a directory and a link is three ordinary renames, and =software/NAME/VERSION= is missing between the first two.
-A process that starts then fails to load the library, or falls through to a later entry of its run path and silently runs another copy.
+A process that starts then fails to load the library, or falls through to a later entry of its run path and runs another copy without warning.
 A rename of a new link over an old one is the one operation measured atomic on such a file system, and seen from a second node within 0.3 s without the name ever missing.
 So =forward= and the take over by =run= only ever replace a link by a link, and =forward= refuses a live path that is a real directory unless =--convert-directory= states that no process uses the path.
 
@@ -126,7 +126,7 @@ The comparison is wider than any one consumer needs.
 A library can lose a symbol that nothing installed calls, or grow a data symbol that no installed program copies.
 =--consumer FILE= narrows it to the files that matter, executables or libraries that use =OLD=.
 A symbol that =NEW= lacks counts when a consumer imports it, that is when it is undefined in the consumer's dynamic symbol table or filled by a copy relocation.
-A data symbol whose size changed counts when a consumer holds a copy relocation for it, because the loader copies the symbol into the consumer's own data at the size recorded when the consumer was linked, so a consumer that holds a copy of the old size breaks, while one that reaches the symbol through the global offset table follows the new size.
+A data symbol whose size changed counts when a consumer holds a copy relocation for it; the loader copies the symbol into the consumer's own data at the size recorded when the consumer was linked, so a consumer that holds a copy of the old size breaks, while one that reaches the symbol through the global offset table follows the new size.
 The sizes that no consumer copies are listed and do not change the result.
 Names are matched without the SONAME and the symbol version, so a consumer that imports a name from another library still counts it.
 A missing library and a missing symbol version count whatever the consumers import.
@@ -137,7 +137,7 @@ A forwarder exposes the base tree's =pkg-config=, =*-config=, libtool and CMake 
 A consumer whose build takes its link flags from them records the base path first, and never follows a switch.
 The guard is EasyBuild's own =--rpath-filter=, with a pattern for the base tree of each forwarded module added, and the two default patterns =/lib.*,/usr.*= repeated, since the option replaces them.
 =forward --print-rpath-filter= prints that value for the forwarders of a state root, so a wrapper can export =EASYBUILD_RPATH_FILTER=.
-Judge coverage from the file each needed library resolves to, for instance with =ldd= or =LD_DEBUG=libs=, and not from the presence of a run-path entry: an entry that names the local path does not mean the library came through it.
+Judge coverage from the file each needed library resolves to, for instance with =ldd= or =LD_DEBUG=libs=, and not from the presence of a run-path entry: an entry listing the local path does not mean the library came through it.
 
 ** The table of forwarders
 
