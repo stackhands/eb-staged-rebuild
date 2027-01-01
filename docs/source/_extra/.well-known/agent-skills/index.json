@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "eb-staged-rebuild",
+      "type": "skill-md",
+      "description": "Rebuild an installation beside the live one and swap it in, for a stack outside CernVM-FS that jobs read during the rebuild",
+      "url": "https://stackhands.github.io/eb-staged-rebuild/.well-known/agent-skills/eb-staged-rebuild/SKILL.md",
+      "digest": "sha256:fea5d6215ec97952fdcc1357f14f215a90783de85579b796a63dd53e76385bbe"
+    }
+  ]
+}

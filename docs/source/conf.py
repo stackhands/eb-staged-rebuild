@@ -50,7 +50,7 @@ extensions = [
 # exported Org pages are reStructuredText.
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
 myst_enable_extensions = ["colon_fence", "deflist", "fieldlist"]
-exclude_patterns = []
+exclude_patterns = ["_extra"]
 templates_path = ["_templates"]
 
 # Every cross-reference must resolve: sphinx-build runs with -W -n.
@@ -274,7 +274,7 @@ def setup(app):
 # local:begin
 extensions.append("stackhands_a11y")
 
-html_extra_path = ["robots.txt", "llms.txt"]
+html_extra_path = ["_extra"]
 
 
 def _manual_preview(app, pagename, templatename, context, doctree):
