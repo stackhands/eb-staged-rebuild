@@ -42,7 +42,8 @@ fn octal(b: u8) bool {
     return b >= '0' and b <= '7';
 }
 
-fn unescape(a: Allocator, field: []const u8) []const u8 {
+/// `field` with each octal escape of mountinfo and maps decoded to its byte.
+pub fn unescape(a: Allocator, field: []const u8) []const u8 {
     if (std.mem.findScalar(u8, field, '\\') == null) return field;
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
@@ -149,7 +150,8 @@ fn readlink(a: Allocator, path: []const u8, limit: usize) LinkRead {
     return .{ .got = .{ .path = a.dupe(u8, buf[0..n]) catch oom(), .filled = n == buf.len } };
 }
 
-const Id = struct { dev: u64, ino: u64 };
+/// A device and an inode.
+pub const Id = struct { dev: u64, ino: u64 };
 
 /// Test-only errno for the overlong-path check. `SUCCESS` runs the check.
 const seam = if (builtin.is_test) struct {
@@ -527,7 +529,7 @@ fn numbers(a: Allocator, directory: []const u8) Listing {
 
 /// The pathname of a /proc/PID/maps line: what follows its first five
 /// fields, or null when nothing does.
-fn mapped(line: []const u8) ?[]const u8 {
+pub fn mapped(line: []const u8) ?[]const u8 {
     var i: usize = 0;
     for (0..5) |_| {
         while (i < line.len and std.ascii.isWhitespace(line[i])) i += 1;
@@ -547,7 +549,8 @@ fn parseMapDev(token: []const u8) ?u64 {
     return (@as(u64, major) << 32) | minor;
 }
 
-fn mapDevIno(line: []const u8) ?Id {
+/// The device and inode of a /proc/PID/maps line, or null when the line lacks them.
+pub fn mapDevIno(line: []const u8) ?Id {
     var i: usize = 0;
     var dev: ?u64 = null;
     var ino: ?u64 = null;
@@ -998,12 +1001,12 @@ pub fn classify(a: Allocator, trees: []const []const u8, procs: []const Proc) Cl
 }
 
 /// The pid-independent fields of /proc/PID/stat that holders reads.
-const StatFields = struct { flags: u64, start_ticks: u64 };
+pub const StatFields = struct { flags: u64, start_ticks: u64 };
 
 /// `flags` (field 9) and `starttime` (field 22) of a /proc/PID/stat line. The
 /// command name, field 2, sits in parentheses and may hold spaces and
 /// parentheses, so the fields count from the last closing one.
-fn parseStat(text: []const u8) ?StatFields {
+pub fn parseStat(text: []const u8) ?StatFields {
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
     var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
     var index: usize = 0;
@@ -1019,10 +1022,11 @@ fn parseStat(text: []const u8) ?StatFields {
     return null;
 }
 
-const Status = struct { name: []const u8, uid: u32 };
+/// The Name and the real user id of a /proc/PID/status text.
+pub const Status = struct { name: []const u8, uid: u32 };
 
 /// The `Name` and the real user id of a /proc/PID/status text.
-fn parseStatus(text: []const u8) ?Status {
+pub fn parseStatus(text: []const u8) ?Status {
     var name: ?[]const u8 = null;
     var uid: ?u32 = null;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -1037,7 +1041,7 @@ fn parseStatus(text: []const u8) ?Status {
 }
 
 /// The boot time in seconds since the epoch from the text of /proc/stat.
-fn bootTime(text: []const u8) ?f64 {
+pub fn bootTime(text: []const u8) ?f64 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!startsWith(line, "btime ")) continue;
@@ -1559,93 +1563,112 @@ test "a maps line names the file after its first five fields" {
     try std.testing.expect(mapped("") == null);
 }
 
-/// Python, whose working directory is inside the tree and too long for
-/// readlink(2). A shell's `cd` refuses that path. It writes "ready" and waits.
-const long_cwd_script =
-    \\import errno, os, sys, time
-    \\os.chdir(sys.argv[1])
-    \\name = "d" * 180
-    \\for _ in range(25):
-    \\    os.mkdir(name)
-    \\    os.chdir(name)
-    \\try:
-    \\    os.readlink("/proc/self/cwd")
-    \\except OSError as err:
-    \\    if err.errno != errno.ENAMETOOLONG:
-    \\        raise
-    \\else:
-    \\    sys.exit(2)
-    \\sys.stdout.write("ready\n")
-    \\sys.stdout.flush()
-    \\time.sleep(60)
-;
-
-fn holdLongCwd(tree: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
-    _ = linux.dup2(wr, 1);
-    _ = linux.close(wr);
-    _ = linux.close(rd);
-    const argv = [_:null]?[*:0]const u8{ "python3", "-c", long_cwd_script, tree };
-    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
-    _ = linux.execve("/usr/bin/python3", &argv, &envp);
-    linux.exit_group(127);
+fn childFail(code: u8) noreturn {
+    linux.exit_group(code);
 }
 
-/// Python opens a regular file under the first tree and execs a binary under
-/// the second, both longer than one page, then leaves the working directory
-/// at `/`. `sys.argv[3]` is the execveat syscall number. It writes "ready"
-/// before the exec.
-const long_file_script =
-    \\import ctypes, errno, os, shutil, sys
-    \\nr = int(sys.argv[3])
-    \\name = "d" * 180
-    \\def deep(root):
-    \\    os.chdir(root)
-    \\    for _ in range(25):
-    \\        os.mkdir(name)
-    \\        os.chdir(name)
-    \\    try:
-    \\        os.readlink("/proc/self/cwd")
-    \\    except OSError as err:
-    \\        if err.errno != errno.ENAMETOOLONG:
-    \\            raise
-    \\    else:
-    \\        sys.exit(2)
-    \\deep(sys.argv[1])
-    \\fd = os.open("held", os.O_CREAT | os.O_RDWR, 0o644)
-    \\os.set_inheritable(fd, True)
-    \\os.write(fd, b"x")
-    \\deep(sys.argv[2])
-    \\shutil.copy("/bin/sleep", "heldbin")
-    \\os.chmod("heldbin", 0o755)
-    \\binfd = os.open("heldbin", os.O_PATH | os.O_CLOEXEC)
-    \\os.chdir("/")
-    \\try:
-    \\    os.readlink("/proc/self/fd/%d" % fd)
-    \\except OSError as err:
-    \\    if err.errno != errno.ENAMETOOLONG:
-    \\        raise
-    \\else:
-    \\    sys.exit(3)
-    \\if os.readlink("/proc/self/cwd") != "/":
-    \\    sys.exit(4)
-    \\sys.stdout.write("ready\n")
-    \\sys.stdout.flush()
-    \\libc = ctypes.CDLL(None, use_errno=True)
-    \\libc.syscall.restype = ctypes.c_long
-    \\argv = (ctypes.c_char_p * 3)(b"heldbin", b"60", None)
-    \\envp = (ctypes.c_char_p * 2)(b"PATH=/usr/bin:/bin", None)
-    \\libc.syscall(nr, binfd, b"", argv, envp, 0x1000)
-    \\sys.exit(127)
-;
+fn childWrite(fd: linux.fd_t, bytes: []const u8) void {
+    sys.writeAll(fd, bytes) catch childFail(1);
+}
 
-fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, nr: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+fn descendLong(root: [*:0]const u8) void {
+    if (linux.errno(linux.chdir(root)) != .SUCCESS) childFail(2);
+    var name: [181:0]u8 = undefined;
+    @memset(name[0..180], 'd');
+    name[180] = 0;
+    var k: usize = 0;
+    while (k < 25) : (k += 1) {
+        if (linux.errno(linux.mkdirat(linux.AT.FDCWD, &name, 0o755)) != .SUCCESS) childFail(2);
+        if (linux.errno(linux.chdir(&name)) != .SUCCESS) childFail(2);
+    }
+    if (!procPathTooLong("/proc/self/cwd")) childFail(2);
+}
+
+fn procPathTooLong(path: [*:0]const u8) bool {
+    var storage: [sys.path_max]u8 = undefined;
+    const n = linux.readlinkat(linux.AT.FDCWD, path, &storage, storage.len);
+    const e = linux.errno(n);
+    if (e == .NAMETOOLONG) return true;
+    return e == .SUCCESS and n >= storage.len;
+}
+
+fn linkTooLong(fd: linux.fd_t) bool {
+    var buf: [sys.path_max:0]u8 = undefined;
+    var tmp: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&tmp, "/proc/self/fd/{d}", .{fd}) catch return false;
+    const path = sys.z(&buf, text) catch return false;
+    return procPathTooLong(path.ptr);
+}
+
+fn sleepForever() noreturn {
+    while (true) {
+        var req: linux.timespec = .{ .sec = 60, .nsec = 0 };
+        _ = linux.nanosleep(&req, null);
+    }
+}
+
+/// Asks the kernel to send `SIGKILL` to this process when `parent` dies.
+/// Exits with status 1 when that call fails or when `parent` is already gone.
+fn dieWithParent(parent: linux.pid_t) void {
+    const rc = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @intCast(@backingInt(linux.SIG.KILL)), 0, 0, 0);
+    if (linux.errno(rc) != .SUCCESS) childFail(1);
+    if (linux.getppid() != parent) childFail(1);
+}
+
+/// The working directory is inside the tree and too long for readlink(2).
+/// A shell's `cd` refuses that path, so this child descends in Zig.
+/// It writes "ready" and waits.
+fn holdLongCwd(tree: [*:0]const u8, parent: linux.pid_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    dieWithParent(parent);
     _ = linux.dup2(wr, 1);
     _ = linux.close(wr);
     _ = linux.close(rd);
-    const argv = [_:null]?[*:0]const u8{ "python3", "-c", long_file_script, file_tree, exe_tree, nr };
+    descendLong(tree);
+    childWrite(1, "ready\n");
+    sleepForever();
+}
+
+/// Opens a regular file under the first tree and execs a copy of the binary
+/// `src` under the second, both longer than one page, then leaves the working
+/// directory at `/`. It writes "ready" before the exec, and the binary writes
+/// "exec\n" once it runs.
+fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, src: linux.fd_t, parent: linux.pid_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    dieWithParent(parent);
+    _ = linux.dup2(wr, 1);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    descendLong(file_tree);
+    const held = linux.openat(linux.AT.FDCWD, "held", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    if (linux.errno(held) != .SUCCESS) childFail(3);
+    const fd: linux.fd_t = @intCast(held);
+    childWrite(fd, "x");
+    descendLong(exe_tree);
+    const dst = linux.openat(linux.AT.FDCWD, "heldbin", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o755);
+    if (linux.errno(dst) != .SUCCESS) childFail(3);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.read(src, &buf, buf.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) childFail(3);
+        if (n == 0) break;
+        childWrite(@intCast(dst), buf[0..n]);
+    }
+    _ = linux.close(src);
+    if (linux.errno(linux.fchmod(@intCast(dst), 0o755)) != .SUCCESS) childFail(3);
+    _ = linux.close(@intCast(dst));
+    const binfd = linux.openat(linux.AT.FDCWD, "heldbin", .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(binfd) != .SUCCESS) childFail(3);
+    if (linux.errno(linux.chdir("/")) != .SUCCESS) childFail(4);
+    if (!linkTooLong(fd)) childFail(3);
+    var cwd_buf: [8]u8 = undefined;
+    const cwd_n = linux.readlinkat(linux.AT.FDCWD, "/proc/self/cwd", &cwd_buf, cwd_buf.len);
+    if (linux.errno(cwd_n) != .SUCCESS or cwd_n != 1 or cwd_buf[0] != '/') childFail(4);
+    childWrite(1, "ready\n");
+    const argv = [_:null]?[*:0]const u8{ "heldbin", "hold" };
     const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
-    _ = linux.execve("/usr/bin/python3", &argv, &envp);
-    linux.exit_group(127);
+    // EMPTY_PATH runs the O_PATH file. The real path is longer than PATH_MAX.
+    _ = linux.execveat(@intCast(binfd), "", &argv, &envp, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
+    childFail(127);
 }
 
 fn procLinkTooLong(pid: linux.pid_t, what: []const u8) bool {
@@ -1661,7 +1684,27 @@ fn procLinkTooLong(pid: linux.pid_t, what: []const u8) bool {
     return false;
 }
 
+/// Waits for and takes the lock that lets one in-use test at a time run
+/// across all test processes. `users` reads every process on this node and
+/// keeps every tree for an overlong path on another device or deeper than
+/// `path_max` components, so a holder of one test would mark the trees of
+/// another. The lock is on `/tmp`, where these tests make their trees.
+fn lockScans() !linux.fd_t {
+    const fd = try sys.openat(fsx.cwd, "/tmp", .{ .DIRECTORY = true }, 0);
+    errdefer sys.close(fd);
+    try common.state.lockExclusive(fd, null);
+    return fd;
+}
+
+/// Releases the lock of `lockScans`, also when a child still has the descriptor.
+fn unlockScans(fd: linux.fd_t) void {
+    _ = linux.flock(fd, std.posix.LOCK.UN);
+    sys.close(fd);
+}
+
 test "a working directory longer than one memory page still marks its tree in use" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-long-");
     const other = try fsx.mkdtemp(gpa, "/tmp", "inuse-free-");
@@ -1682,9 +1725,10 @@ test "a working directory longer than one memory page still marks its tree in us
     defer sys.close(ends[0]);
     defer sys.close(ends[1]);
     var tree_z: [sys.path_max:0]u8 = undefined;
+    const parent = linux.getpid();
     const raw = linux.fork();
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
-    if (raw == 0) holdLongCwd((try sys.z(&tree_z, tree)).ptr, ends[1], ends[0]);
+    if (raw == 0) holdLongCwd((try sys.z(&tree_z, tree)).ptr, parent, ends[1], ends[0]);
     child = @intCast(raw);
     sys.close(ends[1]);
     ends[1] = -1;
@@ -1705,6 +1749,8 @@ test "a working directory longer than one memory page still marks its tree in us
 }
 
 test "an open file and an executable longer than one memory page still mark their trees in use" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const file_tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-held-");
     const exe_tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-exe-");
@@ -1727,13 +1773,15 @@ test "an open file and an executable longer than one memory page still mark thei
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
     defer sys.close(ends[0]);
     defer sys.close(ends[1]);
-    var nr_buf: [16]u8 = undefined;
-    const nr = std.mem.printSentinel(&nr_buf, "{d}", .{@backingInt(linux.SYS.execveat)}, 0) catch unreachable;
     var file_z: [sys.path_max:0]u8 = undefined;
     var exe_z: [sys.path_max:0]u8 = undefined;
+    // The host's sleep may exit when its own path is too long.
+    const program = try sys.openat(fsx.cwd, @import("build_options").builders_child, .{ .ACCMODE = .RDONLY }, 0);
+    defer sys.close(program);
+    const parent = linux.getpid();
     const raw = linux.fork();
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
-    if (raw == 0) holdLongFile((try sys.z(&file_z, file_tree)).ptr, (try sys.z(&exe_z, exe_tree)).ptr, nr.ptr, ends[1], ends[0]);
+    if (raw == 0) holdLongFile((try sys.z(&file_z, file_tree)).ptr, (try sys.z(&exe_z, exe_tree)).ptr, program, parent, ends[1], ends[0]);
     child = @intCast(raw);
     sys.close(ends[1]);
     ends[1] = -1;
@@ -1745,18 +1793,25 @@ test "an open file and an executable longer than one memory page still mark thei
         n += k;
     }
     try std.testing.expectEqualStrings("ready\n", &got);
-    // The working directory is already `/`. Wait until the exec'd binary's
-    // path is the long one, so the scan is not looking at Python.
-    var spins: usize = 0;
-    while (!procLinkTooLong(child, "exe")) : (spins += 1) {
-        var st: i32 = 0;
-        const wr = try sys.call(linux.waitpid, .{ child, &st, linux.W.NOHANG });
-        if (wr != 0) return error.TestUnexpectedResult;
-        if (spins == 1000000) return error.TestUnexpectedResult;
+    // The working directory is already `/`. The binary reports once it runs,
+    // so the scan is not looking at the process before exec.
+    var started: [5]u8 = undefined;
+    n = 0;
+    while (n < started.len) {
+        const k = try sys.read(ends[0], started[n..]);
+        if (k == 0) return error.TestUnexpectedResult;
+        n += k;
     }
+    try std.testing.expectEqualStrings("exec\n", &started);
+    try std.testing.expect(procLinkTooLong(child, "exe"));
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const found = users(arena.allocator(), arena.allocator(), &.{ file_tree, exe_tree, other });
+    var status: i32 = 0;
+    if (try sys.call(linux.waitpid, .{ child, &status, linux.W.NOHANG }) != 0) {
+        child = 0;
+        return error.TestUnexpectedResult;
+    }
     const file_why = found[0] orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, file_why, "has a file open in it") != null);
     const exe_why = found[1] orelse return error.TestExpectedEqual;
@@ -1765,6 +1820,8 @@ test "an open file and an executable longer than one memory page still mark thei
 }
 
 test "a truncated path to an open file marks that tree and leaves another unused" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-file-");
     const other = try fsx.mkdtemp(gpa, "/tmp", "inuse-idle-");
@@ -1793,48 +1850,72 @@ test "a truncated path to an open file marks that tree and leaves another unused
     try std.testing.expect(found[1] == null);
 }
 
-/// Private tmpfs on argv[1], then an open file longer than one page. cwd is `/`.
+fn xdevDenied(e: linux.E) bool {
+    return e == .PERM or e == .ACCES;
+}
+
+fn xdevGiveUp(e: linux.E, code: u8) noreturn {
+    if (xdevDenied(e) or (code == 2 and e == .NOSPC)) childFail(77);
+    childFail(code);
+}
+
+fn xdevWriteId(path: [*:0]const u8, text: []const u8) void {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) childFail(if (xdevDenied(e)) 77 else 8);
+    const fd: linux.fd_t = @intCast(rc);
+    var rest = text;
+    while (rest.len > 0) {
+        const n = linux.write(fd, rest.ptr, rest.len);
+        const we = linux.errno(n);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) childFail(if (xdevDenied(we)) 77 else 8);
+        rest = rest[n..];
+    }
+    _ = linux.close(fd);
+}
+
+/// Private tmpfs on `mnt`, then an open file longer than one page. The working directory is `/`.
 /// A refused user or mount namespace exits 77 before "ready": EPERM or EACCES
 /// from unshare, setgroups, uid_map, gid_map, or mount, and ENOSPC from
 /// unshare of a user namespace when that limit is zero. Any other setup
 /// error keeps its own status.
-const xdev_script =
-    \\import ctypes, errno, os, sys, time
-    \\c = ctypes.CDLL(None, use_errno=True)
-    \\u, g, m = sys.argv[2], sys.argv[3], sys.argv[1]
-    \\def denied(err):
-    \\    return err in (errno.EPERM, errno.EACCES)
-    \\def give_up(code):
-    \\    err = ctypes.get_errno()
-    \\    if denied(err) or (code == 2 and err == errno.ENOSPC):
-    \\        sys.exit(77)
-    \\    sys.exit(code)
-    \\def write_id(path, text):
-    \\    try:
-    \\        f = open(path, "w")
-    \\        f.write(text)
-    \\        f.close()
-    \\    except OSError as err:
-    \\        sys.exit(77 if denied(err.errno) else 8)
-    \\if c.unshare(0x10000000): give_up(2)
-    \\write_id("/proc/self/setgroups", "deny")
-    \\write_id("/proc/self/uid_map", "0 %s 1\n" % u)
-    \\write_id("/proc/self/gid_map", "0 %s 1\n" % g)
-    \\if c.unshare(0x20000): give_up(3)
-    \\if c.mount(b"none", b"/", None, 16384 | (1 << 18), None): give_up(4)
-    \\if c.mount(b"tmpfs", m.encode(), b"tmpfs", 0, None): give_up(5)
-    \\os.chdir(m)
-    \\n = "d" * 180
-    \\for _ in range(25):
-    \\    os.mkdir(n); os.chdir(n)
-    \\fd = os.open("held", os.O_CREAT | os.O_RDWR, 0o644)
-    \\os.chdir("/")
-    \\try: os.readlink("/proc/self/fd/%d" % fd)
-    \\except OSError as e:
-    \\    if e.errno != errno.ENAMETOOLONG: sys.exit(6)
-    \\else: sys.exit(6)
-    \\sys.stdout.write("ready\n"); sys.stdout.flush(); time.sleep(60)
-;
+fn holdXdev(mnt: [*:0]const u8, uid: [*:0]const u8, gid: [*:0]const u8, parent: linux.pid_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    dieWithParent(parent);
+    _ = linux.dup2(wr, 1);
+    _ = linux.close(wr);
+    _ = linux.close(rd);
+    const us = linux.errno(linux.unshare(linux.CLONE.NEWUSER));
+    if (us != .SUCCESS) xdevGiveUp(us, 2);
+    xdevWriteId("/proc/self/setgroups", "deny");
+    var map_buf: [64]u8 = undefined;
+    const uid_map = std.fmt.bufPrint(&map_buf, "0 {s} 1\n", .{std.mem.span(uid)}) catch childFail(8);
+    xdevWriteId("/proc/self/uid_map", uid_map);
+    var gid_buf: [64]u8 = undefined;
+    const gid_map = std.fmt.bufPrint(&gid_buf, "0 {s} 1\n", .{std.mem.span(gid)}) catch childFail(8);
+    xdevWriteId("/proc/self/gid_map", gid_map);
+    const ms = linux.errno(linux.unshare(linux.CLONE.NEWNS));
+    if (ms != .SUCCESS) xdevGiveUp(ms, 3);
+    const priv = linux.errno(linux.mount("none", "/", null, linux.MS.REC | linux.MS.PRIVATE, 0));
+    if (priv != .SUCCESS) xdevGiveUp(priv, 4);
+    const tmpfs = linux.errno(linux.mount("tmpfs", mnt, "tmpfs", 0, 0));
+    if (tmpfs != .SUCCESS) xdevGiveUp(tmpfs, 5);
+    if (linux.errno(linux.chdir(mnt)) != .SUCCESS) childFail(5);
+    var name: [181:0]u8 = undefined;
+    @memset(name[0..180], 'd');
+    name[180] = 0;
+    var k: usize = 0;
+    while (k < 25) : (k += 1) {
+        if (linux.errno(linux.mkdirat(linux.AT.FDCWD, &name, 0o755)) != .SUCCESS) childFail(5);
+        if (linux.errno(linux.chdir(&name)) != .SUCCESS) childFail(5);
+    }
+    const held = linux.openat(linux.AT.FDCWD, "held", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    if (linux.errno(held) != .SUCCESS) childFail(6);
+    if (linux.errno(linux.chdir("/")) != .SUCCESS) childFail(6);
+    if (!linkTooLong(@intCast(held))) childFail(6);
+    childWrite(1, "ready\n");
+    sleepForever();
+}
 
 /// Helper status when namespace setup was refused. Every other status fails.
 const xdev_refused: u8 = 77;
@@ -1851,16 +1932,6 @@ fn exitedCode(pid: linux.pid_t) !?u8 {
     }
 }
 
-fn holdXdev(mnt: [*:0]const u8, uid: [*:0]const u8, gid: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
-    _ = linux.dup2(wr, 1);
-    _ = linux.close(wr);
-    _ = linux.close(rd);
-    const argv = [_:null]?[*:0]const u8{ "python3", "-c", xdev_script, mnt, uid, gid };
-    const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
-    _ = linux.execve("/usr/bin/python3", &argv, &envp);
-    linux.exit_group(127);
-}
-
 fn makeDir(path: []const u8) !void {
     var zb: [sys.path_max:0]u8 = undefined;
     const z = try sys.z(&zb, path);
@@ -1868,6 +1939,8 @@ fn makeDir(path: []const u8) !void {
 }
 
 test "an overlong open file on a different device keeps the tree" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const tree = try fsx.mkdtemp(gpa, "/tmp", "inuse-xdev-");
     var child: linux.pid_t = 0;
@@ -1892,9 +1965,10 @@ test "an overlong open file on a different device keeps the tree" {
     var gid_buf: [32]u8 = undefined;
     const uid = std.mem.printSentinel(&uid_buf, "{d}", .{linux.getuid()}, 0) catch unreachable;
     const gid = std.mem.printSentinel(&gid_buf, "{d}", .{linux.getgid()}, 0) catch unreachable;
+    const parent = linux.getpid();
     const raw = linux.fork();
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
-    if (raw == 0) holdXdev((try sys.z(&mnt_z, mnt)).ptr, uid.ptr, gid.ptr, ends[1], ends[0]);
+    if (raw == 0) holdXdev((try sys.z(&mnt_z, mnt)).ptr, uid.ptr, gid.ptr, parent, ends[1], ends[0]);
     child = @intCast(raw);
     sys.close(ends[1]);
     ends[1] = -1;
@@ -1934,6 +2008,8 @@ test "an overlong open file on a different device keeps the tree" {
 }
 
 test "a filled buffer cut inside a shorter neighbour's name keeps both trees" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const base = try fsx.mkdtemp(gpa, "/tmp", "inuse-cut-");
     const short = try std.fmt.allocPrint(gpa, "{s}/abcd", .{base});
@@ -1969,6 +2045,8 @@ fn expectUse(why: ?[]const u8) !void {
 }
 
 test "an error from the overlong check keeps the tree unless the process or path is gone" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const home = try fsx.mkdtemp(gpa, "/tmp", "inuse-err-");
     const idle = try fsx.mkdtemp(gpa, "/tmp", "inuse-idle-");
@@ -2059,7 +2137,8 @@ fn removeNest(root_path: []const u8, levels: usize) void {
     }
 }
 
-fn holdDeepCwd(dir: linux.fd_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+fn holdDeepCwd(dir: linux.fd_t, parent: linux.pid_t, wr: linux.fd_t, rd: linux.fd_t) noreturn {
+    dieWithParent(parent);
     if (linux.errno(linux.fchdir(dir)) != .SUCCESS) linux.exit_group(2);
     _ = linux.close(dir);
     if (linux.errno(linux.dup2(wr, 1)) != .SUCCESS) linux.exit_group(3);
@@ -2103,6 +2182,8 @@ fn expectSameDevice(pid: linux.pid_t, what: []const u8, tree: []const u8) !void 
 }
 
 test "a same-device path deeper than path_max components keeps the tree" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     var lim: linux.rlimit = undefined;
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &lim)));
@@ -2157,9 +2238,10 @@ test "a same-device path deeper than path_max components keeps the tree" {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&ends, .{ .CLOEXEC = true })));
     defer sys.close(ends[0]);
     defer sys.close(ends[1]);
+    const parent = linux.getpid();
     const raw = linux.fork();
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
-    if (raw == 0) holdDeepCwd(deep_fd.?, ends[1], ends[0]);
+    if (raw == 0) holdDeepCwd(deep_fd.?, parent, ends[1], ends[0]);
     child = @intCast(raw);
     sys.close(deep_fd.?);
     deep_fd = null;
@@ -2310,6 +2392,8 @@ test "a find fifty directories down closes its ancestors with a descriptor open 
 }
 
 test "a walk that reaches path_max returns NameTooLong and closes every descriptor" {
+    const scans = try lockScans();
+    defer unlockScans(scans);
     const gpa = std.testing.allocator;
     const levels: usize = sys.path_max;
     const saved = try raiseNofile(sys.path_max + 1024);

@@ -43,12 +43,17 @@ The temporary directories are =--tmpdir=, =EASYBUILD_TMPDIR=, =TMPDIR= and =/tmp
 
 A file outside =easybuild/= that names a path in a build directory or in an EasyBuild temporary directory is a problem.
 So is an =RPATH= or =RUNPATH= entry, a symbolic link, or a new module file that names a path in any of these directories.
-Paths under the state root and the live software and module trees are exempt, and files larger than 64 MiB are not read.
+Paths under the state root and the live software and module trees are exempt.
+A file of exactly 64 MiB is scanned.
+The bytes after the first 64 MiB of a larger file are not scanned.
+A prepared module file is read in 64 KiB chunks up to 1 GiB.
+That read is what the sha256 and the reference scan use.
+A module file longer than 1 GiB is refused.
 Other temporary paths in a file, such as the socket directory of a program under =/tmp=, are not problems.
 
 *** modules
 
-Each new module file is loaded with =$LMOD_CMD bash load NAME=, in the environment of the command without =LOADEDMODULES=, =_LMFILES_= and Lmod's module table, with =LMOD_IGNORE_CACHE=1=, and with the generation's module directory first on =MODULEPATH=, then the live one, then the entries =MODULEPATH= had.
+Each new module file is loaded with =$LMOD_CMD python load NAME=, in the environment of the command without =LOADEDMODULES=, =_LMFILES_= and Lmod's module table, with =LMOD_IGNORE_CACHE=1=, and with the generation's module directory first on =MODULEPATH=, then the live one, then the entries =MODULEPATH= had.
 The load must exit 0 within 120 seconds, =_LMFILES_= must list the new module file, and each =EBROOT*= that it sets must be a directory, once the stable paths in it are read as the generation's.
 Without =LMOD_CMD= the check is skipped, and the report says so.
 

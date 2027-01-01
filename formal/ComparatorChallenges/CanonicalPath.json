@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.CanonicalPath",
+  "solution_module": "CanonicalPath",
+  "theorem_names": [
+    "missing_absolute_tool_bin_keeps_its_path",
+    "missing_absolute_golden_repo_keeps_its_path",
+    "missing_absolute_golden_double_keeps_its_path",
+    "missing_absolute_path_is_arena_owned",
+    "existing_absolute_path_is_arena_owned"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

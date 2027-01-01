@@ -10,6 +10,37 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  formal:
+    name: Lean proofs and TLA+ models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: true
+      - name: Verify Lean and TLC before running the models
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst
+          echo '47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  lean-4.34.1-linux.tar.zst' | sha256sum --check
+          tar --zstd -xf lean-4.34.1-linux.tar.zst
+          echo "$RUNNER_TEMP/lean-4.34.1-linux/bin" >> "$GITHUB_PATH"
+          # tlaplus replaces the v1.8.0 release asset on every master build.
+          # A published Open VSX version of its VS Code extension keeps one jar.
+          curl -fsSL --retry 3 -o vscode-tlaplus.vsix https://open-vsx.org/api/tlaplus/vscode-ide/2026.12.270157/file/tlaplus.vscode-ide-2026.12.270157.vsix
+          echo '3e975d57b546e42b8e83f65a973ba39dd21e7504995bfa831b787cca069abca6  vscode-tlaplus.vsix' | sha256sum --check
+          unzip -p vscode-tlaplus.vsix extension/tools/tla2tools.jar > tla2tools.jar
+          echo '660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  tla2tools.jar' | sha256sum --check
+      - name: Check the proofs, models and negative controls
+        run: |
+          grep -Fx 'leanprover/lean4:v4.34.1' formal/lean-toolchain
+          lean --version
+          zig build formal -j2 -Dtla2tools="$RUNNER_TEMP/tla2tools.jar" --summary all
+
   build-zig:
     # One x86_64 release binary, shared with the host tests, integration, and docs.
     runs-on: ubuntu-latest
@@ -26,7 +57,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zig-release-x86_64
-          path: zig-out/bin/eb-staged-rebuild
+          path: |
+            zig-out/bin/eb-staged-rebuild
+            zig-out/bin/fake-lmod
           if-no-files-found: error
 
   zig:
@@ -49,9 +82,9 @@ jobs:
         with:
           version: 0.17.1
           use-cache: true
-      - run: zig fmt --check build.zig build.zig.zon zig
+      - run: zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig tests/builders_child.zig tests/fake_lmod.zig formal/comparator_check.zig
       - name: fuse3 before the zig tests that compile faultfs
-        run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config shellcheck bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config bubblewrap
       - name: user namespaces for the userns backend
         # Ubuntu's AppArmor refuses them to unconfined programs such as unshare.
         run: |
@@ -59,13 +92,15 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - run: zig build test --summary all
+      - name: bounded fuzz tests
+        run: zig build fuzz --summary all
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.os == 'ubuntu-latest'
         with:
           name: zig-release-x86_64
           path: zig-out/bin
       - if: matrix.os == 'ubuntu-latest'
-        run: chmod +x zig-out/bin/eb-staged-rebuild
+        run: chmod +x zig-out/bin/eb-staged-rebuild zig-out/bin/fake-lmod
       - name: release binary on aarch64
         if: matrix.os != 'ubuntu-latest'
         run: zig build -Drelease=true
@@ -75,11 +110,13 @@ jobs:
         uses: ./.github/actions/pinned-ledger
       - name: the release binary carries no test hooks
         run: |
-          ! grep -aq EB_STAGED_REBUILD_ACL_MODEL zig-out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_FAIL_AT zig-out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_PAUSE_AT zig-out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_NOW zig-out/bin/eb-staged-rebuild
-          ! zig build -Dtest-ops -Drelease=true
+          bash tools/check-release zig-out/bin/eb-staged-rebuild
+          python3 tests/test_release_controls.py
+          if output=$(zig build -Dtest-ops -Drelease=true 2>&1); then
+            echo 'A release build accepted test operations' >&2
+            exit 1
+          fi
+          printf '%s\n' "$output" | grep -F -- 'it cannot be combined with -Drelease'
       - name: the -Dtest-ops test artifact
         run: zig build -Dtest-ops
       - name: build the _launch extension in place
@@ -88,11 +125,11 @@ jobs:
         run: |
           python -m pip install jsonschema
           EB_STAGED_REBUILD_REQUIRE_TESTS=1 TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python -m unittest discover -s tests -v
+          TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" python -m unittest -v tests.ledger_submitter
       - name: build.zig.zon's version and -Dcommit reach --version
-        run: bash tests/build_version.sh
-      - run: shellcheck -S warning tests/golden_cli.sh tests/build_version.sh
+        run: zig build build-version --summary all
       - name: commands against the golden files
-        run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" bash tests/golden_cli.sh
+        run: TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" zig build golden-cli --summary all
       - name: a run and a rollback killed at every step, then resumed, against the test artifact
         run: TOOL_BIN_TEST_OPS="$PWD/zig-out/bin/eb-staged-rebuild-test-ops" python tests/crash_matrix.py
       - name: a run signalled while its build command runs
@@ -236,7 +273,7 @@ jobs:
         with:
           name: zig-release-x86_64
           path: zig-out/bin
-      - run: chmod +x zig-out/bin/eb-staged-rebuild
+      - run: chmod +x zig-out/bin/eb-staged-rebuild zig-out/bin/fake-lmod
       - name: rebuild stagedemo with the binary
         env:
           EB_STAGED_REBUILD_INTEGRATION: "1"
@@ -263,7 +300,7 @@ jobs:
         with:
           name: zig-release-x86_64
           path: zig-out/bin
-      - run: chmod +x zig-out/bin/eb-staged-rebuild
+      - run: chmod +x zig-out/bin/eb-staged-rebuild zig-out/bin/fake-lmod
       - name: the tutorial
         run: |
           export PATH="$PWD/zig-out/bin:${PATH}"

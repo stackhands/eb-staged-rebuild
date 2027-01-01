@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.ReadHashed",
+  "solution_module": "ReadHashed",
+  "theorem_names": [
+    "chunked_hash_equals_concatenation",
+    "length_above_cap_is_refused",
+    "length_within_cap_is_accepted",
+    "kept_bytes_equal_hashed_bytes",
+    "unkept_retains_nothing"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

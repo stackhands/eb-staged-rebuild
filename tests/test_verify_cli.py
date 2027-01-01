@@ -7,7 +7,7 @@ objects, text files, links and modes to the installation, then runs
 refusal of a stage more open than the live tree, which needs no
 ``--verify``. Runs the program TOOL_BIN
 names. LMOD_CMD and the EESSI variables are unset unless a case sets them;
-LMOD_CMD is then tests/fake_lmod.py or a script.
+LMOD_CMD is then the fake-lmod binary beside TOOL_BIN or a script.
 
     TOOL_BIN=zig-out/bin/eb-staged-rebuild python3 -m unittest -v tests.test_verify_cli
 """

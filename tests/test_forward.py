@@ -246,6 +246,19 @@ class ConvertTests(ForwardCase):
         self.assertEqual(_read(self.module), original)
         self.assertFalse(os.path.lexists(os.path.join(self.software, "demo", ".1.f1")))
 
+    def test_a_refused_dry_run_does_not_say_it_would_undo(self):
+        self.ok(self.forward(self.base, run_id="f1"))
+        os.unlink(self.live)
+        os.makedirs(self.live)
+        dry = self.site.cli("rollback", "--state-root", self.state, "--dry-run", "f1")
+        real = self.rollback("f1")
+        self.assertEqual(dry.returncode, 2, dry.stdout + dry.stderr)
+        self.assertEqual(real.returncode, 2, real.stdout + real.stderr)
+        self.assertNotIn("would undo run f1", dry.stdout + dry.stderr)
+        self.assertEqual(dry.stderr, real.stderr)
+        self.assertTrue(os.path.isdir(self.live))
+        self.assertFalse(os.path.islink(self.live))
+
     def test_gc_collects_the_directory_after_the_grace_period(self):
         self.ok(self.forward(self.base, run_id="f1"))
         kept = os.path.join(self.software, "demo", ".1.f1")

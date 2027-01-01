@@ -25,7 +25,8 @@ The release commit gathers them into =CHANGELOG.md=; [[https://github.com/stackh
 
 ** Run the tests
 
-With Zig 0.17.1 and Python 3.11 or newer, from the top of the repository, =zig build test= runs the unit tests of the Zig build and =zig build -Drelease=true= builds the binary. The Python tests then run it:
+With Zig 0.17.1 and Python 3.11 or newer, from the top of the repository, =zig build test= runs the unit tests of the Zig build and =zig build -Drelease=true= builds the binary.
+The Python tests then run it:
 
 #+begin_src bash
 python3 -m pip install setuptools
@@ -36,13 +37,40 @@ TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" python3 -m unittest discover -s te
 The tests import =eb_staged_rebuild= from the checkout, and the package needs its C extension =_launch=: =python3 setup.py build_ext --inplace= compiles it into =eb_staged_rebuild/=.
 Run it again for each Python you test with, and after a change to =_launch.c=.
 On a free-threaded Python it builds a plain extension; on any other it builds against the limited API.
-=tools/check_wheel.py= checks a built wheel: the =cp311-abi3= wheel carries one =_launch.abi3.so=, a free-threaded wheel carries one =_launch.cpython-31Xt-*.so=, and each carries the binary and the Free Threading classifier. =--local= also accepts the =linux_ARCH= platform tag of a wheel built outside a manylinux image; CI does not use it.
+=tools/check_wheel.py= checks a built wheel: the =cp311-abi3= wheel carries one =_launch.abi3.so=, a free-threaded wheel carries one =_launch.cpython-31Xt-*.so=, and each carries the binary and the Free Threading classifier.
+=--local= also accepts the =linux_ARCH= platform tag of a wheel built outside a manylinux image.
+CI builds the wheel inside a manylinux image and leaves =--local= unset.
 
 The ledger tests need =openssl= on =PATH= and an eb-stack 0.10.0 binary in =EB_STACK_BIN=, the one =.github/actions/pinned-ledger= fetches; without it the tests that need it skip.
 =EB_STAGED_REBUILD_INTEGRATION=1= turns on =tests/test_easybuild_integration_cli.py=, which rebuilds a package with EasyBuild 5.4.2 and Lmod: with it set, a missing =eb= or Lmod fails the tests, and the bubblewrap case skips where =bwrap= does not run.
-=TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" bash tests/golden_cli.sh= runs the binary on a long list of commands and compares what they print and the files they leave with the files under =tests/golden/golden_cli/=; =RECORD=1= rewrites them, and the diff is what a person reads before committing. =tests/crash_matrix.py=, =tests/fail_matrix.py=, =tests/signal_harness.py= and =tests/golden_metadata.py= work the same way against =tests/golden/=. =.github/workflows/test.yml= has the suites CI runs.
+=TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" zig build golden-cli= runs the binary on a long list of commands and compares what they print and the files they leave with the files under =tests/golden/golden_cli/=.
+=RECORD=1= rewrites them, and the diff is what a person reads before committing.
+=tests/crash_matrix.py=, =tests/fail_matrix.py=, =tests/signal_harness.py= and =tests/golden_metadata.py= work the same way against =tests/golden/=.
+=.github/workflows/test.yml= has the suites CI runs.
 =COMPAT.md= records what differs from the earlier Python implementation, and [[file:reference/compatibility.org][Compatibility]] shows it.
-CI also runs =zig fmt --check build.zig build.zig.zon zig= and =shellcheck -S warning= on the shell scripts.
+CI also runs =zig fmt --check build.zig build.zig.zon zig tests/golden_cli.zig tests/golden_double.zig tests/build_version.zig tests/builders_child.zig tests/fake_lmod.zig formal/comparator_check.zig= and =shellcheck -S warning= on the shell scripts.
+
+=zig build formal= checks the Lean 4 proofs and the Temporal Logic of Actions models in =formal/=.
+Install =elan= so that =lean= is on =PATH=.
+=formal/lean-toolchain= pins =leanprover/lean4:v4.34.1=.
+=elan= reads that pin from =formal/=.
+The first Lean run needs the network to fetch that pin.
+Install =java= for the Temporal Logic of Actions model checker.
+From the top of the repository, pass the model checker jar with =-Dtla2tools=/path/to/tla2tools.jar=:
+
+#+begin_src bash
+zig build formal -Dtla2tools=/path/to/tla2tools.jar
+#+end_src
+
+=zig build fuzz= runs the fuzz tests in safe optimization.
+=-Dfuzz-limit= sets the iteration bound from 1 to 1000000 and defaults to 1000.
+=zig build test= replays the seeds in =zig/fuzz_corpus.zig= and =zig/fuzz_corpus/=.
+=zig build fuzz-corpus-check= fails when =zig/fuzz_corpus/= contains a binary file, a =.bin= or =.gz= name in any letter case, a directory or a symlink.
+It also fails on a file larger than 64 KiB, on an empty directory, and when the path =zig/fuzz_corpus= is absent, a file or a symlink.
+Each test run under =zig build test=, =zig build fuzz-tests=, =zig build fuzz-size= and =zig build fuzz= waits for that check to pass.
+Write a seed that is not plain text as a byte literal or a string in =zig/fuzz_corpus.zig=.
+=zig build comparator= checks the Lean 4 solutions against =formal/ComparatorChallenges/=.
+[[file:howto/fuzz-the-staged-rebuild-inputs.org][Fuzz the staged rebuild inputs]] has the commands.
 
 ** Build the documentation
 

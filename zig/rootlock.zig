@@ -112,6 +112,157 @@ pub fn acquire(a: Allocator, root: []const u8, timeout_ms: ?u32, detail: *[]cons
     return error.Unsafe;
 }
 
+pub const PreviewLock = struct {
+    gate: ?fsx.fd_t = null,
+    posix: ?fsx.fd_t = null,
+};
+
+fn lockCreateErrno(dir: fsx.fd_t) ?linux.E {
+    if (fsx.fstatfs(dir)) |fs| {
+        if (fs.flags & 0x1 != 0) return .ROFS;
+    } else |_| {}
+    const mode = linux.W_OK | linux.X_OK;
+    const at_eaccess: u32 = 0x200;
+    var e = linux.errno(linux.faccessat(dir, ".", mode, at_eaccess));
+    if (e == .NOSYS or e == .PERM) e = linux.errno(linux.faccessat(dir, ".", mode, 0));
+    if (e == .SUCCESS) return null;
+    if (e == .BUSY) return null;
+    return e;
+}
+
+/// The errno creating the missing directory `root` would give, read from its nearest existing parent.
+fn missingRootErrno(root: []const u8) ?linux.E {
+    var path = root;
+    while (std.fs.path.dirname(path)) |parent| : (path = parent) {
+        const dir = sys.openat(fsx.cwd, parent, .{ .DIRECTORY = true, .PATH = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+            error.NotFound => continue,
+            else => return null,
+        };
+        defer sys.close(dir);
+        return lockCreateErrno(dir);
+    }
+    return null;
+}
+
+fn previewOpen(dir: fsx.fd_t, name: []const u8) Error!?fsx.fd_t {
+    const st = fsx.statAt(dir, name, false) catch |err| switch (err) {
+        error.NotFound => {
+            if (lockCreateErrno(dir)) |e| return sys.failErrno(e);
+            return null;
+        },
+        else => |e| return e,
+    };
+    if (!st.isReg() or st.nlink != 1 or st.uid != linux.geteuid()) return error.Gate;
+    const fd = sys.openat(dir, name, .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| return err;
+    errdefer sys.close(fd);
+    const held = fsx.fstat(fd) catch |err| return err;
+    if (!held.isReg() or held.nlink != 1 or held.uid != linux.geteuid()) return error.Gate;
+    return fd;
+}
+
+fn previewWait(deadline: ?i64) Error!void {
+    if (deadline) |d| {
+        const left = d - nowMs();
+        if (left <= 0) return error.Busy;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(@min(left, 20) * std.time.ns_per_ms) };
+        _ = linux.nanosleep(&ts, null);
+    } else {
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+/// Hold the state root's lock without creating or rewriting a lock file.
+/// A missing state root is left missing when its parent can create it.
+/// A missing lock file is left missing when the state root can accept that file.
+/// When the state root cannot create the lock file, or the parent cannot create the state root, the preview returns the errno that creation would return.
+pub fn preview(a: Allocator, root: []const u8, timeout_ms: ?u32, detail: *[]const u8) Error!PreviewLock {
+    const normalized = fsx.absPath(a, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => fsx.normPath(a, root) catch return error.OutOfMemory,
+    };
+    defer a.free(normalized);
+    if (offendingComponent(normalized)) |component| {
+        detail.* = a.dupe(u8, component) catch return error.OutOfMemory;
+        return error.Unsafe;
+    }
+    if (normalized.len == 0 or normalized[0] != '/') return error.Unsafe;
+    var note: []u8 = "";
+    var pinned = common.anchor.open(a, normalized, .{ .create = false }, &note) catch |err| switch (err) {
+        error.NotFound => {
+            if (note.len > 0) a.free(note);
+            if (missingRootErrno(normalized)) |e| return sys.failErrno(e);
+            return .{};
+        },
+        error.SymLink, error.Changed, error.Refused => {
+            detail.* = if (note.len > 0) note else (a.dupe(u8, normalized) catch return error.OutOfMemory);
+            return error.Unsafe;
+        },
+        else => {
+            if (note.len > 0) a.free(note);
+            return err;
+        },
+    };
+    defer pinned.deinit();
+    const dir_st = fsx.fstat(pinned.fd) catch |err| return err;
+    if (!dir_st.isDir() or dir_st.uid != linux.geteuid()) return error.NotPrivateDir;
+    if (!privateFileAt(pinned.fd, ".lock")) return error.Gate;
+    if (!privateFileAt(pinned.fd, ".lock.posix")) return error.NotPrivate;
+    const deadline: ?i64 = if (timeout_ms) |ms| nowMs() + ms else null;
+    const gate = try previewOpen(pinned.fd, ".lock");
+    errdefer if (gate) |fd| sys.close(fd);
+    if (gate) |fd| {
+        while (true) {
+            const rc = linux.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB);
+            switch (linux.errno(rc)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .AGAIN, .ACCES => try previewWait(deadline),
+                else => return error.Unexpected,
+            }
+        }
+    }
+    const posix = previewOpen(pinned.fd, ".lock.posix") catch |err| switch (err) {
+        error.Gate => return error.NotPrivate,
+        else => |e| return e,
+    };
+    errdefer if (posix) |fd| sys.close(fd);
+    if (posix) |fd| {
+        var fl: linux.Flock = std.mem.zeroes(linux.Flock);
+        fl.type = linux.F.WRLCK;
+        fl.whence = 0;
+        while (true) {
+            const rc = linux.fcntl(fd, linux.F.OFD_SETLK, @intFromPtr(&fl));
+            switch (linux.errno(rc)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .AGAIN, .ACCES => try previewWait(deadline),
+                else => return error.Unexpected,
+            }
+        }
+    }
+    if (gate) |fd| {
+        const held = fsx.fstat(fd) catch |err| return err;
+        const at = fsx.statAt(pinned.fd, ".lock", false) catch |err| return err;
+        if (at.dev != held.dev or at.ino != held.ino or held.nlink != 1) return error.Gate;
+    }
+    return .{ .gate = gate, .posix = posix };
+}
+
+fn nowMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+pub fn releasePreview(l: PreviewLock) void {
+    if (l.posix) |fd| sys.close(fd);
+    if (l.gate) |fd| {
+        _ = linux.flock(fd, std.posix.LOCK.UN);
+        sys.close(fd);
+    }
+}
+
 /// Release `lock` at the end of the command that held it. A failed release
 /// returns the text the Python tool prints for the OSError that
 /// `FileLock.release` lets out of the command, `[Errno 5] Input/output
@@ -270,4 +421,54 @@ test "a failed release is reported at the end of a command and dropped after ano
     }
     const free = try acquire(a, root, 0, &detail);
     try std.testing.expect(release(free) == null);
+}
+
+test "a preview refuses a missing lock file the state root cannot create" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var pb: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&pb, "/tmp/rootlock-preview-{d}", .{linux.getpid()});
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, root)).ptr, 0o700);
+    defer {
+        _ = linux.fchmodat(fsx.cwd, (sys.z(&zb, root) catch unreachable).ptr, 0o700);
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    var detail: []const u8 = "";
+    {
+        const held = try preview(a, root, 0, &detail);
+        releasePreview(held);
+        const gate = try std.fmt.allocPrint(a, "{s}/.lock", .{root});
+        defer a.free(gate);
+        try std.testing.expect(fsx.statAt(fsx.cwd, gate, false) == error.NotFound);
+    }
+    _ = linux.fchmodat(fsx.cwd, (try sys.z(&zb, root)).ptr, 0o555);
+    sys.last_errno = .SUCCESS;
+    try std.testing.expectError(error.AccessDenied, preview(a, root, 0, &detail));
+    try std.testing.expectEqual(linux.E.ACCES, sys.last_errno);
+    try std.testing.expectError(error.AccessDenied, acquire(a, root, 0, &detail));
+    const gate = try std.fmt.allocPrint(a, "{s}/.lock", .{root});
+    defer a.free(gate);
+    try std.testing.expect(fsx.statAt(fsx.cwd, gate, false) == error.NotFound);
+}
+
+test "a preview refuses a missing state root its parent cannot create" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var pb: [64]u8 = undefined;
+    const parent = try std.fmt.bufPrint(&pb, "/tmp/rootlock-absent-{d}", .{linux.getpid()});
+    const root = try std.fmt.allocPrint(a, "{s}/site/state", .{parent});
+    defer a.free(root);
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, parent)).ptr, 0o700);
+    defer {
+        _ = linux.fchmodat(fsx.cwd, (sys.z(&zb, parent) catch unreachable).ptr, 0o700);
+        fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    }
+    var detail: []const u8 = "";
+    releasePreview(try preview(a, root, 0, &detail));
+    try std.testing.expect(fsx.statAt(fsx.cwd, root, false) == error.NotFound);
+    _ = linux.fchmodat(fsx.cwd, (try sys.z(&zb, parent)).ptr, 0o555);
+    try std.testing.expectError(error.AccessDenied, preview(a, root, 0, &detail));
+    try std.testing.expectError(error.AccessDenied, acquire(a, root, 0, &detail));
 }

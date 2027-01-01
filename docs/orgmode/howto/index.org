@@ -26,4 +26,5 @@ The title names the task.
    check-a-replacement-before-a-switch
    record-in-a-ledger
    add-a-site-hook
+   fuzz-the-staged-rebuild-inputs
 #+end_export

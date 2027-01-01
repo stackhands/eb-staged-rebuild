@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.Scratch",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "scratch_gate_stays_inside",
+    "scratch_gate_refuses_link"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

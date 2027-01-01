@@ -1,0 +1,22 @@
+{
+  "challenge_module": "ComparatorChallenges.JsonEscape",
+  "solution_module": "JsonEscape",
+  "theorem_names": [
+    "quote_and_backslash_are_escaped",
+    "short_controls_use_their_letters",
+    "other_controls_use_hex",
+    "printable_ascii_stays",
+    "non_ascii_uses_hex",
+    "above_ffff_is_a_surrogate_pair",
+    "hex_digits_are_lowercase",
+    "invalid_bytes_use_hex",
+    "bytes_follow_escape"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

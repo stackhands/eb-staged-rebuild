@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.CaptureFiles",
+  "solution_module": "CaptureFiles",
+  "theorem_names": [
+    "each_capture_reads_its_own_output",
+    "other_capture_leaves_content",
+    "writes_read_back_in_order",
+    "read_frees_only_its_own_file"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

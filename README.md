@@ -63,10 +63,36 @@ eb-staged-rebuild run --software /opt/site/software --modules /opt/site/modules 
 eb-staged-rebuild status --state-root /opt/site/.eb-staged-rebuild example-1
 ```
 
+`list --unpublished` lists each generation a run left under `generations/` and that `list` leaves out.
+The listing is read-only, takes no lock, and leaves the state root unchanged.
+`--json` prints that listing as one JSON document.
+`list --size` ends each generation line with the bytes of that generation and ends the listing with `N bytes in total.`.
+`status --unfinished` lists only the runs that still need an operator and ends each with its next step.
+
 `probe` reports the sandboxes the machine has and whether the filesystem exchanges two directories in one call. `run` builds into `/opt/site/.eb-staged-rebuild/generations/example-1`, in the default state root for that software tree, and swaps the new tree in for `software/Example/1.0-GCCcore-15.2.0`, then its module file. With `--verify`, it first checks the new tree as `verify` does, and leaves a tree that fails unpublished unless `--force` is given. Arguments after `--` go to `eb`. `rollback` with the run id swaps the previous tree back, and `rollback --to RUN_ID` goes back over every run published after that one. The [how-to guide](https://stackhands.github.io/eb-staged-rebuild/howto/rebuild.html) covers the dry run and the output of each step, and the guides after it cover the checks, failed runs, rollback and `gc`.
 Sites that keep a filesystem reserve can add `--min-free-bytes BYTES` to `run`; without it, and without `EB_STAGED_REBUILD_MIN_FREE_BYTES` in the environment, the command does not check free space.
 
 `forward` makes a stable install path a link to the same tree of another stack, for a package that a read-only base stack provides, and writes that stack's module file with the root replaced by the stable path. Consumers built in the local layer then record the local path. `run` takes the link over by pointing it at a local build, and `forward` gives the path back to the base tree by pointing the link at it again; the stable path stays a link throughout. `forward --check` reports drift of the recorded forwarders, `forward --list` tabulates them, and `forward --users` lists the processes of a node that still hold a tree a forwarder led to before. `abi OLD NEW` compares the exported interface of two provider trees, or two shared libraries, before any of that, optionally for the executables that use the old one ([Check a replacement before a switch](https://stackhands.github.io/eb-staged-rebuild/howto/check-a-replacement-before-a-switch.html)). [Take a base module over for a fix and give it back](https://stackhands.github.io/eb-staged-rebuild/howto/take-over-a-base-module.html) shows the commands, and [Why a forwarder](https://stackhands.github.io/eb-staged-rebuild/explanation/forwarder.html) says what a forwarder does not reach.
+
+## Formal checks
+
+`zig build formal -Dtla2tools=/path/to/tla2tools.jar` checks the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
+It needs `lean` from elan and `java`.
+`-Dtla2tools=/path/to/tla2tools.jar` names `tla2tools.jar`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+elan reads that pin from `formal/`.
+The first Lean run needs the network to install that toolchain.
+`zig build formal` runs `zig build comparator` in that same step.
+`zig build comparator` checks the Lean 4 theorems against `formal/ComparatorChallenges/`.
+`zig build fuzz` runs the fuzz tests in safe optimization.
+`-Dfuzz-limit` sets the fuzz bound from 1 to 1000000 and defaults to 1000.
+`zig build fuzz-corpus-check` fails when `zig/fuzz_corpus/` contains a binary file, a `.bin` or `.gz` name in any letter case, a directory or a symlink.
+It also fails on a file larger than 64 KiB, on an empty directory, and when the path `zig/fuzz_corpus` is absent, a file or a symlink.
+Each test run under `zig build test`, `zig build fuzz-tests`, `zig build fuzz-size` and `zig build fuzz` waits for that check to pass.
+
+```bash
+zig build formal -Dtla2tools=/path/to/tla2tools.jar
+```
 
 ## Changelog
 

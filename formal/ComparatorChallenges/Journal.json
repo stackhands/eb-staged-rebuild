@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.Journal",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "journal_accepts_schema_two_or_four",
+    "ledger_journal_needs_swap",
+    "config_needs_absolute_path",
+    "str_of_text_is_raw",
+    "str_matches_repr_off_text"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

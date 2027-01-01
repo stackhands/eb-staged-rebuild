@@ -364,7 +364,18 @@ def write(path, data, mode=None):
 
 
 FAKE_EB = os.path.join(_REPO, "tests", "fake_eb.py")
-FAKE_LMOD = os.path.join(_REPO, "tests", "fake_lmod.py")
+
+
+def _fake_lmod():
+    tool = os.environ.get("TOOL_BIN") or os.path.join(_REPO, "zig-out", "bin", "eb-staged-rebuild")
+    beside = os.path.join(os.path.dirname(os.path.abspath(tool)), "fake-lmod")
+    installed = os.path.join(os.path.abspath(_REPO), "zig-out", "bin", "fake-lmod")
+    # realpath gives verify the regular file when the install name is a symlink.
+    candidate = beside if os.path.lexists(beside) else installed
+    return os.path.realpath(candidate)
+
+
+FAKE_LMOD = _fake_lmod()
 CLEARED = ("LMOD_CMD", "MODULEPATH", "LOADEDMODULES", "_LMFILES_", "EESSI_CVMFS_REPO", "EESSI_EPREFIX")
 
 

@@ -63,9 +63,62 @@ Only =example-6= ran with =--verify=, so the other runs have no result of the ch
 ** Not listed
 
 - A hidden tree that =gc= removed.
-- A run's generation that was never published, which stays under =generations/=.
+- A run's generation that was never published stays under =generations/=, and =list --unpublished= lists it.
 - The new tree of a run that has not finished publishing it, which can wait at the run's hidden name while the run is =built= or =publishing=.
 - A journal entry without a software tree, a stable path or a hidden name.
+
+** list --unpublished
+
+=list --unpublished= lists each generation a run left under =generations/= and that =list= leaves out.
+The generation is =<state-root>/generations/RUN_ID=.
+The journal is a rebuild, and a retire record and a forward record are left out.
+The run id is one plain path component: it is not empty, =.= or =..=, and it contains no slash and no null byte.
+Its state is not =complete=, =rolled_back= or =rolling_back=.
+That includes =created=, =building=, =built=, =failed= and =publishing=.
+The path is a real directory.
+A symlink at that path is left out.
+The rows are sorted by run id as text, so =r10= comes before =r2=.
+Each line is the journal state, left-aligned in a field of 12 columns, then one space, the run id, two spaces, and the absolute path.
+That path stays absolute when =--state-root= is relative.
+=list --unpublished= reads the run journals from the absolute state root the generation path is joined onto.
+A =..= is dropped without following a symbolic link, so a =..= that crosses a symbolic link, and a missing component before =..=, read the journals of that directory.
+=list= without =--unpublished= reads the state root as given.
+A unique prefix of =--help= or =--unpublished= with no equals sign is that option.
+The listing is read-only, takes no lock, and leaves the state root unchanged.
+With no such generation it prints =no unpublished generations=.
+=--json= prints that listing as one JSON document, with sorted keys, indented by two spaces, and a single trailing newline.
+The document is ={"generations": [...]}=.
+Each object has =path=, =run_id= and =state=.
+=--json= without =--unpublished= or =--size= is still an unrecognized argument.
+Omitting =--unpublished= leaves the listing =list= prints.
+
+** list --size
+
+#+begin_src bash
+eb-staged-rebuild list --state-root /opt/site/.eb-staged-rebuild --size
+#+end_src
+
+#+begin_example
+Example/1.0-GCCcore-15.2.0  /opt/site/software/Example/1.0-GCCcore-15.2.0
+  live         2026-11-17T15:56:28Z  example-6  verify pass  48213 bytes
+  replaced     2026-11-17T15:56:12Z  example-5  verify -  /opt/site/software/Example/.1.0-GCCcore-15.2.0.example-6  47102 bytes
+95315 bytes in total.
+#+end_example
+
+=list --size= prints the listing of =list=.
+Each generation line ends with two spaces, the bytes of that generation and =bytes=.
+The size is the sum of the =st_size= values of the regular files under the listed directory.
+Symbolic links are not followed and are not counted.
+A second name of one file in that directory is counted once.
+A child on another device or another mount is not counted, and a directory that is a mount root is not entered.
+Files in the listed directory are counted when that directory is itself a mount root.
+An unreadable directory is named on stderr and left out.
+A directory more than 64 levels below the listed directory is named on stderr and left out.
+The last line is =N bytes in total.=, the sum of the listed sizes.
+With no generation it prints =no generations=.
+=list --unpublished --size= adds the same size to each unpublished generation.
+=--size= takes no lock and writes nothing.
+Without =--size=, the stdout, stderr and exit status of =list= stay as they were.
 
 ** What gc keeps
 

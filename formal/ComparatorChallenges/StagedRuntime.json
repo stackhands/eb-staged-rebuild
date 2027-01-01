@@ -1,0 +1,24 @@
+{
+  "challenge_module": "ComparatorChallenges.StagedRuntime",
+  "solution_module": "StagedRuntime",
+  "theorem_names": [
+    "verify_asks_lmod_in_python",
+    "builders_child_is_native",
+    "inuse_holder_is_native",
+    "lmod_double_is_native",
+    "ready_after_long_path",
+    "no_ready_before_long_path",
+    "staged_load_is_accepted",
+    "failed_load_is_refused",
+    "other_module_file_is_refused",
+    "bash_line_does_not_name_the_staged_file",
+    "deletion_drops_the_staged_file"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

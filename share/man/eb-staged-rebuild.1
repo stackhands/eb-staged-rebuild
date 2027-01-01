@@ -210,7 +210,8 @@ the run id that names the stage
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild rollback'\/\fR
 usage: eb\-staged\-rebuild rollback [\-h] \-\-state\-root STATE_ROOT
-                                  [\-\-lock\-timeout LOCK_TIMEOUT] [\-\-to GEN]
+                                  [\-\-lock\-timeout LOCK_TIMEOUT] [\-\-dry\-run]
+                                  [\-\-to GEN]
                                   [\-\-latest]
                                   run_id
 
@@ -224,6 +225,10 @@ the run to roll back, unless \-\-latest or \-\-to is given
 
 .TP
 \fB\-\-lock\-timeout\fR \fI\,LOCK_TIMEOUT\/\fR
+
+.TP
+\fB\-\-dry\-run\fR
+print what would be undone and restored, and change nothing
 
 .TP
 \fB\-\-to\fR \fI\,GEN\/\fR
@@ -466,7 +471,9 @@ an executable or library that uses OLD; repeatable. Missing symbols count only w
 print the result as JSON
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild status'\/\fR
-usage: eb\-staged\-rebuild status [\-h] \-\-state\-root STATE_ROOT [\-\-json] [run_id]
+usage: eb\-staged\-rebuild status [\-h] \-\-state\-root STATE_ROOT [\-\-unfinished]
+                                [\-\-json]
+                                [run_id]
 
 .TP
 \fBrun_id\fR
@@ -476,15 +483,28 @@ usage: eb\-staged\-rebuild status [\-h] \-\-state\-root STATE_ROOT [\-\-json] [r
 \fB\-\-state\-root\fR \fI\,STATE_ROOT\/\fR
 
 .TP
+\fB\-\-unfinished\fR
+list only the runs that still need an operator
+.TP
 \fB\-\-json\fR
 print one JSON document
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild list'\/\fR
-usage: eb\-staged\-rebuild list [\-h] \-\-state\-root STATE_ROOT
+usage: eb\-staged\-rebuild list [\-h] \-\-state\-root STATE_ROOT [\-\-unpublished]
+                              [\-\-size] [\-\-json]
 
 .SH OPTIONS \fI\,'eb\-staged\-rebuild list'\/\fR
 .TP
 \fB\-\-state\-root\fR \fI\,STATE_ROOT\/\fR
+.TP
+\fB\-\-unpublished\fR
+list each generation that was never published
+.TP
+\fB\-\-size\fR
+print the bytes each listed install occupies
+.TP
+\fB\-\-json\fR
+print that listing as one JSON document
 
 .SH COMMAND \fI\,'eb\-staged\-rebuild resolve'\/\fR
 usage: eb\-staged\-rebuild resolve [\-h] module

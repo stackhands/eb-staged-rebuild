@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stackhands.github.io/eb-staged-rebuild/reference/json/list-unpublished-size.schema.json",
+  "title": "eb-staged-rebuild list --unpublished --size --json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "generations",
+    "total"
+  ],
+  "properties": {
+    "generations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/generation"
+      }
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "path",
+        "run_id",
+        "state"
+      ],
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "complete",
+              "rolled_back",
+              "rolling_back"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

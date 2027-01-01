@@ -259,19 +259,53 @@ fn assignmentCount(s: []const u8) usize {
     return n;
 }
 
+fn markerByteUsed(text: []const u8, old: []const u8, new: []const u8, byte: u8) bool {
+    return std.mem.findScalar(u8, text, byte) != null or
+        std.mem.findScalar(u8, old, byte) != null or
+        std.mem.findScalar(u8, new, byte) != null;
+}
+
+/// A NUL-delimited marker whose filler byte occurs in none of text, old and new.
+/// Replacing old cannot assemble that marker: neither side of the match holds the filler.
+fn keepToken(a: Allocator, text: []const u8, old: []const u8, new: []const u8) Allocator.Error!?[]const u8 {
+    var filler: u8 = 1;
+    while (markerByteUsed(text, old, new, filler)) {
+        if (filler == 255) return null;
+        filler += 1;
+    }
+    var token: std.ArrayList(u8) = .empty;
+    try token.append(a, 0);
+    try token.appendNTimes(a, filler, 4);
+    try token.append(a, 0);
+    return token.items;
+}
+
 /// replace_path: every occurrence of `old` not followed by a path character
 /// becomes `new`; occurrences of `new` already there are kept.
+/// The bytes that stand in for those occurrences are absent from the file,
+/// from `old` and from `new`, so the rewrite cannot rebuild them.
 pub fn replacePath(a: Allocator, text: []const u8, old: []const u8, new: []const u8, why: *[]const u8) RewriteError![]const u8 {
     if (std.mem.eql(u8, old, new)) return text;
     if (old.len == 0) {
         why.* = "refusing to rewrite an empty root";
         return error.Refused;
     }
+    if (std.mem.findScalar(u8, old, 0) != null) {
+        why.* = "refusing to rewrite a root that contains NUL";
+        return error.Refused;
+    }
+    if (new.len == 0) {
+        why.* = "refusing to write an empty root";
+        return error.Refused;
+    }
     if (std.mem.findAny(u8, new, "\n\"\x00") != null) {
         why.* = "refusing to write a root that contains a quote, newline, or NUL";
         return error.Refused;
     }
-    const token = "\x00KEEP\x00";
+    const token = (try keepToken(a, text, old, new)) orelse {
+        why.* = "refusing to rewrite when every marker byte is in use";
+        return error.Refused;
+    };
     const protected = try std.mem.replaceOwned(u8, a, text, new, token);
     var out: std.ArrayList(u8) = .empty;
     var count: usize = 0;
@@ -346,4 +380,20 @@ test "a new path that contains the old path is not doubled" {
     var why: []const u8 = "";
     const t = try replacePath(a, "local root = \"/opt/software/demo/1\"\n", "/opt/software/demo/1", "/opt/software/demo/1/gen", &why);
     try std.testing.expectEqualStrings("local root = \"/opt/software/demo/1/gen\"\n", t);
+}
+
+test "replacePath keeps a marker already in the module file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+    const text = "local root = \"/s/demo/1\"\n# \x00KEEP\x00\nsetenv(\"X\", \"/live/demo/1\")\n";
+    const got = try replacePath(a, text, "/s/demo/1", "/live/demo/1", &why);
+    try std.testing.expectEqualStrings("local root = \"/live/demo/1\"\n# \x00KEEP\x00\nsetenv(\"X\", \"/live/demo/1\")\n", got);
+    try std.testing.expectError(error.Refused, replacePath(a, "a\x00b", "\x00", "/x", &why));
+    try std.testing.expectError(error.Refused, replacePath(a, "ab", "a", "", &why));
+    const letter = try replacePath(a, "K\x00KKKK\x00", "K", "/x", &why);
+    try std.testing.expectEqualStrings("/x\x00KKK/x\x00", letter);
+    const joined = try replacePath(a, "\x00\x01AB\x01\x00", "AB", "\x01\x01", &why);
+    try std.testing.expectEqualStrings("\x00\x01\x01\x01\x01\x00", joined);
 }

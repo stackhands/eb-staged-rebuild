@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.Module",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "root_is_earliest_assignment",
+    "root_absent_without_assignment",
+    "rewrite_keeps_marker",
+    "rewrite_moves_old",
+    "oracle_follows_masked_boundary"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

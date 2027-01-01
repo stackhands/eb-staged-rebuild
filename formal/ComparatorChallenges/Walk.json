@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.Walk",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "under_refuses_climb",
+    "under_stops_at_link",
+    "unescape_decodes_space",
+    "unescape_keeps_length"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

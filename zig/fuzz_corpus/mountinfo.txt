@@ -1,0 +1,2 @@
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+36 22 8:2 /sub /mnt/a\040b rw - ext4 /dev/sda2 rw

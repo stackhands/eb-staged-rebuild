@@ -1,0 +1,19 @@
+{
+  "challenge_module": "ComparatorChallenges.ModuleFile",
+  "solution_module": "ModuleFile",
+  "theorem_names": [
+    "exact_cap_is_accepted",
+    "one_past_cap_is_refused",
+    "chunk_that_lands_on_cap_is_accepted",
+    "chunk_that_passes_cap_is_refused",
+    "chunked_hash_equals_concatenation",
+    "scanned_bytes_equal_concatenation"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

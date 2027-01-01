@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stackhands.github.io/eb-staged-rebuild/reference/json/list-unpublished.schema.json",
+  "title": "eb-staged-rebuild list --unpublished --json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generations"],
+  "properties": {
+    "generations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/generation" }
+    }
+  },
+  "$defs": {
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "run_id", "state"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "run_id": { "type": "string", "minLength": 1 },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "enum": ["complete", "rolled_back", "rolling_back"] }
+        }
+      }
+    }
+  }
+}

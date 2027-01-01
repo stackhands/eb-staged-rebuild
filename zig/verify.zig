@@ -10,8 +10,8 @@
 //! build directory or an EasyBuild temporary directory, and no RPATH or
 //! RUNPATH entry, symbolic link or prepared module file names a path under
 //! a temporary directory.
-//! modules: $LMOD_CMD loads each staged module file with the stage first on
-//! MODULEPATH, and each EBROOT* directory the load sets exists.
+//! modules: $LMOD_CMD python load loads each staged module file with the stage
+//! first on MODULEPATH, and each EBROOT* directory the load sets exists.
 //! access: the publishing user owns the staged tree and can write where
 //! publication renames and writes. Without a --prepare program, the staged
 //! tree has the live tree's owner, group, mode bits and ACLs, and nothing in
@@ -41,6 +41,17 @@ pub const report_name = "verify.json";
 const shown_limit = 50;
 const stamp = ".eb-staged-rebuild-complete";
 const scan_limit: u64 = 64 << 20;
+const scan_chunk: usize = 64 * 1024;
+const module_byte_limit: u64 = 1 << 30;
+const module_chunk: usize = 64 * 1024;
+
+fn referencePartial(size: u64, limit: u64) bool {
+    return size > limit;
+}
+
+fn referenceCovered(size: u64, limit: u64) u64 {
+    return @min(size, limit);
+}
 const lmod_timeout_s = 120;
 const loader_timeout_s = 30;
 const system_suffix = "(system search path)";
@@ -480,9 +491,34 @@ fn underSiteInsideRoot(path: []const u8, root: []const u8, site: []const []const
     return false;
 }
 
-fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []const u8, eb_tmp: bool, base: []const u8, site: []const []const u8) ?[]const u8 {
+fn considerToken(
+    a: Allocator,
+    token: []const u8,
+    before: ?u8,
+    root: []const u8,
+    exempt: []const []const u8,
+    eb_tmp: bool,
+    base: []const u8,
+    site: []const []const u8,
+) ?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, root, "/");
     if (trimmed.len < 2) return null;
+    if (std.mem.findScalar(u8, token, '/') == null and std.mem.find(u8, token, "$ORIGIN") == null and std.mem.find(u8, token, "${ORIGIN}") == null) return null;
+    if (before != null and before.? == ':' and std.mem.startsWith(u8, token, "//")) return null;
+    if (!worthResolving(token, trimmed)) return null;
+    const norm = resolveToken(a, token, base) orelse return null;
+    if (eb_tmp) {
+        if (!ebTempPath(norm, trimmed)) return null;
+    } else if (!under(norm, &.{trimmed})) return null;
+    if (under(norm, exempt) and !under(norm, &.{trimmed})) return null;
+    // A site prefix that itself lives under this root (a test tree under
+    // /tmp, or a scratch prefix) is not a temporary reference. A forbidden
+    // root still wins when the exempt prefix is an ancestor of that root.
+    if (underSiteInsideRoot(norm, trimmed, site)) return null;
+    return norm;
+}
+
+fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []const u8, eb_tmp: bool, base: []const u8, site: []const []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < data.len) {
         if (!tokenByte(data[i]) or (i > 0 and tokenByte(data[i - 1]))) {
@@ -492,23 +528,123 @@ fn find(a: Allocator, data: []const u8, root: []const u8, exempt: []const []cons
         const b = i;
         var e = i + 1;
         while (e < data.len and tokenByte(data[e])) e += 1;
+        const before: ?u8 = if (b == 0) null else data[b - 1];
+        if (considerToken(a, data[b..e], before, root, exempt, eb_tmp, base, site)) |hit| return hit;
         i = e;
-        const token = data[b..e];
-        if (std.mem.findScalar(u8, token, '/') == null and std.mem.find(u8, token, "$ORIGIN") == null and std.mem.find(u8, token, "${ORIGIN}") == null) continue;
-        if (b > 0 and data[b - 1] == ':' and std.mem.startsWith(u8, token, "//")) continue;
-        if (!worthResolving(token, trimmed)) continue;
-        const norm = resolveToken(a, token, base) orelse continue;
-        if (eb_tmp) {
-            if (!ebTempPath(norm, trimmed)) continue;
-        } else if (!under(norm, &.{trimmed})) continue;
-        if (under(norm, exempt) and !under(norm, &.{trimmed})) continue;
-        // A site prefix that itself lives under this root (a test tree under
-        // /tmp, or a scratch prefix) is not a temporary reference. A forbidden
-        // root still wins when the exempt prefix is an ancestor of that root.
-        if (underSiteInsideRoot(norm, trimmed, site)) continue;
-        return norm;
     }
     return null;
+}
+
+const Seek = struct {
+    root: []const u8,
+    eb_tmp: bool,
+    site: []const []const u8,
+    hit: ?[]const u8 = null,
+};
+
+fn seeksFilled(seeks: []const Seek) bool {
+    if (seeks.len == 0) return false;
+    for (seeks) |seek| if (seek.hit == null) return false;
+    return true;
+}
+
+const TokenScan = struct {
+    carry: std.ArrayList(u8) = .empty,
+    in_token: bool = false,
+    last: ?u8 = null,
+    before: ?u8 = null,
+
+    fn deinit(self: *TokenScan, a: Allocator) void {
+        self.carry.deinit(a);
+    }
+
+    fn feed(self: *TokenScan, a: Allocator, bytes: []const u8, seeks: []Seek, exempt: []const []const u8, base: []const u8) void {
+        for (bytes) |c| {
+            if (tokenByte(c)) {
+                if (!self.in_token) {
+                    self.in_token = true;
+                    self.before = self.last;
+                    self.carry.clearRetainingCapacity();
+                }
+                self.carry.append(a, c) catch oom();
+            } else if (self.in_token) {
+                self.offer(a, seeks, exempt, base);
+                self.in_token = false;
+            }
+            self.last = c;
+            if (seeksFilled(seeks)) return;
+        }
+    }
+
+    fn finish(self: *TokenScan, a: Allocator, seeks: []Seek, exempt: []const []const u8, base: []const u8) void {
+        if (self.in_token) self.offer(a, seeks, exempt, base);
+    }
+
+    fn offer(self: *TokenScan, a: Allocator, seeks: []Seek, exempt: []const []const u8, base: []const u8) void {
+        for (seeks) |*seek| {
+            if (seek.hit != null) continue;
+            if (considerToken(a, self.carry.items, self.before, seek.root, exempt, seek.eb_tmp, base, seek.site)) |hit|
+                seek.hit = hit;
+        }
+    }
+};
+
+fn scanBytes(a: Allocator, data: []const u8, limit: u64, chunk: usize, seeks: []Seek, exempt: []const []const u8, base: []const u8) bool {
+    std.debug.assert(chunk > 0);
+    const size: u64 = data.len;
+    const partial = referencePartial(size, limit);
+    const end: usize = @intCast(referenceCovered(size, limit));
+    var scan = TokenScan{};
+    defer scan.deinit(a);
+    var off: usize = 0;
+    while (off < end and !seeksFilled(seeks)) {
+        const n = @min(chunk, end - off);
+        scan.feed(a, data[off..][0..n], seeks, exempt, base);
+        off += n;
+    }
+    if (!seeksFilled(seeks)) scan.finish(a, seeks, exempt, base);
+    return partial;
+}
+
+fn readInto(fd: sys.fd_t, off: u64, buf: []u8) sys.Error!usize {
+    if (off > std.math.maxInt(i64)) return error.InvalidArgument;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const k = (try sys.result(linux.pread(fd, buf[got..].ptr, buf.len - got, @intCast(off + got)))) orelse continue;
+        if (k == 0) break;
+        got += k;
+    }
+    return got;
+}
+
+fn readModuleChunks(
+    a: Allocator,
+    fd: sys.fd_t,
+    limit: u64,
+    buf: []u8,
+    seeks: []Seek,
+    exempt: []const []const u8,
+    base: []const u8,
+) (sys.Error || error{StreamTooLong})![64]u8 {
+    std.debug.assert(buf.len > 0);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var scan = TokenScan{};
+    defer scan.deinit(a);
+    var off: u64 = 0;
+    while (true) {
+        const got = try readInto(fd, off, buf);
+        if (got == 0) break;
+        const n: u64 = got;
+        if (off > limit or n > limit - off) return error.StreamTooLong;
+        hasher.update(buf[0..got]);
+        if (!seeksFilled(seeks)) scan.feed(a, buf[0..got], seeks, exempt, base);
+        off += n;
+        if (got < buf.len) break;
+    }
+    if (!seeksFilled(seeks)) scan.finish(a, seeks, exempt, base);
+    var raw: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
 }
 
 // ---- the stage ----------------------------------------------------------------
@@ -628,20 +764,36 @@ const Stage = struct {
             } else |_| s.add(elf_check, "{s}: ELF object could not be parsed", .{shown});
         }
         if (std.mem.eql(u8, rel, "easybuild") or std.mem.startsWith(u8, rel, "easybuild/")) return;
-        if (size > scan_limit)
+        if (referencePartial(size, scan_limit))
             s.add(references_check, "{s}: size {d} exceeds {d} bytes; the bytes after the first {d} were not scanned", .{ shown, size, scan_limit, scan_limit });
         var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer file_arena.deinit();
         const fa = file_arena.allocator();
-        const data = readAt(fa, f.fd, 0, @min(size, scan_limit), size) catch |err| {
-            s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
-            return;
-        };
         const base = pdirname(path);
         const no_site: []const []const u8 = &.{};
-        for (s.build_dirs) |root| if (find(fa, data, root, s.exempt, false, base, no_site)) |token|
-            s.add(references_check, "{s}: names {s}, in the build directory {s}", .{ shown, token, root });
-        for (s.tmp_dirs) |root| if (find(fa, data, root, s.exempt, true, base, s.exempt)) |token|
+        const seeks = fa.alloc(Seek, s.build_dirs.len + s.tmp_dirs.len) catch oom();
+        for (s.build_dirs, 0..) |root, i| seeks[i] = .{ .root = root, .eb_tmp = false, .site = no_site };
+        for (s.tmp_dirs, 0..) |root, i| seeks[s.build_dirs.len + i] = .{ .root = root, .eb_tmp = true, .site = s.exempt };
+        var scan = TokenScan{};
+        defer scan.deinit(fa);
+        const covered = referenceCovered(size, scan_limit);
+        var off: u64 = 0;
+        var buf: [scan_chunk]u8 = undefined;
+        while (off < covered) {
+            const want: usize = @intCast(@min(covered - off, buf.len));
+            const got = readInto(f.fd, off, buf[0..want]) catch |err| {
+                s.add(access_check, "{s} cannot be read: {s}", .{ shown, strerror(err) });
+                return;
+            };
+            if (got == 0) break;
+            if (seeks.len != 0 and !seeksFilled(seeks)) scan.feed(fa, buf[0..got], seeks, s.exempt, base);
+            off += got;
+            if (got < want) break;
+        }
+        if (!seeksFilled(seeks)) scan.finish(fa, seeks, s.exempt, base);
+        for (seeks[0..s.build_dirs.len]) |seek| if (seek.hit) |token|
+            s.add(references_check, "{s}: names {s}, in the build directory {s}", .{ shown, token, seek.root });
+        for (seeks[s.build_dirs.len..]) |seek| if (seek.hit) |token|
             s.add(references_check, "{s}: names {s}, an EasyBuild temporary directory", .{ shown, token });
     }
 
@@ -781,6 +933,10 @@ const Stage = struct {
     }
 
     fn moduleFile(s: *Stage, m: Py) void {
+        s.moduleFileWithin(m, module_byte_limit);
+    }
+
+    fn moduleFileWithin(s: *Stage, m: Py, limit: u64) void {
         const rel = str(pyfmt.get(m, "rel"));
         const prepared = str(pyfmt.get(m, "prepared"));
         const f = pathwalk.openFile(prepared, true) catch |err| {
@@ -788,17 +944,19 @@ const Stage = struct {
             return;
         };
         defer sys.close(f.fd);
-        const data = fsx.readAll(s.a, f.fd, 1 << 30) catch |err| {
+        const base = pdirname(prepared);
+        const seeks = s.a.alloc(Seek, s.temporary.len) catch oom();
+        for (s.temporary, 0..) |root, i| seeks[i] = .{ .root = root, .eb_tmp = false, .site = s.exempt };
+        var buf: [module_chunk]u8 = undefined;
+        const got = readModuleChunks(s.a, f.fd, limit, &buf, seeks, s.exempt, base) catch |err| {
             s.add(references_check, "module file {s}: cannot be read: {s}", .{ rel, strerror(err) });
             return;
         };
-        const got = sha256Hex(data);
         const want = str(pyfmt.get(m, "new_hash"));
         if (want.len != got.len or !std.ascii.eqlIgnoreCase(want, got[0..]))
             s.add(references_check, "module file {s}: sha256 is {s}, journal new_hash is {s}", .{ rel, got[0..], want });
-        const base = pdirname(prepared);
-        for (s.temporary) |root| if (find(s.a, data, root, s.exempt, false, base, s.exempt)) |token| {
-            s.add(references_check, "module file {s}: names {s}, under {s}", .{ rel, token, root });
+        for (seeks) |seek| if (seek.hit) |token| {
+            s.add(references_check, "module file {s}: names {s}, under {s}", .{ rel, token, seek.root });
             return;
         };
     }
@@ -853,7 +1011,7 @@ const Stage = struct {
             s.add(modules_check, "module file {s}: cannot run {s}: {s}", .{ rel, lmod, strerror(err) });
             return;
         };
-        const done = proc.run(a, exe, &.{ lmod, "bash", "load", name }, envp, .{
+        const done = proc.run(a, exe, &.{ lmod, "python", "load", name }, envp, .{
             .stdout_limit = 64 << 20,
             .stderr_limit = 16 << 20,
             .timeout_ms = lmod_timeout_s * 1000,
@@ -874,8 +1032,10 @@ const Stage = struct {
         };
         const out = pytext.decodeReplace(a, done.stdout) catch oom();
         var values: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        while (lines.next()) |raw| if (assignment(std.mem.trim(u8, raw, " \t\r"))) |kv| values.put(a, kv[0], unquote(kv[1])) catch oom();
+        const changes = common.lmod.parsePython(a, out) catch oom();
+        for (changes) |c| {
+            if (c.value) |v| values.put(a, c.name, v) catch oom() else _ = values.orderedRemove(c.name);
+        }
         if (code != 0 or values.get("_LMFILES_") == null) {
             var said: std.ArrayList([]const u8) = .empty;
             const err_text = pytext.decodeReplace(a, done.stderr) catch oom();
@@ -961,20 +1121,6 @@ fn nearestDir(path: []const u8) []const u8 {
     var directory = pdirname(path);
     while (!std.mem.eql(u8, directory, "/") and !isDir(directory)) directory = pdirname(directory);
     return directory;
-}
-
-/// NAME=VALUE; as Lmod's bash output assigns a variable.
-fn assignment(line: []const u8) ?[2][]const u8 {
-    if (line.len == 0 or !(std.ascii.isAlphabetic(line[0]) or line[0] == '_')) return null;
-    var i: usize = 1;
-    while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
-    if (i >= line.len or line[i] != '=' or line[line.len - 1] != ';' or line.len < i + 2) return null;
-    return .{ line[0..i], line[i + 1 .. line.len - 1] };
-}
-
-fn unquote(value: []const u8) []const u8 {
-    if (value.len >= 2 and value[0] == value[value.len - 1] and (value[0] == '\'' or value[0] == '"')) return value[1 .. value.len - 1];
-    return value;
 }
 
 /// The executable subprocess would run for `name`: a path as given, a bare
@@ -1378,12 +1524,363 @@ test "a reference is a whole path under the root, outside the exempt trees" {
     try std.testing.expectEqualStrings("/tmp/eb-ab_12xyz/log", find(a, "/tmp/eb-ab_12xyz/log", "/tmp", &exempt, true, "", &site).?);
 }
 
-test "an Lmod assignment is NAME=VALUE; on its own line" {
-    try std.testing.expectEqualStrings("EBROOTX", assignment("EBROOTX=/a/b;").?[0]);
-    try std.testing.expectEqualStrings("/a/b", assignment("EBROOTX=/a/b;").?[1]);
-    try std.testing.expectEqualStrings("", assignment("X=;").?[1]);
-    try std.testing.expect(assignment("export EBROOTX;") == null);
-    try std.testing.expect(assignment("1X=a;") == null);
-    try std.testing.expect(assignment("X=a") == null);
-    try std.testing.expectEqualStrings("a b", unquote("'a b'"));
+fn sameHit(got: ?[]const u8, want: ?[]const u8) !void {
+    if (want) |w| {
+        try std.testing.expectEqualStrings(w, got orelse return error.TestExpectedEqual);
+    } else try std.testing.expect(got == null);
+}
+
+test "a chunked reference scan matches a whole-buffer scan" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exempt = [_][]const u8{"/b/state"};
+    const site = [_][]const u8{"/tmp/site/software"};
+    const none: []const []const u8 = &.{};
+    const samples = [_][]const u8{
+        "x=/b/build/x/y.c:z",
+        "/a/b/build/x",
+        "/b/buildx/y",
+        "\"/b/build\"",
+        "/b/state/x",
+        " /tmp/eb-ab_12xyz/log ",
+        "/tmp/eb-short",
+        "/tmp/tmux-1000",
+        "/tmp/site/software/demo/1",
+        ":////skip /b/build",
+        "xx/b/build/tail",
+    };
+    for (samples) |sample| {
+        const bound: u64 = sample.len;
+        const want = find(a, sample, "/b/build", &exempt, false, "", none);
+        var seek = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+        try std.testing.expect(!scanBytes(a, sample, bound, 1, &seek, &exempt, ""));
+        try sameHit(seek[0].hit, want);
+        var wide = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+        _ = scanBytes(a, sample, bound, 3, &wide, &exempt, "");
+        try sameHit(wide[0].hit, want);
+        const want_tmp = find(a, sample, "/tmp", &exempt, true, "", &site);
+        var tmp = [_]Seek{.{ .root = "/tmp", .eb_tmp = true, .site = &site }};
+        _ = scanBytes(a, sample, bound, 3, &tmp, &exempt, "");
+        try sameHit(tmp[0].hit, want_tmp);
+    }
+}
+
+test "a file at the reference limit is fully scanned" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exempt: []const []const u8 = &.{};
+    const none: []const []const u8 = &.{};
+    const limit: u64 = 8;
+    const exact = "/b/build";
+    try std.testing.expectEqual(@as(usize, 8), exact.len);
+    var at = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+    try std.testing.expect(!scanBytes(a, exact, limit, 3, &at, exempt, ""));
+    try std.testing.expectEqualStrings("/b/build", at[0].hit.?);
+
+    const late = "xxxxxxxx/b/build";
+    var past = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+    try std.testing.expect(scanBytes(a, late, limit, 3, &past, exempt, ""));
+    try std.testing.expect(past[0].hit == null);
+
+    const shy = "/b/buil";
+    var short = [_]Seek{.{ .root = "/b/build", .eb_tmp = false, .site = none }};
+    try std.testing.expect(!scanBytes(a, shy, limit, 3, &short, exempt, ""));
+    try std.testing.expect(short[0].hit == null);
+
+    try std.testing.expect(!referencePartial(scan_limit, scan_limit));
+    try std.testing.expect(referencePartial(scan_limit + 1, scan_limit));
+    try std.testing.expectEqual(scan_limit, referenceCovered(scan_limit, scan_limit));
+    try std.testing.expectEqual(scan_limit, referenceCovered(scan_limit + 1, scan_limit));
+    try std.testing.expectEqual(scan_limit - 1, referenceCovered(scan_limit - 1, scan_limit));
+    try std.testing.expectEqual(@as(usize, 64 * 1024), scan_chunk);
+}
+
+const empty_envp: proc.Envp = &[_:null]?[*:0]const u8{};
+
+fn bareStage(a: Allocator, build_dirs: []const []const u8, temporary: []const []const u8) Stage {
+    return .{
+        .a = a,
+        .env = .{ .envp = empty_envp },
+        .journal = .{ .dict = &.{} },
+        .build_dirs = build_dirs,
+        .tmp_dirs = &.{},
+        .eessi = null,
+        .eessi_prefix = null,
+        .software = "/",
+        .generation = "/",
+        .pairs = &.{},
+        .exempt = &.{},
+        .allowed = &.{},
+        .temporary = temporary,
+        .prepare = false,
+    };
+}
+
+fn placeBytes(path: []const u8, size: u64, spots: []const struct { at: u64, bytes: []const u8 }) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    const rc = linux.ftruncate(fd, @intCast(size));
+    if (linux.errno(rc) != .SUCCESS) return error.TruncateFailed;
+    for (spots) |spot| {
+        var off: usize = 0;
+        while (off < spot.bytes.len) {
+            const n = linux.pwrite(fd, spot.bytes[off..].ptr, spot.bytes.len - off, @intCast(spot.at + off));
+            const k = (try sys.result(n)) orelse continue;
+            if (k == 0) return error.ShortWrite;
+            off += k;
+        }
+    }
+}
+
+fn problemText(a: Allocator, s: *Stage) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    for (s.problems.items) |p| {
+        try list.appendSlice(a, p.message);
+        try list.append(a, '\n');
+    }
+    return try list.toOwnedSlice(a);
+}
+
+fn scanFile(a: Allocator, path: []const u8, build_dirs: []const []const u8) ![]u8 {
+    var stage = bareStage(a, build_dirs, &.{});
+    const opened = try pathwalk.openFile(path, true);
+    const st = opened.stat;
+    sys.close(opened.fd);
+    stage.file(path, "pkg/file", "pkg/file", st);
+    return try problemText(a, &stage);
+}
+
+test "a measured file of 64 MiB is fully scanned and one byte past is partial" {
+    const kib: usize = 64 * 1024;
+    const mib: u64 = 64 * 1024 * 1024;
+    try std.testing.expectEqual(mib, scan_limit);
+    try std.testing.expectEqual(kib, scan_chunk);
+    try std.testing.expectEqual(@as(u64, 1024), mib / @as(u64, kib));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-scan-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const cross = "/b/cross/edge";
+    const inside = "/b/inside/ok";
+    const late = "/b/past/no";
+    const roots = [_][]const u8{ cross, inside, late };
+
+    const exact_path = try std.fs.path.join(a, &.{ dir, "exact" });
+    try placeBytes(exact_path, mib, &.{
+        .{ .at = @as(u64, kib) - 4, .bytes = cross },
+        .{ .at = mib - inside.len, .bytes = inside },
+    });
+    const exact = try scanFile(a, exact_path, &roots);
+    try std.testing.expect(std.mem.indexOf(u8, exact, "exceeds") == null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, cross) != null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, inside) != null);
+    try std.testing.expect(std.mem.indexOf(u8, exact, late) == null);
+
+    const past_len = mib + 1 + late.len;
+    const past_path = try std.fs.path.join(a, &.{ dir, "past" });
+    try placeBytes(past_path, past_len, &.{
+        .{ .at = @as(u64, kib) - 4, .bytes = cross },
+        .{ .at = mib - inside.len, .bytes = inside },
+        .{ .at = mib, .bytes = " " },
+        .{ .at = mib + 1, .bytes = late },
+    });
+    const past = try scanFile(a, past_path, &roots);
+    try std.testing.expect(std.mem.indexOf(u8, past, cross) != null);
+    try std.testing.expect(std.mem.indexOf(u8, past, inside) != null);
+    try std.testing.expect(std.mem.indexOf(u8, past, late) == null);
+    const note = try std.fmt.allocPrint(a, "pkg/file: size {d} exceeds {d} bytes; the bytes after the first {d} were not scanned", .{ past_len, mib, mib });
+    try std.testing.expect(std.mem.indexOf(u8, past, note) != null);
+
+    const short_path = try std.fs.path.join(a, &.{ dir, "short" });
+    const short_body = "/b/inside/ok";
+    try placeBytes(short_path, short_body.len, &.{.{ .at = 0, .bytes = short_body }});
+    const short = try scanFile(a, short_path, &roots);
+    try std.testing.expect(std.mem.indexOf(u8, short, "exceeds") == null);
+    try std.testing.expect(std.mem.indexOf(u8, short, inside) != null);
+}
+
+fn writeModule(path: []const u8, data: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, data);
+}
+
+fn expectModuleRead(a: Allocator, body: []const u8, chunk: usize, limit: u64, roots: []const []const u8, exempt: []const []const u8, base: []const u8) !void {
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-mod-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/m.lua", .{dir});
+    try writeModule(path, body);
+    const opened = try pathwalk.openFile(path, true);
+    defer sys.close(opened.fd);
+    const seeks = try a.alloc(Seek, roots.len);
+    for (roots, 0..) |root, i| seeks[i] = .{ .root = root, .eb_tmp = false, .site = exempt };
+    const buf = try a.alloc(u8, chunk);
+    const hash = try readModuleChunks(a, opened.fd, limit, buf, seeks, exempt, base);
+    try std.testing.expectEqualStrings(&sha256Hex(body), &hash);
+    for (roots, 0..) |root, i| {
+        const want = find(a, body, root, exempt, false, base, exempt);
+        if (want) |w| {
+            try std.testing.expectEqualStrings(w, seeks[i].hit orelse return error.TestExpectedEqual);
+        } else try std.testing.expect(seeks[i].hit == null);
+    }
+}
+
+test "a prepared module hashed in chunks matches the whole file" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024), module_chunk);
+    try std.testing.expectEqual(@as(u64, 1 << 30), module_byte_limit);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exempt = [_][]const u8{"/opt/state"};
+    const roots = [_][]const u8{ "/opt/build", "/tmp" };
+    const base = "/opt/mods/pkg";
+    const samples = [_][]const u8{
+        "",
+        "x",
+        "prepend /opt/build/src.c and /tmp/work/log",
+        "$ORIGIN/../../tmp/work",
+        " /opt/state/keep /opt/build/no",
+    };
+    for (samples) |sample| {
+        try expectModuleRead(a, sample, 1, module_byte_limit, &roots, &exempt, base);
+        try expectModuleRead(a, sample, 3, module_byte_limit, &roots, &exempt, base);
+        try expectModuleRead(a, sample, module_chunk, module_byte_limit, &roots, &exempt, base);
+    }
+    var split = try a.alloc(u8, module_chunk + 16);
+    @memset(split, 'a');
+    const marker = "/tmp/work/log";
+    const at = module_chunk - 3;
+    @memcpy(split[at..][0..marker.len], marker);
+    try expectModuleRead(a, split, module_chunk, module_byte_limit, &roots, &exempt, base);
+    try expectModuleRead(a, split, 5, module_byte_limit, &roots, &exempt, "");
+
+    const exact = "/opt/build";
+    try expectModuleRead(a, exact, 3, exact.len, &roots, &.{}, "");
+    const over = "/opt/build/x";
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-mod-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/over.lua", .{dir});
+    try writeModule(path, over);
+    const opened = try pathwalk.openFile(path, true);
+    defer sys.close(opened.fd);
+    var seek = [_]Seek{.{ .root = "/opt/build", .eb_tmp = false, .site = &.{} }};
+    var small: [4]u8 = undefined;
+    try std.testing.expectError(error.StreamTooLong, readModuleChunks(a, opened.fd, exact.len, &small, &seek, &.{}, ""));
+    try std.testing.expectEqualStrings("StreamTooLong", strerror(error.StreamTooLong));
+}
+
+test "a prepared module through Stage.moduleFile keeps the independent digest and the reference" {
+    const kib: usize = 64 * 1024;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-modmsg-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const lengths = [_]usize{ 0, 1, kib - 1, kib, kib + 1, kib * 2 };
+    for (lengths) |n| {
+        const body = try a.alloc(u8, n);
+        for (body, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+        const path = try std.fmt.allocPrint(a, "{s}/n{d}.lua", .{ dir, n });
+        try writeModule(path, body);
+        const digest = sha256Hex(body);
+        const entries = try a.dupe(Py.Entry, &.{
+            .{ .key = "rel", .value = Py.s("demo/1.lua") },
+            .{ .key = "prepared", .value = Py.s(path) },
+            .{ .key = "new_hash", .value = Py.s(&digest) },
+        });
+        var stage = bareStage(a, &.{}, &.{});
+        stage.moduleFile(.{ .dict = entries });
+        try std.testing.expectEqual(@as(usize, 0), stage.problems.items.len);
+    }
+
+    var body = try a.alloc(u8, kib + 32);
+    @memset(body, ' ');
+    const token = "/tmp/eb-ab_12xyz/mod";
+    const at = kib - 4;
+    @memcpy(body[at..][0..token.len], token);
+    const prepared = try std.fs.path.join(a, &.{ dir, "cross.lua" });
+    try writeModule(prepared, body);
+    const digest = sha256Hex(body);
+    const want_hit = find(a, body, "/tmp", &.{}, false, "", &.{});
+    try std.testing.expectEqualStrings(token, want_hit.?);
+    const entries = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(prepared) },
+        .{ .key = "new_hash", .value = Py.s(&digest) },
+    });
+    const tmp_roots = [_][]const u8{"/tmp"};
+    var stage = bareStage(a, &.{}, &tmp_roots);
+    stage.moduleFile(.{ .dict = entries });
+    try std.testing.expectEqual(@as(usize, 1), stage.problems.items.len);
+    const named = try std.fmt.allocPrint(a, "module file demo/1.lua: names {s}, under /tmp", .{token});
+    try std.testing.expectEqualStrings(named, stage.problems.items[0].message);
+
+    const bad_entries = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(prepared) },
+        .{ .key = "new_hash", .value = Py.s("00") },
+    });
+    var bad = bareStage(a, &.{}, &tmp_roots);
+    bad.moduleFile(.{ .dict = bad_entries });
+    try std.testing.expectEqual(@as(usize, 2), bad.problems.items.len);
+    const mismatch = try std.fmt.allocPrint(a, "module file demo/1.lua: sha256 is {s}, journal new_hash is 00", .{digest});
+    try std.testing.expectEqualStrings(mismatch, bad.problems.items[0].message);
+    try std.testing.expectEqualStrings(named, bad.problems.items[1].message);
+
+    const missing = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(try std.fs.path.join(a, &.{ dir, "missing.lua" })) },
+        .{ .key = "new_hash", .value = Py.s(&digest) },
+    });
+    var gone = bareStage(a, &.{}, &tmp_roots);
+    gone.moduleFile(.{ .dict = missing });
+    try std.testing.expectEqual(@as(usize, 1), gone.problems.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, gone.problems.items[0].message, "module file demo/1.lua: cannot be read: "));
+}
+
+test "a prepared module past a small limit is refused through Stage.moduleFileWithin" {
+    const body = "01234567";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "ebsr-capmsg-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const path = try std.fs.path.join(a, &.{ dir, "small.lua" });
+    try writeModule(path, body);
+    const digest = sha256Hex(body);
+    const entries = try a.dupe(Py.Entry, &.{
+        .{ .key = "rel", .value = Py.s("demo/1.lua") },
+        .{ .key = "prepared", .value = Py.s(path) },
+        .{ .key = "new_hash", .value = Py.s(&digest) },
+    });
+    var at = bareStage(a, &.{}, &.{});
+    at.moduleFileWithin(.{ .dict = entries }, body.len);
+    try std.testing.expectEqual(@as(usize, 0), at.problems.items.len);
+    var past = bareStage(a, &.{}, &.{});
+    past.moduleFileWithin(.{ .dict = entries }, body.len - 1);
+    try std.testing.expectEqual(@as(usize, 1), past.problems.items.len);
+    const refusal = try std.fmt.allocPrint(a, "module file demo/1.lua: cannot be read: {s}", .{strerror(error.StreamTooLong)});
+    try std.testing.expectEqualStrings(refusal, past.problems.items[0].message);
+}
+
+test "Lmod's python output names the module file and EBROOT" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const changes = try common.lmod.parsePython(a,
+        \\import os
+        \\os.environ["EBROOTX"] = "/a/b";
+        \\os.environ["_LMFILES_"] = "/s/demo/1.lua";
+        \\del os.environ["OLD"];
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 3), changes.len);
+    try std.testing.expectEqualStrings("EBROOTX", changes[0].name);
+    try std.testing.expectEqualStrings("/a/b", changes[0].value.?);
+    try std.testing.expectEqualStrings("_LMFILES_", changes[1].name);
+    try std.testing.expect(changes[2].value == null);
 }
