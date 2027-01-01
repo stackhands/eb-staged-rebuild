@@ -102,6 +102,19 @@ fn fuzzModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
 }
 
+/// Make every run that `step` starts, directly or through another named
+/// step, wait for `gate`.
+fn gateRuns(step: *std.Build.Step, gate: *std.Build.Step) void {
+    for (step.dependencies.items) |dep| {
+        if (dep == gate) continue;
+        switch (dep.tag) {
+            .top_level => gateRuns(dep, gate),
+            .run => dep.dependOn(gate),
+            else => {},
+        }
+    }
+}
+
 /// The static binary, stripped unless built for debugging, with the
 /// commit -Dcommit names, or with -Dtest-ops the test artifact; and the
 /// steps docs, test and formal.
@@ -166,7 +179,9 @@ pub fn build(b: *std.Build) void {
     lean_pin.has_side_effects = true;
     lean_pin.expectStdOutMatch("Lean (version 4.34.1,");
     formal.dependOn(&lean_pin.step);
-    addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReadHashedModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ReadHashed.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReadHashed.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-retained-broken.lean", "ih : ∀ (kept : List Nat), retainAll true kept cs");
     addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-limit-broken.lean", "omega could not prove the goal");
     addReadHashedLean(b, formal, &lean_pin.step, "ReadHashed-unkept-broken.lean", "ih : retainAll false [] cs = []");
@@ -193,7 +208,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-count.cfg", ".zig-cache/tlc-golden-cli-count", "formal/GoldenCli.tla", 12, "Invariant CountAdvances is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/GoldenCli-broken-type.cfg", ".zig-cache/tlc-golden-cli-type", "formal/GoldenCli.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "ToolPath.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ToolPathModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ToolPath.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ToolPath.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-override.lean", "toolSource (some \"zig-out/bin/eb-staged-rebuild\") \".zig-cache/o/eb-staged-rebuild\" = \"zig-out/bin/eb-staged-rebuild\"");
     addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-unset.lean", "toolSource none \".zig-cache/o/eb-staged-rebuild\" = \".zig-cache/o/eb-staged-rebuild\"");
     addReadHashedLean(b, formal, &lean_pin.step, "ToolPath-broken-install.lean", "installedAfterGolden goldenDependsOnInstall \"release\" \"debug\" = \"release\"");
@@ -202,7 +219,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-unset.cfg", ".zig-cache/tlc-tool-path-unset", "formal/ToolPath.tla", 12, "Invariant UnsetUsesEmitted is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-install.cfg", ".zig-cache/tlc-tool-path-install", "formal/ToolPath.tla", 12, "Invariant InstalledStays is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/ToolPath-broken-type.cfg", ".zig-cache/tlc-tool-path-type", "formal/ToolPath.tla", 12, "Invariant TypeOK is violated.");
-    addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CanonicalPathModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "CanonicalPath.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CanonicalPath.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath-broken-alias.lean", "heldText (afterPut false \"/esr-missing-absolute/tool-bin32\") = \"/esr-missing-absolute/tool-bin32\"");
     addReadHashedLean(b, formal, &lean_pin.step, "CanonicalPath-broken-existing.lean", "(canonical true (absolute true \"/cwd\" (start \"/repo\"))).held = Cell.arena");
     addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath.cfg", ".zig-cache/tlc-canonical-path", "formal/CanonicalPath.tla", 0, "");
@@ -211,7 +230,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-existing.cfg", ".zig-cache/tlc-canonical-path-existing", "formal/CanonicalPath.tla", 12, "Invariant ExistingPathIsArenaOwned is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/CanonicalPath-broken-type.cfg", ".zig-cache/tlc-canonical-path-type", "formal/CanonicalPath.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/JsonEscapeModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "JsonEscape.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/JsonEscape.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-tab.lean", "escape 9 = [92, 116]");
     addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-delete.lean", "escape 127 = [92, 117, 48, 48, 55, 102]");
     addReadHashedLean(b, formal, &lean_pin.step, "JsonEscape-broken-latin.lean", "escape 233 = [92, 117, 48, 48, 101, 57]");
@@ -229,7 +250,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-byte.cfg", ".zig-cache/tlc-json-escape-byte", "formal/JsonEscape.tla", 12, "Invariant InvalidBytes is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/JsonEscape-broken-utf8.cfg", ".zig-cache/tlc-json-escape-utf8", "formal/JsonEscape.tla", 12, "Invariant ByteWalk is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/PrepareContextModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "PrepareContext.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/PrepareContext.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext-broken-failure.lean", "(prepareContext [(true, 493), (false, 493)]).exit = 1");
     addReadHashedLean(b, formal, &lean_pin.step, "PrepareContext-broken-mode.lean", "(prepareContext [(true, 493)]).modes = [488]");
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext.cfg", ".zig-cache/tlc-prepare-context", "formal/PrepareContext.tla", 0, "");
@@ -237,7 +260,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-mode.cfg", ".zig-cache/tlc-prepare-context-mode", "formal/PrepareContext.tla", 12, "Invariant SuccessfulChmodSetsMode is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/PrepareContext-broken-type.cfg", ".zig-cache/tlc-prepare-context-type", "formal/PrepareContext.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/StagedRuntimeModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "StagedRuntime.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/StagedRuntime.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-dialect.lean", "lmodDialect = Dialect.python");
     addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-child.lean", "startsInterpreter Child.inuse = false");
     addReadHashedLean(b, formal, &lean_pin.step, "StagedRuntime-broken-load.lean", "loadAccepted true [Stmt.set lmfiles otherFile] = false");
@@ -255,7 +280,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-hold.cfg", ".zig-cache/tlc-staged-runtime-hold", "formal/StagedRuntime.tla", 12, "Invariant ReadyAfterHold is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/StagedRuntime-broken-type.cfg", ".zig-cache/tlc-staged-runtime-type", "formal/StagedRuntime.tla", 12, "Invariant TypeOK is violated.");
 
-    addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote.lean", null);
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/LuaQuoteModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "LuaQuote.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/LuaQuote.lean");
     addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-quote.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
     addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-slash.lean", "decode (quote [113, 34, 98, 92, 99, 1, 100, 2, 49, 10, 102]) =");
     addReadHashedLean(b, formal, &lean_pin.step, "LuaQuote-broken-decimal.lean", "encode [2, 49] = [92, 48, 48, 50, 49]");
@@ -389,6 +416,106 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/ListWalk.cfg", ".zig-cache/tlc-list-walk", "formal/ListWalk.tla", 0, "");
     addSpecTlc(b, formal, tla_jar, "formal/ListWalk-broken-keep.cfg", ".zig-cache/tlc-list-walk-keep", "formal/ListWalk.tla", 12, "Invariant FinishedWalksLeaveNoLedger is violated.");
     addSpecTlc(b, formal, tla_jar, "formal/ListWalk-broken-type.cfg", ".zig-cache/tlc-list-walk-type", "formal/ListWalk.tla", 12, "Invariant TypeOK is violated.");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnfinishedModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "Unfinished.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Unfinished.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-classify.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-resume.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-rollback.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-order.lean", "Type mismatch");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-missing.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-plain.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-prefix.lean", "is false");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-landed.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-held.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-shared.lean", "unsolved goals");
+    addReadHashedLean(b, formal, &lean_pin.step, "Unfinished-broken-complete.lean", "unsolved goals");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished.cfg", ".zig-cache/tlc-unfinished", "formal/Unfinished.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-classify.cfg", ".zig-cache/tlc-unfinished-classify", "formal/Unfinished.tla", 12, "Invariant EveryStateIsClassified is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-resume.cfg", ".zig-cache/tlc-unfinished-resume", "formal/Unfinished.tla", 12, "Invariant ResumeStatesNameResume is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-rollback.cfg", ".zig-cache/tlc-unfinished-rollback", "formal/Unfinished.tla", 12, "Invariant InterruptedRollbackNamesRollback is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-order.cfg", ".zig-cache/tlc-unfinished-order", "formal/Unfinished.tla", 12, "Invariant SelectedIsOrderedSubset is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-missing.cfg", ".zig-cache/tlc-unfinished-missing", "formal/Unfinished.tla", 12, "Invariant SelectedHoldsEveryUnfinished is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-plain.cfg", ".zig-cache/tlc-unfinished-plain", "formal/Unfinished.tla", 12, "Invariant PlainStatusWithoutUnfinished is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-prefix.cfg", ".zig-cache/tlc-unfinished-prefix", "formal/Unfinished.tla", 12, "Invariant OnlyFullUnfinishedOption is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-type.cfg", ".zig-cache/tlc-unfinished-type", "formal/Unfinished.tla", 12, "Invariant TypeOK is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-landed.cfg", ".zig-cache/tlc-unfinished-landed", "formal/Unfinished.tla", 12, "Invariant LandedStopNamesIntervention is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-held.cfg", ".zig-cache/tlc-unfinished-held", "formal/Unfinished.tla", 12, "Invariant HeldResumeNamesIntervention is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-shared.cfg", ".zig-cache/tlc-unfinished-shared", "formal/Unfinished.tla", 12, "Invariant SharedLandedStopNamesIntervention is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/Unfinished-broken-complete.cfg", ".zig-cache/tlc-unfinished-complete", "formal/Unfinished.tla", 12, "Invariant CompleteLandedStopNamesIntervention is violated.");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnpublishedModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/Unpublished.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ModuleFileModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ModuleFile.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/RecoverStopModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "RecoverStop.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/RecoverStop.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-plain.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-linked.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-preview.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-quiet.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-names.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-retry.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-record.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-again.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-undo.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "RecoverStop-broken-exit.lean", "Tactic `decide` proved");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop.cfg", ".zig-cache/tlc-recover-stop", "formal/RecoverStop.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-plain.cfg", ".zig-cache/tlc-recover-stop-plain", "formal/RecoverStop.tla", 12, "Invariant RefusedPlainRecoveryNeedsIntervention is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-linked.cfg", ".zig-cache/tlc-recover-stop-linked", "formal/RecoverStop.tla", 12, "Invariant RefusedLinkedRecoveryStaysFailed is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-preview.cfg", ".zig-cache/tlc-recover-stop-preview", "formal/RecoverStop.tla", 12, "Invariant PreviewGivesTheRecoveryOutcome is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-quiet.cfg", ".zig-cache/tlc-recover-stop-quiet", "formal/RecoverStop.tla", 12, "Invariant PreviewRecordsAndMovesNothing is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-names.cfg", ".zig-cache/tlc-recover-stop-names", "formal/RecoverStop.tla", 12, "Invariant RecoveryKeepsBothTrees is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-retry.cfg", ".zig-cache/tlc-recover-stop-retry", "formal/RecoverStop.tla", 12, "Invariant FailedRetryFlushNeedsIntervention is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-record.cfg", ".zig-cache/tlc-recover-stop-record", "formal/RecoverStop.tla", 12, "Invariant OnlyAPlainStopIsRecorded is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-again.cfg", ".zig-cache/tlc-recover-stop-again", "formal/RecoverStop.tla", 12, "Invariant RecordedStopKeepsTheNames is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-undo.cfg", ".zig-cache/tlc-recover-stop-undo", "formal/RecoverStop.tla", 12, "Invariant RecordedStopSkipsTheRestore is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-exit.cfg", ".zig-cache/tlc-recover-stop-exit", "formal/RecoverStop.tla", 12, "Invariant BothRefusalsExit2 is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverStop-broken-type.cfg", ".zig-cache/tlc-recover-stop-type", "formal/RecoverStop.tla", 12, "Invariant TypeOK is violated.");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ClosedParentModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ClosedParent.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/FuzzSeedsModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "FuzzSeeds.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/FuzzSeeds.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-bytes.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-order.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-fit.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-name.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-content.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-other.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-plain.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-first.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "FuzzSeeds-broken-gate.lean", "Tactic `decide` proved");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.cfg", ".zig-cache/tlc-fuzz-seeds", "formal/FuzzSeeds.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-bytes.cfg", ".zig-cache/tlc-fuzz-seeds-bytes", "formal/FuzzSeeds.tla", 12, "Invariant SeedsKept is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-order.cfg", ".zig-cache/tlc-fuzz-seeds-order", "formal/FuzzSeeds.tla", 12, "Invariant OrderKept is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-fit.cfg", ".zig-cache/tlc-fuzz-seeds-fit", "formal/FuzzSeeds.tla", 12, "Invariant SlicesFit is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-name.cfg", ".zig-cache/tlc-fuzz-seeds-name", "formal/FuzzSeeds.tla", 12, "Invariant BinaryNameRefused is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-content.cfg", ".zig-cache/tlc-fuzz-seeds-content", "formal/FuzzSeeds.tla", 12, "Invariant BinaryContentRefused is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-other.cfg", ".zig-cache/tlc-fuzz-seeds-other", "formal/FuzzSeeds.tla", 12, "Invariant OtherEntryRefused is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-plain.cfg", ".zig-cache/tlc-fuzz-seeds-plain", "formal/FuzzSeeds.tla", 12, "Invariant PlainCorpusAccepted is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-first.cfg", ".zig-cache/tlc-fuzz-seeds-first", "formal/FuzzSeeds.tla", 12, "Invariant StopsAtFirstRefusal is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-gate.cfg", ".zig-cache/tlc-fuzz-seeds-gate", "formal/FuzzSeeds.tla", 12, "Invariant EveryRunGated is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds-broken-type.cfg", ".zig-cache/tlc-fuzz-seeds-type", "formal/FuzzSeeds.tla", 12, "Invariant TypeOK is violated.");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CaptureFilesModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "CaptureFiles.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/CaptureFiles.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnlinkIntentModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/UnlinkIntent.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReferenceScanModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/ReferenceScan.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/RollbackPreviewModel.lean");
+    addLakeLean(b, formal, &lean_pin.step, "ComparatorChallenges/RollbackPreview.lean");
+    addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-own.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-other.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-order.lean", "Tactic `decide` proved");
+    addReadHashedLean(b, formal, &lean_pin.step, "CaptureFiles-broken-free.lean", "Tactic `decide` proved");
+    addSpecTlc(b, formal, tla_jar, "formal/CaptureFiles.cfg", ".zig-cache/tlc-capture-files", "formal/CaptureFiles.tla", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/CaptureFiles-broken-own.cfg", ".zig-cache/tlc-capture-files-own", "formal/CaptureFiles.tla", 12, "Invariant OwnOutputOnly is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CaptureFiles-broken-other.cfg", ".zig-cache/tlc-capture-files-other", "formal/CaptureFiles.tla", 12, "Invariant ContentIsOwn is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CaptureFiles-broken-order.cfg", ".zig-cache/tlc-capture-files-order", "formal/CaptureFiles.tla", 12, "Invariant OrderKept is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CaptureFiles-broken-free.cfg", ".zig-cache/tlc-capture-files-free", "formal/CaptureFiles.tla", 12, "Invariant OpenUntilClosed is violated.");
+    addSpecTlc(b, formal, tla_jar, "formal/CaptureFiles-broken-type.cfg", ".zig-cache/tlc-capture-files-type", "formal/CaptureFiles.tla", 12, "Invariant TypeOK is violated.");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-gate.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-link.lean", "Tactic `decide` proved");
     addReadHashedLean(b, formal, &lean_pin.step, "FuzzInputs-broken-safe.lean", "Tactic `decide` proved");
@@ -446,6 +573,18 @@ pub fn build(b: *std.Build) void {
     comparator.dependOn(&comparator_run.step);
     formal.dependOn(comparator);
 
+    const corpus_mod = b.createModule(.{
+        .root_source_file = b.path("zig/fuzz_corpus_check.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const corpus_exe = b.addExecutable(.{ .name = "fuzz-corpus-check", .root_module = corpus_mod });
+    const corpus_run = b.addRunArtifact(corpus_exe);
+    corpus_run.setCwd(b.path("."));
+    corpus_run.has_side_effects = true;
+    corpus_run.expectExitCode(0);
+    b.step("fuzz-corpus-check", "Refuse a binary file, a .bin or .gz name in any letter case, a directory or a symlink in zig/fuzz_corpus/").dependOn(&corpus_run.step);
+
     const fuzz_replay = b.addTest(.{ .root_module = fuzzModule(b, target, optimize, test_ops, options.createModule()) });
     test_step.dependOn(&b.addRunArtifact(fuzz_replay).step);
 
@@ -471,6 +610,8 @@ pub fn build(b: *std.Build) void {
     const run_size_fuzz = b.addRunArtifact(size_fuzz);
     test_step.dependOn(&run_size_fuzz.step);
     b.step("fuzz-size", "Run the list --size accounting fuzz test, built with LLVM").dependOn(&run_size_fuzz.step);
+    gateRuns(test_step, &corpus_run.step);
+    run_fuzz_tests.step.dependOn(&corpus_run.step);
 
     const fuzz_limit = b.option(u32, "fuzz-limit", "Iterations of zig build fuzz, from 1 to 1000000") orelse 1000;
     if (fuzz_limit == 0 or fuzz_limit > 1_000_000) {
@@ -495,5 +636,6 @@ pub fn build(b: *std.Build) void {
     fuzz_run.setCwd(b.path("."));
     fuzz_run.has_side_effects = true;
     fuzz_run.expectExitCode(0);
+    fuzz_run.step.dependOn(&corpus_run.step);
     b.step("fuzz", "Fuzz the eb-staged-rebuild parsers in safe optimization with a bounded --fuzz limit").dependOn(&fuzz_run.step);
 }

@@ -48,7 +48,7 @@ eb-staged-rebuild forward --print-rpath-filter [--software DIR] [--modules DIR]
 eb-staged-rebuild forward --list [--json] [--software DIR] [--state-root DIR]
 eb-staged-rebuild forward --users [--json] [--software DIR] [--state-root DIR]
 eb-staged-rebuild abi [--consumer FILE]... [--json] OLD NEW
-eb-staged-rebuild status --state-root DIR [--json] [RUN_ID]
+eb-staged-rebuild status --state-root DIR [--unfinished] [--json] [RUN_ID]
 eb-staged-rebuild list --state-root DIR [--unpublished] [--size] [--json]
 eb-staged-rebuild resolve MODULE_FILE
 #+end_example
@@ -259,6 +259,8 @@ A rollback that would be refused is refused with the same message and the same e
 A swap intent that a one-run rollback cannot clear is refused the same way, and the message names the errno that =unlinkat= would return.
 A missing swap intent on a read-only mount is refused with Errno 30, because =unlinkat= checks the mount before it looks the name up.
 A directory that cannot accept a write the rollback would make, such as one of mode 0555, is refused with Errno 13 and exit status 2.
+When that directory is the parent of a pair of directories left at a hold name, the preview exits 2 with the same message as =rollback= and records nothing.
+The real =rollback= records =landed_stopped= in the journal, so a later =rollback= or preview of that run stops for intervention.
 When a lock file is absent and the state root cannot create it, the preview names Errno 13 and exits 2.
 When that state root can accept the lock file, the preview leaves the lock file missing.
 When a state root is absent and its parent cannot create it, the preview names Errno 13 and exits 2.
@@ -566,6 +568,7 @@ Print the journals of the state root, or the one of the run =RUN_ID=, in the ord
 | Option         | Meaning                                                                                        |
 |----------------+------------------------------------------------------------------------------------------------|
 | =--state-root= | The state root; the default is =EB_STAGED_REBUILD_STATE_ROOT=, and one of the two is required. |
+| =--unfinished= | List only the journals that still need an operator, each with its next step.                   |
 | =--json=       | Print one JSON document instead of the text. The text is unchanged without it.                |
 
 A run prints =RUN_ID  STATE  backend=BACKEND  modules=PUBLISHED/PLANNED=, its message, and a line for each module of its plan: the module's status, its module file under the module tree, and its =live= and =retired= paths.
@@ -582,6 +585,45 @@ A forward record has =kind= =forward=, =run_id=, =state=, =message=, =module=, =
 A missing value is =null=.
 With no journal the document is ={"runs": []}=, and the exit status is still 0.
 A =RUN_ID= with no journal is still a refusal.
+
+=--unfinished= keeps only the journals that still need an operator, in the order =status= prints them.
+After the lines of each journal it prints =next:= and the next step for that journal.
+The command names the state root.
+=resume RUN_ID= and =rollback RUN_ID= name that run.
+=rollback --to= names the recorded =rollback_to=.
+=retire= names the module file, and =forward= names the arguments the journal records.
+Each value is one POSIX shell word.
+
+| Journal | State                                                    | Next command                                                                                   |
+|---------+----------------------------------------------------------+------------------------------------------------------------------------------------------------|
+| rebuild | =created=, =building=, =failed=, =built=, =publishing=   | =resume RUN_ID=                                                                                |
+| rebuild | =rolling_back=                                           | =rollback --to GEN= with the recorded =rollback_to=, or =rollback RUN_ID= without one          |
+| rebuild | =complete= with an interrupted rollback                  | =rollback RUN_ID=                                                                              |
+| retire  | =retiring=                                               | =retire --module-file MODULE_FILE= with a ledger policy, and =rollback RUN_ID= otherwise       |
+| forward | =created=, =publishing=                                  | =forward= with the arguments the journal records, or =rollback RUN_ID= when one is missing     |
+| forward | =publishing= with a =restoring= module                   | =rollback RUN_ID=                                                                              |
+| forward | =complete= with an interrupted rollback                  | =rollback RUN_ID=                                                                              |
+| rebuild | any state, with =landed_stopped=                         | =intervention: the run stops for intervention and keeps the landed names=                      |
+| rebuild | =built=, =publishing=, with =seal_stopped=               | =intervention: staged directory needs intervention=                                            |
+| rebuild | =created=, =building=, =failed=, with =stage_scan_error= | =intervention: the journal records stage_scan_error, so resume refuses this run=               |
+
+A =complete= journal has an interrupted rollback when a module is =restoring= or =restored=, or when the =.eb-staged-rebuild-complete= file in a retired directory names that run.
+=gc= keeps the trees of such a run by the same test.
+=--unfinished= passes over a retired path that =gc= would refuse.
+Three stops that a rebuild journal records come before the rows above, and =next:= then gives =intervention:= and a reason instead of a command.
+A rebuild journal with =landed_stopped= is listed in every state, because =resume= and =rollback= both stop for intervention and keep the landed names.
+A =rolling_back= journal gets the same line when another journal that rolls back to the same =rollback_to= records =landed_stopped=.
+A =rolling_back= journal also gets that line when a later =complete= journal on one of the target's install paths records =landed_stopped=, because =rollback --to= stops on that journal.
+=seal_stopped= blocks =resume= for a =built= or =publishing= journal.
+A recorded =stage_scan_error= blocks it for a =created=, =building= or =failed= one.
+The next step follows from the journal's kind, state and recorded stops.
+The named command still runs its own checks and may refuse.
+Every other journal is left out, including one whose state is unknown.
+With none left, =status --unfinished= prints =no unfinished runs=.
+=--unfinished= takes no lock and leaves the state root unchanged.
+=--json= with =--unfinished= adds =next= to each run object.
+Only the full name =--unfinished= selects it, and =--u= stays an unrecognized argument.
+=status --help= keeps the help it prints without =--unfinished=, and =status --unfinished --help= shows =--unfinished=.
 
 *** list
 

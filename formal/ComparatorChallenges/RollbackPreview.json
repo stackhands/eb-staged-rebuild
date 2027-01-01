@@ -1,0 +1,35 @@
+{
+  "challenge_module": "ComparatorChallenges.RollbackPreview",
+  "solution_module": "RollbackPreview",
+  "theorem_names": [
+    "refused_preview_exits_2",
+    "preview_writes_nothing",
+    "preview_names_the_restore",
+    "preview_lock_leaves_disk",
+    "commit_lock_writes_lock_files",
+    "preview_reads_hold_as_live",
+    "preview_reads_recovered_other",
+    "preview_treats_pending_as_delivered",
+    "preview_refuses_a_held_lock",
+    "chain_preview_recovers_the_live_hold",
+    "chain_preview_refuses_an_unreadable_swap_intent",
+    "chain_preview_refuses_an_intent_it_cannot_clear",
+    "chain_preview_matches_rollback_on_swap_intents",
+    "chain_preview_intent_writes_nothing",
+    "chain_preview_clears_an_unreadable_done_intent",
+    "chain_preview_reads_the_exchanged_entry",
+    "chain_preview_reads_a_recovered_hold",
+    "chain_preview_reads_the_entry_on_the_disk",
+    "chain_preview_refusal_names_no_undo",
+    "restored_preview_refuses_a_directory_intent",
+    "one_run_preview_matches_rollback_refusal",
+    "one_run_preview_reports_a_failed_restore"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

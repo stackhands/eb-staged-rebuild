@@ -4666,6 +4666,7 @@ test "a one-run preview names Errno 13 for a parent of mode 0555" {
         try atomic.makedirs(gen);
         try atomic.makedirs(run_dir);
         defer {
+            swap.clearLandedStop();
             chmod(demo, 0o755) catch {};
             chmod(mod_parent, 0o755) catch {};
             chmod(link_parent, 0o755) catch {};
@@ -4756,6 +4757,23 @@ test "a one-run preview names Errno 13 for a parent of mode 0555" {
                 try std.testing.expectEqualStrings("new-module\n", try fileText(a, mod_live));
                 try std.testing.expect(std.mem.eql(u8, kind(try a.print("{s}.swap-intent", .{retired})), "missing"));
                 try std.testing.expect(std.mem.eql(u8, kind(link_live), "symlink"));
+            } else if (gate == .hold) {
+                try std.testing.expectEqual(@as(E, error.NeedsIntervention), errs[0]);
+                try std.testing.expect(landedStopped(&rolling));
+                try std.testing.expect(std.mem.indexOf(u8, try fileText(a, journal_path), "\"landed_stopped\": true") != null);
+                swap.clearLandedStop();
+                try chmod(demo, 0o755);
+                var again = testRun(a, &ctx, env, rolling.journal);
+                again.path = journal_path;
+                again.spec.state_root = state_root;
+                again.spec.software = software;
+                again.spec.modules = modules;
+                try std.testing.expectError(error.NeedsIntervention, previewRollbackRun(&again));
+                try std.testing.expectEqualStrings("the run stops for intervention and keeps the landed names", again.why);
+                again.why = "";
+                try std.testing.expectError(error.NeedsIntervention, rollbackRun(&again));
+                try std.testing.expectEqualStrings("the run stops for intervention and keeps the landed names", again.why);
+                try std.testing.expectEqualStrings("new\n", try fileText(a, try std.fs.path.join(a, &.{ hold, "PAYLOAD" })));
             }
         }
         const want = switch (gate) {

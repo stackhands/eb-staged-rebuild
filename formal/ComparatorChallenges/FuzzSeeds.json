@@ -1,0 +1,22 @@
+{
+  "challenge_module": "ComparatorChallenges.FuzzSeeds",
+  "solution_module": "FuzzSeeds",
+  "theorem_names": [
+    "moved_seed_keeps_bytes",
+    "moved_seeds_keep_their_order",
+    "seed_slices_fit_their_buffers",
+    "binary_name_refused",
+    "binary_content_refused",
+    "other_entry_refused",
+    "plain_file_accepted",
+    "corpus_check_stops_at_first_refusal",
+    "every_run_waits_for_corpus"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

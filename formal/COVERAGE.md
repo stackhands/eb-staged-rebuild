@@ -703,3 +703,125 @@ Each property has one `formal/ListSize-broken-*.cfg` that violates it.
 `formal/ListWalk.tla` opens and closes three tree walks and checks `TypeOK` and `FinishedWalksLeaveNoLedger`.
 `FinishedWalksLeaveNoLedger` says a closed walk holds no ledger.
 Each of those two invariants has one `formal/ListWalk-broken-*.cfg` that violates it.
+
+`formal/Unfinished.lean` covers `next`, `select`, `selectAmong` and `targetLanded` in `zig/unfinished.zig`.
+It also covers `cmdStatus` and `unfinishedOption` in `zig/main.zig`.
+`every_state_is_classified` says which kind and state pairs of a journal still need an operator.
+It compares `uNext` with `uNeeds` in `formal/ComparatorChallenges/UnfinishedModel.lean`.
+`EveryStateIsClassified` likewise compares `NextOf` with `Needs`.
+`resume_states_name_resume` says a journal names `resume` exactly when it is a rebuild journal in a state that `resumeLocked` in `zig/run.zig` rebuilds or publishes, and it records no stop.
+`interrupted_rollback_names_rollback` says an interrupted rollback names `rollback`, and `rollback --to` when the journal records a target.
+`selected_is_ordered_subset` says the listed journals are a subsequence of the full list.
+`selected_holds_every_unfinished` says every unfinished journal of the full list is listed, and no other.
+`plain_status_without_unfinished` says `status` without `--unfinished` lists every journal.
+`only_full_unfinished_option` says only the full name `--unfinished` selects the option.
+`landed_stop_names_intervention` says a rebuild journal with `landed_stopped` names intervention in every state.
+`held_resume_names_intervention` says a rebuild journal names intervention when `seal_stopped` or `stage_scan_error` blocks `resume` in its state.
+`shared_landed_stop_names_intervention` says a landed stop on one `rolling_back` journal also stops the others that roll back to the same target.
+`complete_landed_stop_names_intervention` says a `rolling_back` journal names intervention when a complete journal that `runsOver` picks records `landed_stopped`.
+`uHeld` models `seal_stopped` in `built` and `publishing` and `stage_scan_error` in `created`, `building` and `failed`.
+In `uAmong`, every journal with a target rolls back to the same one.
+`uCovers` uses `canRepeat` on a complete rebuild journal as the `runsOver` pick.
+`uNext` uses `canRepeat` for retire and forward journals, and a complete rebuild journal keeps that flag for this pick.
+`formal/ComparatorChallenges/Unfinished.lean` states and proves the same eleven theorems for Comparator.
+`formal/Unfinished.tla` walks every pair of journals drawn from each kind and state, with the recorded stops, and checks `TypeOK` and the same eleven properties.
+`repeat` on a complete rebuild journal whose stop is `landed` is that `runsOver` pick.
+Each property has one `formal/Unfinished-broken-*.cfg` that violates it.
+
+`formal/Unpublished.lean`, `formal/ModuleFile.lean` and `formal/ReadHashed.lean` now import their definitions from `formal/ComparatorChallenges/`.
+`formal/ComparatorChallenges/Unpublished.lean`, `formal/ComparatorChallenges/ModuleFile.lean` and `formal/ComparatorChallenges/ReadHashed.lean` state and prove their 19 theorems for Comparator.
+
+`formal/RecoverStop.lean` covers `recoverEntries`, `previewRecover`, `PreviewDisk.recover` and `previewHoldRename` in `zig/swap.zig`.
+It also covers `recoverPair`, `swapPair`, `persistLandedStop` and `stopIfLanded` in `zig/run.zig`, `outcome` in `zig/admin.zig`, and `recoverInterrupted` and `swapDirectories` in zig-common's `src/swap.zig`.
+A plain pair has two directories, and a linked pair has a symbolic link in one place.
+`refused_plain_recovery_needs_intervention` says a refused rename in the recovery of a plain pair needs intervention and sets the stop flag of `landedStop`.
+`refused_linked_recovery_stays_failed` says a refused first rename of a linked pair is still a plain failure.
+`preview_gives_the_recovery_outcome` says the preview gives the outcome of the recovery for an open parent and for a closed one.
+`preview_records_and_moves_nothing` says the preview records no stop and moves no tree.
+`recovery_keeps_both_trees` says where the old tree 17 and the new tree 42 sit after a recovery.
+`failed_retry_flush_needs_intervention` says a failed parent flush on a retry of a finished swap with its intent still on disk needs intervention.
+`only_a_plain_stop_is_recorded` says the journal records a stop exactly when a rename of a plain recovery is refused.
+`recorded_stop_keeps_the_names` says a later command leaves the names alone once the stop is recorded.
+`recorded_stop_skips_the_restore` says a failure inside the steps of `publish` or `rollbackRun` leads to no restore after such a stop.
+`both_refusals_exit_2` says both kinds of refusal exit 2.
+Each theorem has one `formal/RecoverStop-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/RecoverStop.lean` states the same ten theorems with their proofs for Comparator.
+`formal/RecoverStop.tla` runs a preview, a recovery or such a retry, the journal record and a later command, and checks `TypeOK` and the same ten properties.
+The preview in both files foresees only a refused first rename, as `previewHoldRename` does.
+Each property has one `formal/RecoverStop-broken-*.cfg` that violates it.
+
+`formal/ClosedParent.lean` now imports its definitions from `formal/ComparatorChallenges/ClosedParentModel.lean`.
+`formal/ComparatorChallenges/ClosedParent.lean` states its eight theorems with their proofs for Comparator.
+
+`formal/FuzzSeeds.lean` has nine theorems over Lean 4 definitions written after `raw`, `seed`, `entry`, `checkFrames`, `checkFile`, `checkEntry` and `checkDir` in `zig/fuzz_corpus.zig` and `gateRuns` in `build.zig`.
+Those definitions take the kind of each name and content as given and leave out the 64 KiB limit.
+`moved_seed_keeps_bytes` states that a sample seed of four bytes moved from a file into source keeps those bytes and is stored in source.
+`moved_seeds_keep_their_order` states that three sample seeds replay in their old order, and an entry of two seeds frames them in the order given.
+`seed_slices_fit_their_buffers` states that sample slice lengths up to their buffer sizes pass, while a longer slice and an extra slice fail.
+`binary_name_refused` states that `fsCheckFile` refuses a binary name with either kind of content.
+`binary_content_refused` states that `fsCheckFile` refuses binary content under a plain name.
+`other_entry_refused` states that `fsCheckEntry` and `fsCheckDir` refuse an entry other than a regular file.
+`plain_file_accepted` states that `fsCheckFile` accepts one plain-text file and `fsCheckDir` accepts two.
+`corpus_check_stops_at_first_refusal` states that `fsCheckDir` returns the first refusal in two sample lists.
+`every_run_waits_for_corpus` states that none of three test runs starts after a refusal, and all three start after a clean corpus.
+Each theorem has one `formal/FuzzSeeds-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/FuzzSeeds.lean` states the same nine theorems with their proofs for Comparator.
+`formal/FuzzSeeds.tla` moves two seeds into source, scans a corpus of two entries and starts up to two test runs.
+It checks `TypeOK` and nine properties.
+`SeedsKept` requires that the two seeds stored in source are the two seeds of the old files.
+`OrderKept` requires that those two seeds stay in their old order.
+`SlicesFit` requires that the length of the stored seed fits the buffer of the fuzz test.
+`BinaryNameRefused` requires that the scan refuses a corpus with a binary name.
+`BinaryContentRefused` requires that the scan refuses a corpus with binary content.
+`OtherEntryRefused` requires that the scan refuses a corpus with an entry other than a regular file.
+`PlainCorpusAccepted` requires that the scan accepts a corpus of two plain-text files.
+`StopsAtFirstRefusal` requires that the scan stops at the first bad entry and reports that entry.
+`EveryRunGated` requires that a test run starts only after the scan, and only when both entries are plain text.
+Each property has one `formal/FuzzSeeds-broken-*.cfg` that violates it.
+
+`formal/CanonicalPath.lean`, `formal/ToolPath.lean`, `formal/PrepareContext.lean` and `formal/JsonEscape.lean` now import their definitions from the matching `*Model.lean` file in `formal/ComparatorChallenges/`.
+`formal/ComparatorChallenges/CanonicalPath.lean`, `formal/ComparatorChallenges/ToolPath.lean`, `formal/ComparatorChallenges/PrepareContext.lean` and `formal/ComparatorChallenges/JsonEscape.lean` state their 21 theorems with their proofs for Comparator.
+Each of those 21 theorems checks fixed example values of the Lean 4 definitions.
+
+`formal/CaptureFiles.lean` has four theorems over Lean 4 definitions written after `openCaptureFile`, `readCapture` and `captureList` in `zig/main.zig`.
+The definitions cover two captures and two sample outputs.
+They cover five of the 20 possible orders of the open, write and read steps of those two captures.
+Each of the four theorems ranges over every value of its arguments, and none has a hypothesis.
+`each_capture_reads_its_own_output` states that after each of the five orders, and for every pair of sample outputs, each capture reads back the bytes it wrote.
+`other_capture_leaves_content` states that for every pair of sample outputs, the content of one capture stays the bytes it wrote after the other capture opens and writes, in both directions.
+`writes_read_back_in_order` states that for every pair of sample outputs, two writes to one capture read back in the order written.
+`read_frees_only_its_own_file` states that for each capture, its file is open once opened, and reading it closes that file and leaves the file of the other capture open.
+The first three theorems compare against `capWant`, a copy of the sample bytes in `capBytes`.
+Each theorem has one `formal/CaptureFiles-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/CaptureFiles.lean` states the same four theorems with their proofs for Comparator.
+`formal/CaptureFiles.tla` follows two processes that each open a capture file, write two values, read the file and close it.
+Each of the two processes takes one of two sample outputs, so the checker starts from four states.
+It checks `TypeOK` and four properties.
+`OwnOutputOnly` requires that each process that has read its file got exactly the two values it wrote, in order.
+`ContentIsOwn` requires that the file of each process contains exactly the values that process has written so far, in order.
+`OrderKept` requires that when a process has read two values, they come in the order it wrote them.
+`OpenUntilClosed` requires that the file of each process is open from its open step until its close step, and closed otherwise.
+Each property has one `formal/CaptureFiles-broken-*.cfg` that violates it.
+`formal/CaptureFiles-broken-own.cfg` sends both processes to one shared file.
+
+`formal/StagedRuntime.lean`, `formal/UnlinkIntent.lean` and `formal/ReferenceScan.lean` now import their definitions from the matching `*Model.lean` file in `formal/ComparatorChallenges/`.
+`formal/ComparatorChallenges/StagedRuntime.lean`, `formal/ComparatorChallenges/UnlinkIntent.lean` and `formal/ComparatorChallenges/ReferenceScan.lean` state their 22 theorems with their proofs for Comparator.
+The function names in those theorems mean the Lean 4 functions.
+Three of the 22 theorems range over every value of their arguments without a hypothesis, all three in `formal/UnlinkIntent.lean`.
+Six have a hypothesis, five in `formal/UnlinkIntent.lean` and `shorter_is_whole` in `formal/ReferenceScan.lean`.
+The other 13 check fixed example values, all 11 of `formal/StagedRuntime.lean` and two of `formal/ReferenceScan.lean`.
+
+`formal/RollbackPreview.lean` now imports its definitions from `formal/ComparatorChallenges/RollbackPreviewModel.lean`.
+`formal/ComparatorChallenges/RollbackPreview.lean` states its 22 theorems with their proofs for Comparator.
+The function names in those theorems mean the Lean 4 functions.
+Seven of the 22 theorems range over every value of their parameters without a hypothesis.
+Six of those seven fix at least one other argument, and three of them compare two Lean 4 functions.
+One theorem, `preview_reads_hold_as_live`, has a hypothesis in each of its two parts.
+The other 14 check fixed example values.
+
+`formal/LuaQuote.lean` now imports its definitions from `formal/ComparatorChallenges/LuaQuoteModel.lean`.
+`formal/ComparatorChallenges/LuaQuote.lean` states its 13 theorems with their proofs for Comparator.
+The function names in those theorems mean the Lean 4 functions.
+Two of the 13 theorems, `digits_three` and `decodeBody_close`, range over every value of their parameters without a hypothesis, and each fixes another argument.
+Six have a hypothesis.
+The other five check fixed example values.

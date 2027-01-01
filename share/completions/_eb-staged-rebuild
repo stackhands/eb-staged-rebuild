@@ -161,6 +161,7 @@ _shtab_eb_staged_rebuild_run_options=(
 _shtab_eb_staged_rebuild_status_options=(
   "(- : *)"{-h,--help}"[show this help message and exit]"
   "--state-root[]:state_root:"
+  "--unfinished[list only the runs that still need an operator]"
   "--json[print one JSON document]"
   ":run_id:"
 )

@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     }
     std.debug.print("lean --version ok\n", .{});
 
-    try expectOk(gpa, io, &.{ "lean", "ReferenceScan.lean" }, formal, "ReferenceScan.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "ReferenceScan.lean" }, formal, "ReferenceScan.lean");
     try expectFail(gpa, io, &.{ "lean", "ReferenceScan-exact-broken.lean" }, formal, "referencePartial scanLimit scanLimit = false");
     try expectFail(gpa, io, &.{ "lean", "ReferenceScan-covered-broken.lean" }, formal, "referenceCovered scanLimit scanLimit = scanLimit");
     try expectFail(gpa, io, &.{ "lean", "ReferenceScan-one-past-broken.lean" }, formal, "referencePartial (scanLimit + 1) scanLimit = true");
@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-partial", "formal/ReferenceScan-partial-broken.cfg", "formal/ReferenceScan.tla", "OnePastIsPartial");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-reference-short", "formal/ReferenceScan-short-broken.cfg", "formal/ReferenceScan.tla", "ShorterIsWhole");
 
-    try expectOk(gpa, io, &.{ "lean", "ModuleFile.lean" }, formal, "ModuleFile.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "ModuleFile.lean" }, formal, "ModuleFile.lean");
     try expectFail(gpa, io, &.{ "lean", "ModuleFile-exact-broken.lean" }, formal, "accept 0 moduleByteLimit moduleByteLimit = true");
     try expectFail(gpa, io, &.{ "lean", "ModuleFile-past-broken.lean" }, formal, "accept moduleByteLimit 1 moduleByteLimit = false");
     try expectFail(gpa, io, &.{ "lean", "ModuleFile-land-broken.lean" }, formal, "accept (moduleByteLimit - moduleChunk) moduleChunk moduleByteLimit = true");
@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-limit", "formal/ModuleFile-limit-broken.cfg", "formal/ModuleFile.tla", "WithinLimit");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-module-type", "formal/ModuleFile-type-broken.cfg", "formal/ModuleFile.tla", "TypeOK");
 
-    try expectOk(gpa, io, &.{ "lean", "RollbackPreview.lean" }, formal, "RollbackPreview.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "RollbackPreview.lean" }, formal, "RollbackPreview.lean");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-exit-broken.lean" }, formal, "exitCode true true = 2");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-write-broken.lean" }, formal, "previewWrites false = false");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-name-broken.lean" }, formal, "namesRestore false = true");
@@ -104,12 +104,12 @@ pub fn main(init: std.process.Init) !void {
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-restored-broken.lean" }, formal, "restoredIntent Intent.directory false = 2");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-refusal-broken.lean" }, formal, "previewRefusal true Intent.directory false = rollbackRefusal true Intent.directory");
     try expectFail(gpa, io, &.{ "lean", "RollbackPreview-stuck-broken.lean" }, formal, "previewStuck true true false = rollbackStuck true true");
-    try expectOk(gpa, io, &.{ "lean", "UnlinkIntent.lean" }, formal, "UnlinkIntent.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "UnlinkIntent.lean" }, formal, "UnlinkIntent.lean");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-broken.lean" }, formal, "= unlinkErrno p n");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-parent-broken.lean" }, formal, "case left");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-missing-broken.lean" }, formal, "⊢ False");
     try expectFailGoal(gpa, io, &.{ "lean", "UnlinkIntent-rofs-broken.lean" }, formal, "p : Parent\n⊢ False");
-    try expectOk(gpa, io, &.{ "lean", "ClosedParent.lean" }, formal, "ClosedParent.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "ClosedParent.lean" }, formal, "ClosedParent.lean");
     try expectFailGoal(gpa, io, &.{ "lean", "ClosedParent-broken.lean" }, formal, "0 = rollbackErrno writable op");
     try expectFail(gpa, io, &.{ "lean", "ClosedParent-lock-broken.lean" }, formal, "lockLeft false true false = false");
     try expectFail(gpa, io, &.{ "lean", "ClosedParent-restore-broken.lean" }, formal, "previewRefusal true false false true false = Refusal.restore");
@@ -208,7 +208,7 @@ pub fn main(init: std.process.Init) !void {
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-restore", "formal/ClosedParent-restore-broken.cfg", "formal/ClosedParent.tla", "RestoreRefusalMatches");
     try expectTlcFail(gpa, io, jar, root, ".zig-cache/tlc-closed-parent-type", "formal/ClosedParent-type-broken.cfg", "formal/ClosedParent.tla", "TypeOK");
 
-    try expectOk(gpa, io, &.{ "lean", "Unpublished.lean" }, formal, "Unpublished.lean");
+    try expectOk(gpa, io, &.{ "lake", "lean", "Unpublished.lean" }, formal, "Unpublished.lean");
     try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-listed.lean" }, formal, "((listed sample).all fun g => unpublished g.state) = true");
     try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-path.lean" }, formal, "unpublishedPath workCwd");
     try expectFail(gpa, io, &.{ "lean", "Unpublished-broken-ctime.lean" }, formal, "stateRecord");

@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.ToolPath",
+  "solution_module": "ToolPath",
+  "theorem_names": [
+    "override_is_the_tool",
+    "unset_tool_is_the_emitted_binary",
+    "empty_override_is_kept",
+    "golden_cli_leaves_the_installed_binary",
+    "install_step_writes_the_installed_binary"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

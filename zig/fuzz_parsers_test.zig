@@ -250,3 +250,57 @@ fn fuzzProcText(_: void, smith: *Smith) anyerror!void {
 test "fuzz the mountinfo, stat, status and maps text that readProcs parses" {
     try testing.fuzz({}, fuzzProcText, .{ .corpus = &proc_seeds });
 }
+
+test "the module, JSON and /proc seeds reach their parsers" {
+    try corpus.replay(module_seeds[0..5], &.{max_input}, fuzzModule);
+    try corpus.replay(module_seeds[5..7], &.{ max_input, 512, 512 }, fuzzModule);
+    try corpus.replay(module_seeds[7..], &.{max_input}, fuzzModule);
+    try corpus.replay(&json_seeds, &.{max_input}, fuzzFormat);
+    try corpus.replay(&proc_seeds, &.{max_input}, fuzzProcText);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [max_input]u8 = undefined;
+    var why: []const u8 = "";
+
+    const lua = try corpus.payload(module_seeds[0], &buf);
+    try testing.expectEqual(modulefile.Syntax.lua, modulefile.parseRoot(lua).?.syntax);
+    try testing.expectEqualStrings("/opt/software/demo/1.0", modulefile.parseRoot(lua).?.path);
+    try testing.expectEqual(@as(usize, 2), (try modulefile.loads(a, lua)).len);
+    const tcl = try corpus.payload(module_seeds[1], &buf);
+    try testing.expectEqual(modulefile.Syntax.tcl, modulefile.parseRoot(tcl).?.syntax);
+    try testing.expectEqual(@as(usize, 2), (try modulefile.loads(a, tcl)).len);
+    try testing.expectEqualStrings("/opt/a b", modulefile.parseRoot(try corpus.payload(module_seeds[2], &buf)).?.path);
+    try testing.expectEqualStrings("/opt/a\\\"b", modulefile.parseRoot(try corpus.payload(module_seeds[3], &buf)).?.path);
+    const marker = try corpus.payload(module_seeds[4], &buf);
+    try testing.expectEqualStrings("/s/demo/1", modulefile.parseRoot(marker).?.path);
+    try testing.expectEqualStrings("local root = \"/n\"\n# \x00KEEP\x00\n", try modulefile.replacePath(a, marker, "/s/demo/1", "/n", &why));
+
+    var smith: Smith = .{ .in = module_seeds[5] };
+    var old_buf: [512]u8 = undefined;
+    var new_buf: [512]u8 = undefined;
+    const joined = buf[0..smith.slice(&buf)];
+    const old = old_buf[0..smith.slice(&old_buf)];
+    const new = new_buf[0..smith.slice(&new_buf)];
+    try testing.expectEqualSlices(u8, "\x00\x01\x01\x01\x01\x00", try modulefile.replacePath(a, joined, old, new, &why));
+    try testing.expect(modulefile.parseRoot(try corpus.payload(module_seeds[7], &buf)) == null);
+
+    const object = try json.toPy(a, try json.parse(a, try corpus.payload(json_seeds[0], &buf)));
+    try testing.expect(object == .dict);
+    try testing.expectError(error.Refused, modulefile.replacePath(a, try corpus.payload(module_seeds[8], &buf), "/a", "/b", &why));
+    if (json.parse(a, try corpus.payload(json_seeds[4], &buf))) |_| return error.TestUnexpectedResult else |_| {}
+
+    const table = inuse.mounts(a, try corpus.payload(proc_seeds[0], &buf));
+    try testing.expectEqual(@as(usize, 2), table.len);
+    try testing.expectEqualStrings("/mnt/a b", table[1].point);
+    try testing.expectEqual(@as(u64, 12345), inuse.parseStat(try corpus.payload(proc_seeds[1], &buf)).?.start_ticks);
+    const status = inuse.parseStatus(try corpus.payload(proc_seeds[2], &buf)).?;
+    try testing.expectEqualStrings("demo", status.name);
+    try testing.expectEqual(@as(u32, 1000), status.uid);
+    var lines = std.mem.splitScalar(u8, try corpus.payload(proc_seeds[3], &buf), '\n');
+    try testing.expectEqualStrings("/opt/lib/libdemo.so.1", inuse.mapped(lines.next().?).?);
+    try testing.expect(inuse.mapped(lines.next().?) == null);
+    try testing.expectEqual(@as(f64, 1700000000), inuse.bootTime(try corpus.payload(proc_seeds[4], &buf)).?);
+    try testing.expect(inuse.parseStat(try corpus.payload(proc_seeds[5], &buf)) == null);
+}

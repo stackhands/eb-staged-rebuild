@@ -2,11 +2,7 @@
   Data invariants for readModuleChunks in zig/verify.zig.
 -/
 
-def moduleByteLimit : Nat := 1073741824
-def moduleChunk : Nat := 65536
-
-def accept (total n limit : Nat) : Bool :=
-  decide (total + n ≤ limit)
+import ComparatorChallenges.ModuleFileModel
 
 theorem exact_cap_is_accepted :
     accept 0 moduleByteLimit moduleByteLimit = true := by
@@ -24,13 +20,6 @@ theorem chunk_that_passes_cap_is_refused :
     accept (moduleByteLimit - moduleChunk + 1) moduleChunk moduleByteLimit = false := by
   decide
 
-structure Hasher (σ : Type) where
-  update : σ → List Nat → σ
-
-def hashChunks (h : Hasher σ) (s : σ) : List (List Nat) → σ
-  | [] => s
-  | c :: cs => hashChunks h (h.update s c) cs
-
 theorem chunked_hash_equals_concatenation (h : Hasher σ)
     (hnil : ∀ s, h.update s [] = s)
     (hassoc : ∀ s xs ys, h.update (h.update s xs) ys = h.update s (xs ++ ys))
@@ -42,10 +31,6 @@ theorem chunked_hash_equals_concatenation (h : Hasher σ)
   | cons c cs ih =>
     simp only [hashChunks, List.flatten_cons]
     rw [ih, hassoc]
-
-def retainAll (kept : List Nat) : List (List Nat) → List Nat
-  | [] => kept
-  | c :: cs => retainAll (kept ++ c) cs
 
 theorem scanned_bytes_equal_concatenation (kept : List Nat) (cs : List (List Nat)) :
     retainAll kept cs = kept ++ cs.flatten := by

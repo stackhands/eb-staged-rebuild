@@ -67,6 +67,7 @@ eb-staged-rebuild status --state-root /opt/site/.eb-staged-rebuild example-1
 The listing is read-only, takes no lock, and leaves the state root unchanged.
 `--json` prints that listing as one JSON document.
 `list --size` ends each generation line with the bytes of that generation and ends the listing with `N bytes in total.`.
+`status --unfinished` lists only the runs that still need an operator and ends each with its next step.
 
 `probe` reports the sandboxes the machine has and whether the filesystem exchanges two directories in one call. `run` builds into `/opt/site/.eb-staged-rebuild/generations/example-1`, in the default state root for that software tree, and swaps the new tree in for `software/Example/1.0-GCCcore-15.2.0`, then its module file. With `--verify`, it first checks the new tree as `verify` does, and leaves a tree that fails unpublished unless `--force` is given. Arguments after `--` go to `eb`. `rollback` with the run id swaps the previous tree back, and `rollback --to RUN_ID` goes back over every run published after that one. The [how-to guide](https://stackhands.github.io/eb-staged-rebuild/howto/rebuild.html) covers the dry run and the output of each step, and the guides after it cover the checks, failed runs, rollback and `gc`.
 Sites that keep a filesystem reserve can add `--min-free-bytes BYTES` to `run`; without it, and without `EB_STAGED_REBUILD_MIN_FREE_BYTES` in the environment, the command does not check free space.
@@ -85,6 +86,9 @@ The first Lean run needs the network to install that toolchain.
 `zig build comparator` checks the Lean 4 theorems against `formal/ComparatorChallenges/`.
 `zig build fuzz` runs the fuzz tests in safe optimization.
 `-Dfuzz-limit` sets the fuzz bound from 1 to 1000000 and defaults to 1000.
+`zig build fuzz-corpus-check` fails when `zig/fuzz_corpus/` contains a binary file, a `.bin` or `.gz` name in any letter case, a directory or a symlink.
+It also fails on a file larger than 64 KiB, on an empty directory, and when the path `zig/fuzz_corpus` is absent, a file or a symlink.
+Each test run under `zig build test`, `zig build fuzz-tests`, `zig build fuzz-size` and `zig build fuzz` waits for that check to pass.
 
 ```bash
 zig build formal -Dtla2tools=/path/to/tla2tools.jar

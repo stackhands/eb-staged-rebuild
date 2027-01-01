@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.RecoverStop",
+  "solution_module": "RecoverStop",
+  "theorem_names": [
+    "refused_plain_recovery_needs_intervention",
+    "refused_linked_recovery_stays_failed",
+    "preview_gives_the_recovery_outcome",
+    "preview_records_and_moves_nothing",
+    "recovery_keeps_both_trees",
+    "failed_retry_flush_needs_intervention",
+    "only_a_plain_stop_is_recorded",
+    "recorded_stop_keeps_the_names",
+    "recorded_stop_skips_the_restore",
+    "both_refusals_exit_2"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

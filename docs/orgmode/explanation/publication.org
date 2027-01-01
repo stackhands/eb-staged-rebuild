@@ -43,6 +43,9 @@ A filesystem that refuses the flag, with =EINVAL=, =ENOSYS= or =EOPNOTSUPP=, get
 Between the first two renames the stable path is missing.
 A failure before a rename has landed puts the two names back before it is reported, and a run that was killed between the renames finds the hold name on =resume= and puts the names back then.
 A close or a flush that fails after a rename has landed keeps the new names. The journal records the stop, and =resume= and =rollback= stop for intervention.
+When both entries are directories and a rename back from the hold name fails, the journal records =landed_stopped= and the command exits 2 with the error of that rename.
+If saving that record fails, the command reports the error of the save instead.
+A later =resume=, =rollback= or =rollback --dry-run= stops for intervention and leaves the names where they are, even after the cause of the failure is gone.
 Any other error from the exchange leaves both names as they were.
 The journal records which of the two each module got, as =swap_method=.
 With =--require-exchange=, an unavailable exchange is refused before the journal and build.

@@ -8,6 +8,10 @@ Use this to run the fuzz tests of eb-staged-rebuild.
 The tests feed arbitrary bytes to the module file parser and the value formatter.
 They also feed the ELF readers, the journal loaders and the ledger configuration loader.
 The path walkers and the /proc readers have targets of their own.
+The selection of =status --unfinished= has a target in =zig/fuzz_unfinished_test.zig=, and its seeds are byte literals in that file.
+The recovery of an interrupted fallback swap has a target in =zig/fuzz_recover_test.zig=, also with byte literal seeds.
+It compares both previews with the real recovery and then refuses one rename of a second recovery.
+=zig/fuzz_corpus_test.zig= has a target for =checkFile=, the check that keeps binary files out of =zig/fuzz_corpus/=.
 Every test that opens a path keeps that open inside its scratch tree.
 
 ** Steps
@@ -27,11 +31,23 @@ The step compiles the fuzz tests in =safe= optimization and passes =--fuzz=1000=
    zig build test
    #+end_src
 
-The seed inputs are in =zig/fuzz_corpus/=.
+Nine seed inputs are byte literals and strings in =zig/fuzz_corpus.zig=.
+Seven of them contain binary bytes.
+=empty.bin= and =module-masked.bin= are there because their names end in =.bin=.
+The other 23 seed inputs are plain-text files in =zig/fuzz_corpus/=.
 =zig/fuzz_corpus.zig= frames each seed for =std.testing.Smith.slice=.
 =staysInside= in =zig/fuzz_scratch.zig= refuses a NUL byte and an absolute path.
 It also refuses a =..= that leaves the scratch root and a symbolic link.
 The journal loaders refuse by exiting, so each journal load runs in a child process.
-=zig/fuzz_corpus/module-marker.lua= holds the marker bytes that =replacePath= once rewrote.
-=zig/fuzz_corpus/module-joined.bin= is the input where replacing =AB= joined the bytes around it into the old marker.
-The module fuzz test rewrites =ABBA= from =zig/fuzz_corpus/module-masked.bin= with old root =A= and new root =B=.
+The =module-marker.lua= seed in =zig/fuzz_corpus.zig= contains the marker bytes that =replacePath= once rewrote.
+The =module-joined.bin= seed is the input where replacing =AB= joined the bytes around it into the old marker.
+The module fuzz test rewrites =ABBA= from the =module-masked.bin= seed with old root =A= and new root =B=.
+
+=zig build fuzz-corpus-check= fails when =zig/fuzz_corpus/= contains a binary file, a =.bin= or =.gz= name in any letter case, a directory or a symlink.
+It also fails on a file larger than 64 KiB, on an empty directory, and when the path =zig/fuzz_corpus= is absent, a file or a symlink.
+Each test run under =zig build test=, =zig build fuzz-tests=, =zig build fuzz-size= and =zig build fuzz= waits for that check to pass.
+Plain text is valid UTF-8 with no control character other than tab, line feed and carriage return.
+Write a seed that is not plain text, or whose name ends in =.bin= or =.gz=, as a byte literal or a string in =inline_seeds= of =zig/fuzz_corpus.zig=.
+List a new plain-text file in =file_seeds= of the same file.
+Keep both lists in bytewise name order.
+Then update the seed counts and the SHA-256 digest in =zig/fuzz_corpus_test.zig=.

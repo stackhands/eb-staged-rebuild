@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.PrepareContext",
+  "solution_module": "PrepareContext",
+  "theorem_names": [
+    "failed_chmod_exits_1",
+    "successful_chmod_sets_mode_0750"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

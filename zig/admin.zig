@@ -1335,6 +1335,25 @@ fn ranks(a: Allocator, journals: []const Py) std.StringHashMapUnmanaged(u64) {
     return found;
 }
 
+/// safeRetiredPath without a refusal: null for a path safeRetiredPath refuses.
+fn quietRetiredPath(c: *Ctx, m: Py) ?[]const u8 {
+    const live_raw = str(pyfmt.get(m, "live_software")) orelse "";
+    const retired_raw = str(pyfmt.get(m, "retired")) orelse "";
+    const live = fsx.absPath(c.a, live_raw) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+        else => return null,
+    };
+    const retired = fsx.absPath(c.a, retired_raw) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+        else => return null,
+    };
+    if (live.len == 0 or retired.len == 0) return null;
+    if (std.mem.eql(u8, live, retired) or !std.mem.eql(u8, dirname(live), dirname(retired))) return null;
+    const prefix = c.a.print(".{s}.", .{std.fs.path.basename(live)}) catch oom();
+    if (!std.mem.startsWith(u8, std.fs.path.basename(retired), prefix)) return null;
+    return retired;
+}
+
 fn safeRetiredPath(c: *Ctx, m: Py) []const u8 {
     const live_raw = str(pyfmt.get(m, "live_software")) orelse "";
     const retired_raw = str(pyfmt.get(m, "retired")) orelse "";
@@ -1551,13 +1570,23 @@ fn stampInDirectory(c: *Ctx, dir: sys.fd_t) ?[]const u8 {
 /// completion stamp names the run. The path counts only when it is a
 /// directory. The hidden siblings are what rollback has to finish with.
 fn rollbackUnfinished(c: *Ctx, j: Py) bool {
+    return rollbackOpen(c, j, false);
+}
+
+/// rollbackUnfinished for a read-only listing such as status --unfinished.
+/// A retired path that gc refuses is passed over instead of refused.
+pub fn rollbackPending(c: *Ctx, j: Py) bool {
+    return rollbackOpen(c, j, true);
+}
+
+fn rollbackOpen(c: *Ctx, j: Py, quiet: bool) bool {
     const entries = pyfmt.get(j, "modules_plan") orelse return false;
     if (entries != .list) return false;
     for (entries.list) |m| if (eqlStr(pyfmt.get(m, "status"), "restoring") or eqlStr(pyfmt.get(m, "status"), "restored")) return true;
     const run_id = str(pyfmt.get(j, "run_id")) orelse return false;
     for (entries.list) |m| {
         if (pyfmt.truthy(pyfmt.get(m, "retired_removed_at"))) continue;
-        const retired = safeRetiredPath(c, m);
+        const retired = if (quiet) (quietRetiredPath(c, m) orelse continue) else safeRetiredPath(c, m);
         if (!std.mem.eql(u8, main_mod.lstatKind(retired), "dir")) continue;
         const fd = pathwalk.openDir(retired, false) catch continue;
         defer sys.close(fd);
