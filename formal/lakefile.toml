@@ -1,6 +1,6 @@
 name = "eb_staged_rebuild_formal"
 version = "0.1.0"
-defaultTargets = ["FuzzInputs", "ComparatorChallenges", "ListSize", "Unfinished", "Unpublished", "ModuleFile", "ReadHashed", "RecoverStop", "ClosedParent", "FuzzSeeds", "CanonicalPath", "ToolPath", "PrepareContext", "JsonEscape", "CaptureFiles", "StagedRuntime", "UnlinkIntent", "ReferenceScan", "RollbackPreview", "LuaQuote"]
+defaultTargets = ["FuzzInputs", "ComparatorChallenges", "ListSize", "Unfinished", "Unpublished", "ModuleFile", "ReadHashed", "RecoverStop", "ClosedParent", "FuzzSeeds", "CanonicalPath", "ToolPath", "PrepareContext", "JsonEscape", "CaptureFiles", "StagedRuntime", "UnlinkIntent", "ReferenceScan", "RollbackPreview", "LuaQuote", "InuseHolders"]
 
 [[lean_lib]]
 name = "FuzzInputs"
@@ -62,3 +62,6 @@ name = "RollbackPreview"
 
 [[lean_lib]]
 name = "LuaQuote"
+
+[[lean_lib]]
+name = "InuseHolders"

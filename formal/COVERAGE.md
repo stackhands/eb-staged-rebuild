@@ -825,3 +825,40 @@ The function names in those theorems mean the Lean 4 functions.
 Two of the 13 theorems, `digits_three` and `decodeBody_close`, range over every value of their parameters without a hypothesis, and each fixes another argument.
 Six have a hypothesis.
 The other five check fixed example values.
+
+`formal/InuseHolders.lean` has five theorems over Lean 4 definitions written after `holdLongFile`, `dieWithParent`, `lockScans` and `unlockScans` in `zig/inuse.zig` and the `hold` action in `tests/builders_child.zig`.
+`holdLongFile` and its test are the source for the choice of program and the wait before the scan.
+The lock that a living holder keeps in `iuLeft` follows `holdLongCwd`, `holdXdev` and `holdDeepCwd`, the three holders that keep the lock descriptor.
+The definitions cover two kinds of host, one whose `sleep` keeps running from an overlong path and one whose `sleep` exits there.
+They cover two programs, that host `sleep` and the `hold` action, and three leads of zero, one or two steps that the child may have over the parent.
+The lock definitions cover two test processes and three kinds of overlong path.
+They also cover four orders of the steps that the processes request.
+They also cover two points at which a test process inside the lock dies, before or after its scan.
+They leave out failed system calls, the length of a path, processes outside the tests, the close of the lock descriptor at the exec in `holdLongFile` and the short delay before a killed holder is gone.
+Each of the five theorems ranges over every value of its arguments, and none has a hypothesis.
+`chosen_holder_runs_at_scan` states that for each host and each lead, the chosen program is running at the scan and the parent goes on to scan.
+`scan_follows_start_or_refusal` states that for each host, program and lead, the phase the parent sees equals `iuWant`, and the parent scans exactly when `iuWant` is running.
+`iuWant` is dead for the host `sleep` on a host that drops long paths, and running otherwise.
+`idle_trees_stay_unused` states that for each kind of overlong path and each order, neither process marks its unused tree.
+`both_processes_finish` states that for each kind of overlong path and each order, both processes reach their last stage.
+`lock_passes_on_after_kill` states that for each kind of overlong path and each of those two points, the next test process reaches stage 3 and its unused tree stays unmarked.
+In `formal/InuseHolders-broken-orphan.lean` the holder outlives its killed test process and keeps the lock.
+Each theorem has one `formal/InuseHolders-broken-*.lean` that keeps it word for word and changes one definition.
+`formal/ComparatorChallenges/InuseHolders.lean` states the same five theorems with their proofs for Comparator.
+`formal/InuseHolders.tla` follows two test processes.
+Each takes the lock and forks a holder, and the holder execs its program and starts it.
+The process then scans and releases the lock.
+A process inside the lock may also be killed at any step.
+With `Outlive` false, its holder dies with it and the lock is free.
+While a holder is alive, the scan of the other process sees that holder first, as `onTooLong` keeps every tree for some overlong paths.
+The checker starts from two states, one for each kind of host.
+It checks `TypeOK` and five properties.
+`HolderAliveAtScan` requires that the holder of a process in its scan phase is alive.
+`ScanAfterStart` requires that the holder of a process in its scan phase is running or dead.
+`ScanSeesOnlyOwn` requires that each process has read nothing yet or saw only its own holder.
+`LockFreeWhenOutside` requires that the lock is free when neither process is between taking and releasing it.
+`KilledHoldsNothing` requires that the holder of a killed process is not forked, exec'd or running, and that the lock has another owner or none.
+Each property has one `formal/InuseHolders-broken-*.cfg` that violates it.
+`formal/InuseHolders-broken-alive.cfg` runs the host `sleep`, and `formal/InuseHolders-broken-idle.cfg` drops the lock.
+`formal/InuseHolders-broken-orphan.cfg` lets the holder outlive its killed test process and keep the lock.
+That case also follows `holdLongCwd`, `holdXdev` and `holdDeepCwd`.
