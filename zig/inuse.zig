@@ -1621,19 +1621,23 @@ fn holdLongCwd(tree: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
 
 /// Opens a regular file under the first tree and execs a binary under the
 /// second, both longer than one page, then leaves the working directory at `/`.
-/// It writes "ready" before the exec.
+/// The helper signals readiness after exec, with the file still open.
 fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, wr: linux.fd_t, rd: linux.fd_t) noreturn {
     _ = linux.dup2(wr, 1);
     _ = linux.close(wr);
     _ = linux.close(rd);
+    // Open the build helper before changing directory. Some system commands
+    // read /proc/self/exe at startup and exit when the path exceeds one page.
+    var helper_buf: [sys.path_max:0]u8 = undefined;
+    const helper = sys.z(&helper_buf, @import("build_options").builders_child) catch childFail(3);
+    const src = linux.openat(linux.AT.FDCWD, helper.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(src) != .SUCCESS) childFail(3);
     descendLong(file_tree);
     const held = linux.openat(linux.AT.FDCWD, "held", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
     if (linux.errno(held) != .SUCCESS) childFail(3);
     const fd: linux.fd_t = @intCast(held);
     childWrite(fd, "x");
     descendLong(exe_tree);
-    const src = linux.openat(linux.AT.FDCWD, "/bin/sleep", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(src) != .SUCCESS) childFail(3);
     const dst = linux.openat(linux.AT.FDCWD, "heldbin", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o755);
     if (linux.errno(dst) != .SUCCESS) childFail(3);
     var buf: [4096]u8 = undefined;
@@ -1654,8 +1658,7 @@ fn holdLongFile(file_tree: [*:0]const u8, exe_tree: [*:0]const u8, wr: linux.fd_
     var cwd_buf: [8]u8 = undefined;
     const cwd_n = linux.readlinkat(linux.AT.FDCWD, "/proc/self/cwd", &cwd_buf, cwd_buf.len);
     if (linux.errno(cwd_n) != .SUCCESS or cwd_n != 1 or cwd_buf[0] != '/') childFail(4);
-    childWrite(1, "ready\n");
-    const argv = [_:null]?[*:0]const u8{ "heldbin", "60" };
+    const argv = [_:null]?[*:0]const u8{ "heldbin", "hold-open" };
     const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
     // EMPTY_PATH runs the O_PATH file. The real path is longer than PATH_MAX.
     _ = linux.execveat(@intCast(binfd), "", &argv, &envp, .{ .SYMLINK_NOFOLLOW = false, .EMPTY_PATH = true });
@@ -1757,8 +1760,7 @@ test "an open file and an executable longer than one memory page still mark thei
         n += k;
     }
     try std.testing.expectEqualStrings("ready\n", &got);
-    // The working directory is already `/`. Wait until the exec'd binary's
-    // path is the long one, so the scan is not looking at the process before exec.
+    // Confirm the executable path exceeds the kernel buffer before the scan.
     var spins: usize = 0;
     while (!procLinkTooLong(child, "exe")) : (spins += 1) {
         var st: i32 = 0;
