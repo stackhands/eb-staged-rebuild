@@ -1,5 +1,7 @@
 [version]
 files = [
   "README.md",
+  { path = "docs/orgmode/reference/cli.org", text = "eb-staged-rebuild {version} (x86_64-linux-musl" },
+  { path = "docs/orgmode/howto/install.org", text = "Set =v={version}= for the current release." },
   "docs/orgmode/tutorials/first-staged-rebuild.org",
 ]
