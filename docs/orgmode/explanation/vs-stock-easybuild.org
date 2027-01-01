@@ -44,4 +44,4 @@ Where unprivileged user namespaces or bubblewrap are unavailable on build nodes,
 - [[file:staging.org][Why a rebuild is staged and swapped in]] for the full generation lifecycle and swap diagram.
 - [[file:publication.org][How a generation becomes the live installation]] for the exact filesystem rename and module replacement sequence.
 - [[file:../howto/rebuild.org][Rebuild an installation]] and [[file:../howto/roll-back.org][Roll back a publication]] for production recipes.
-- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for the end-to-end comparison across every ~stackhands~ tool.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for the full comparison across every ~stackhands~ tool.

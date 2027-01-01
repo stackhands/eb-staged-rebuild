@@ -41,8 +41,8 @@ A =PT_INTERP= that does not exist is a problem, and so, with EESSI, is one outsi
 The build directories are =--buildpath= of the arguments for EasyBuild, =EASYBUILD_BUILDPATH=, =$EASYBUILD_PREFIX/build= and =$HOME/.local/easybuild/build=.
 The temporary directories are =--tmpdir=, =EASYBUILD_TMPDIR=, =TMPDIR= and =/tmp=; an EasyBuild temporary directory is =eb-= and eight lower-case letters, digits or underscores, in one of them.
 
-A file outside =easybuild/= that names a path in a build directory or in an EasyBuild temporary directory is a problem.
-So is an =RPATH= or =RUNPATH= entry, a symbolic link, or a new module file that names a path in any of these directories.
+A file outside =easybuild/= referencing a path in a build directory or in an EasyBuild temporary directory is a problem.
+So is an =RPATH= or =RUNPATH= entry, a symbolic link, or a new module file referencing a path in any of these directories.
 Paths under the state root and the live software and module trees are exempt.
 A file of exactly 64 MiB is scanned.
 The bytes after the first 64 MiB of a larger file are not scanned.

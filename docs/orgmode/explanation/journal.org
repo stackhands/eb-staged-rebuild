@@ -17,7 +17,7 @@ Whoever comes next has to know what the run had done, which of two trees is the 
 *** One journal per run
 
 Each run writes =<state-root>/runs/RUN_ID/journal.json=, and replaces the whole file after each step, by a rename in the same directory, so a reader always finds a complete journal.
-The run id is the one =--run-id= gives, which must be one directory name other than =.= or =..= and must not be taken already, or else the time the run started, in UTC, and the number of its process, =YYYYMMDD-HHMMSS-PID=, with =-1=, =-2= and so on added while that name is taken.
+The run id is the one =--run-id= gives, which must be one directory name other than =.= or =..= and must not be taken already, or else the time the run started, in UTC, and the number of its process, =YYYYMMDD-HHMMSS-PID=, with =-1=, =-2=, or higher added while that name is taken.
 Run, resume and rollback check that name before joining it to the state root, and resume and rollback require the journal to record the same name as its directory.
 The journal names the programs that =resume= and =rollback= run, EasyBuild, the =--prepare= program and the ledger command, and the trees they move, so whoever can write a journal can have those commands act for them.
 A run therefore makes =runs/= and its own directory with mode =0700=, and =resume=, =rollback= and =verify= refuse a journal, or a run directory, that belongs to another user or that group or others may write; =rollback --latest= and =rollback --to= judge every journal under =runs/= that way before they choose.
@@ -44,7 +44,7 @@ What =resume= does follows from the state:
 |---------------------------------+----------------------------------------------------------------------------------------|
 | =created=, =building=, =failed= | builds the generation again, as long as no module of the run is published              |
 | =built=, =publishing=           | refuses a live tree a later run replaced, and refuses other changes; otherwise puts every module back to the old tree, then publishes again |
-| =complete=                      | delivers ledger records that are still pending, and otherwise says the run is complete |
+| =complete=                      | sends ledger records that are still pending, and otherwise says the run is complete |
 | =rolling_back=                  | refuses: run the =rollback --to= that marked it again, to finish its pass              |
 | =rolled_back=                   | refuses: start a new run                                                               |
 
@@ -56,7 +56,7 @@ The state changes to =publishing= only after every directory is ready for the sw
 
 After a crash in the middle of an exchange, the journal alone cannot say whether the call happened.
 The trees say it: before a run publishes, it writes =.eb-staged-rebuild-complete= into its new tree, with its run id, and the hidden name of that tree has the run id too.
-=resume= reads the stamps of the two trees, at the stable path and at the hidden name, and finds the new one; a pair it cannot tell apart, such as two trees with the run's stamp, is left to the operator, with =cannot identify old and staged trees=.
+=resume= reads the markers of the two trees, at the stable path and at the hidden name, and finds the new one; a pair it cannot tell apart, such as two trees with the run's marker, is left to the operator, with =cannot identify old and staged trees=.
 After the three renames that replace an exchange on some filesystems, the hold name =.VERSION.RUN_ID.fallback-old= is what tells =resume= to put the names back first.
 If a rename that puts a pair of directories back from that hold name fails, the journal records =landed_stopped= and the run waits for the operator.
 
@@ -70,7 +70,7 @@ Its =links_plan= records every discovered symbolic link to the module file, incl
 - /Applying a journal of the generation-pointer design./
   Its plan points module files at generations instead of exchanging directories, which this program does not do, so schemas 1 and 3 are refused rather than half applied.
 - /Listing the readable journals when one is not./
-  =status= stops at the first journal it cannot read: a list without it would hide the run that needs attention.
+  =status= stops at the first journal it cannot read: a list without it would omit the run that needs attention.
 
 ** Limits
 

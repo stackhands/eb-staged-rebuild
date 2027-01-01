@@ -9,7 +9,7 @@ A job that starts after the exchange loads the new installation; one that is run
 
 ** Before you start
 
-- eb-staged-rebuild, installed for the account that owns the software tree, as in [[file:install.org][Install eb-staged-rebuild]].
+- eb-staged-rebuild, installed for the account holding write access to the software tree, as in [[file:install.org][Install eb-staged-rebuild]].
 - EasyBuild set up for the tree as for any build of it, with the easyconfig, its sources and the toolchain's modules.
   This guide's site, Example University's, has EasyBuild 5.4.2, its software under =/opt/site/software= and its Lua module files under =/opt/site/modules=, and rebuilds =Example/1.0-GCCcore-15.2.0= from =~/easyconfigs=:
 

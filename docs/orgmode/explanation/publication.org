@@ -8,9 +8,9 @@ What happens between a complete generation and the moment users load the new ins
 
 ** The problem
 
-A rebuild changes two things that users see: the directory =software/NAME/VERSION= and the module file that names it, and a build can install several modules at once.
+A rebuild changes two things that users see: the directory =software/NAME/VERSION= and the module file pointing to it, and a build can install several modules at once.
 Each change is a step that can fail, on a disk that is full, a permission that is missing, or a machine that stops.
-A failure part way must not leave a module file that names a tree it does not belong to, nor a directory that no module file loads; and the published state has to stay undoable until the old tree is gone.
+A failure part way must not leave a module file pointing to a tree it does not belong to, nor a directory that no module file loads; and the published state has to stay undoable until the old tree is gone.
 
 ** How eb-staged-rebuild handles it
 
@@ -65,7 +65,7 @@ The journal records that policy, and publication, recovery and rollback refuse a
 *** The module file
 
 The new module file is written next to the live one, flushed to disk, and renamed over it, so a reader gets the old file or the new one.
-Its owner and mode are set before its access-control list, because =chmod= can rewrite an NFSv4 list.
+Its owner and mode are set before its access-control list; =chmod= can rewrite an NFSv4 list.
 The lists it copies are the NFSv4 list of IBM Storage Scale, =system.gpfs_nfs4_acl=, the generic one, =system.nfs4_acl=, and the POSIX one, =system.posix_acl_access=; only the most native one present is written, and every one is read back to check it.
 
 *** Rollback

@@ -17,9 +17,9 @@ And a record must not claim more than happened: that a build started is not that
 *** The log and its signatures
 
 The ledger belongs to eb-stack: =eb-stack ledger append= adds a record to a JSON Lines log and signs a new /head/, the size of the log and the root of a Merkle tree over its records, with an Ed25519 key.
-=eb-stack ledger verify= proves that a record is in a signed head, and that a later head extends an earlier one, so a log rewritten after a head was signed no longer matches it.
-eb-staged-rebuild signs and proves nothing itself: it runs those commands, with a time limit, and reads their first line.
-It takes a record as delivered only when =append= exited 0, its receipt names the record's index, the head file it wrote has the size and root of the receipt, the log holds this record at that index, and, with a public key, =verify= proves it.
+=eb-stack ledger verify= verifies that a record is in a signed head, and that a later head extends an earlier one, so a log rewritten after a head was signed no longer matches it.
+eb-staged-rebuild signs and verifies nothing itself: it runs those commands, with a time limit, and reads their first line.
+It takes a record as recorded only when =append= exited 0, its receipt names the record's index, the head file it wrote has the size and root of the receipt, the log holds this record at that index, and, with a public key, =verify= confirms it.
 
 *** The records of a run
 
@@ -37,10 +37,10 @@ A =forward= adds =started= and =finished= records with the action =forward=, car
 
 *** Once, and in order
 
-The records go into the run's outbox, =runs/RUN_ID/outbox.json=, before they are delivered, and are delivered one at a time, in order.
+The records go into the run's outbox, =runs/RUN_ID/outbox.json=, before transmission, and are sent one at a time, in order.
 A delivery without a receipt leaves the record pending, with the same bytes and the same =event_id=, and eb-stack answers a second append of a known =event_id= with =already recorded=, so a retry adds nothing.
-With the ledger required, the default, a run does not exchange anything until its =started= records are acknowledged, and stops with exit status 75; =resume= delivers them and goes on.
-A rollback waits for the =started= records of its correction in the same way, and =rollback= run again delivers them and goes on.
+With the ledger required, the default, a run does not exchange anything until its =started= records are acknowledged, and stops with exit status 75; =resume= sends them and goes on.
+A rollback waits for the =started= records of its correction in the same way, and =rollback= run again sends them and goes on.
 With ="required": false=, the run or the rollback goes on, and the records wait in the outbox for the next =resume= or =rollback=, whichever the message names.
 
 *** Maintenance belongs to eb-stack

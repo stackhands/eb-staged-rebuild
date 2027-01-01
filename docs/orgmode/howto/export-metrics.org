@@ -44,7 +44,7 @@ curl --fail --silent http://127.0.0.1:9100/metrics \
 #+end_src
 
 The output contains the number of real generation directories, the age of the newest generation that is still published at a stable software path, and the Unix timestamp taken when the =gc= pass completes.
-The tool identifies a published generation by a complete journal, a live module that still points to the stable software path, and the run stamp in that software tree.
+The tool identifies a published generation by a complete journal, a live module that still points to the stable software path, and the completion marker in that software tree.
 A newer failed or unfinished generation does not replace it.
 The age sample is absent when no live tree and complete journal identify a current generation with a valid creation time.
 
@@ -57,7 +57,7 @@ Directory entries and file lengths do not tell this tool how many storage bytes 
 |-----------------------------------------------------+------------------------------------------------------+-------------------------------------------------------------------------------|
 | node_exporter does not show the metrics             | It uses another textfile directory, or cannot read it. | Check its =--collector.textfile.directory= argument and the file permissions. |
 | =--metrics-file cannot be used with --dry-run=      | A dry run was asked to write a file.                 | Remove =--dry-run= after checking the garbage-collection plan separately.     |
-| The current-generation age sample is absent         | No complete journal matches both a live module and a stamped live tree. | Inspect the state root, its run journals, live module and live software tree. |
+| The current-generation age sample is absent         | No complete journal matches both a live module and a marked live tree. | Inspect the state root, its run journals, live module and live software tree. |
 
 ** Related
 
