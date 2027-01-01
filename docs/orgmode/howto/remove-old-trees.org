@@ -12,7 +12,7 @@ With =--keep=, it keeps the newest trees that =rollback --to= can return to, and
 
 - The state root, =/opt/site/.eb-staged-rebuild= for the site of [[file:rebuild.org][Rebuild an installed module]].
 - The longest time a job runs at the site, with a margin: the grace period has to cover a job that started just before a tree was replaced.
-  The default is 144 hours, which assumes jobs of up to 120 hours and adds a day; give =run --grace-hours= or =EB_STAGED_REBUILD_GRACE_HOURS= the site's own value.
+  The default is 144 hours, covering jobs of up to 120 hours plus a day of margin; give =run --grace-hours= or =EB_STAGED_REBUILD_GRACE_HOURS= the site's own value.
   Each run records it, and =gc= keeps the run's trees that long.
 - How many earlier installations to keep for =rollback --to= however old they are, if any: =--keep= takes that number.
 

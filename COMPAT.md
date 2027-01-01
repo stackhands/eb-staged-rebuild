@@ -1,6 +1,6 @@
 # Moving from the Python implementation
 
-Releases before the retirement of the Python implementation shipped a pure
+Releases before the retirement of the Python implementation distributed a pure
 Python `eb-staged-rebuild` beside the Zig binary. This page records what a
 site that ran the Python version should know. The command is now the Zig
 binary alone: every command of the Python tool (`probe`, `status`, `list`,

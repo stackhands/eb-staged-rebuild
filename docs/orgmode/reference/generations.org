@@ -26,7 +26,7 @@ Example/1.0-GCCcore-15.2.0  /opt/site/software/Example/1.0-GCCcore-15.2.0
 #+end_example
 
 For each installation that the run journals of the state root name, =list= prints its path in the software tree and its absolute path, then a line for each of its generations: the live one first, then the others, the most recently published first.
-Here the tree of =example-6= is live, and each tree that a later run replaced waits at the hidden name of that run: the tree of =example-5= at that of =example-6=, the tree of =example-userns= at that of =example-5=, and so on to the tree of =example-2=, which =example-robot= replaced.
+Here the tree of =example-6= is live, and each tree that a later run replaced waits at the hidden name of that run: the tree of =example-5= at that of =example-6=, the tree of =example-userns= at that of =example-5=, down to the tree of =example-2=, which =example-robot= replaced.
 The tree of =example-4=, which its rollback took out, is at its own hidden name; the rollback had put the tree of =example-userns= back.
 =gc= had removed the older trees.
 Only =example-6= ran with =--verify=, so the other runs have no result of the checks.
@@ -128,14 +128,14 @@ The first row that applies decides:
 | Action   | Reason                             | When                                                                                                            |
 |----------+------------------------------------+-----------------------------------------------------------------------------------------------------------------|
 | =keep=   | =state STATE is kept=              | The run is not =complete= or =rolled_back=, nor a =failed= run that =--include-failed= takes.                   |
-| =keep=   | =interrupted rollback is kept=     | The run is =complete= and =rolled_back= is unrecorded, and a module is =restoring= or =restored=, or a retired directory's completion stamp names the run. |
+| =keep=   | =interrupted rollback is kept=     | The run is =complete= and =rolled_back= is unrecorded, and a module is =restoring= or =restored=, or a retired directory's completion marker names the run. |
 | =keep=   | =a live module resolves inside it= | A module file that a journal names has its root inside the tree.                                                |
 | =keep=   | =kept by --keep N=                 | The tree is one of the =N= newest of its installation that a rollback can return to.                            |
 | =keep=   | =within grace (WHY)=               | The tree's grace period is not over.                                                                            |
 | =keep=   | =in use on this node: USE=         | With =--check-in-use=, a process or a mount of this machine uses the tree, as in the table of the next section. |
 | =remove= | =WHY=, or =WHY, beyond --keep N=   | None of the above; with =--dry-run=, =gc= prints the line and removes nothing.                                  |
 
-=WHY= is =previous live tree= for the tree that a =complete= run replaced when that run has not saved =restoring= or =restored= and no retired directory's completion stamp names the run, and the grace period starts when the run published.
+=WHY= is =previous live tree= for the tree that a =complete= run replaced when that run has not saved =restoring= or =restored= and no retired directory's completion marker names the run, and the grace period starts when the run published.
 While =rolled_back= is unrecorded, =gc= keeps every hidden tree of a =complete= run that has saved =restoring= or =restored=, or whose retired directory's =.eb-staged-rebuild-complete= names the run, with the reason =interrupted rollback is kept=, and ignores the grace period until the run records =rolled_back=.
 The retired path counts only when it is a directory. A symbolic link does not count. =gc= reads =.eb-staged-rebuild-complete= in that directory without following a symbolic link.
 =WHY= is =rolled-back candidate= for the tree that a rollback took out, whose grace period starts at the rollback.

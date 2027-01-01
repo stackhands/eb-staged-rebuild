@@ -19,7 +19,7 @@ Every change adds a news fragment, =changelog.d/+SLUG.TYPE.md=, with a short slu
 | =removal= | Removals                     |
 | =misc=    | Miscellaneous                |
 
-A fragment is one paragraph in the present tense that names the commands, options and files it is about in backticks, as the entries in the [[file:changelog.org][Changelog]] do.
+A fragment is one paragraph in the present tense listing the commands, options and files it is about in backticks, as the entries in the [[file:changelog.org][Changelog]] do.
 With [[https://towncrier.readthedocs.io][towncrier]] installed, =towncrier build --draft --version 1.0.0= shows the release notes the fragments make; a fragment whose name has no such type fails it.
 The release commit gathers them into =CHANGELOG.md=; [[https://github.com/stackhands/eb-staged-rebuild/blob/main/RELEASING.md][RELEASING.md]] has the rest of a release.
 
@@ -36,7 +36,7 @@ TOOL_BIN="$PWD/zig-out/bin/eb-staged-rebuild" python3 -m unittest discover -s te
 
 The tests import =eb_staged_rebuild= from the checkout, and the package needs its C extension =_launch=: =python3 setup.py build_ext --inplace= compiles it into =eb_staged_rebuild/=.
 Run it again for each Python you test with, and after a change to =_launch.c=.
-On a free-threaded Python it builds a plain extension; on any other it builds against the limited API.
+On a free-threaded Python, compilation produces a plain extension; on any other Python, compilation targets the limited API.
 =tools/check_wheel.py= checks a built wheel: the =cp311-abi3= wheel carries one =_launch.abi3.so=, a free-threaded wheel carries one =_launch.cpython-31Xt-*.so=, and each carries the binary and the Free Threading classifier.
 =--local= also accepts the =linux_ARCH= platform tag of a wheel built outside a manylinux image.
 CI builds the wheel inside a manylinux image and leaves =--local= unset.

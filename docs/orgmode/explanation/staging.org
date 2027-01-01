@@ -16,7 +16,7 @@ For the length of the build the path holds a partial installation, or none: a jo
 ** How eb-staged-rebuild handles it
 
 eb-staged-rebuild never gives EasyBuild the live directory.
-Each run has a /generation/, =<state-root>/generations/RUN_ID=, and EasyBuild installs into it; [[file:isolation.org][How a build is kept off the live tree]] says how each backend sees to that.
+Each run has a /generation/, =<state-root>/generations/RUN_ID=, and EasyBuild installs into it; [[file:isolation.org][How a build is kept off the live tree]] says how each backend enforces that.
 The live tree is replaced only once the new one is complete:
 
 #+CAPTION: One run, from the build to the removal of the old tree.
@@ -34,14 +34,14 @@ A complete tree can still be one that jobs cannot use, so with =--verify=, befor
 
 *** One name for the installation
 
-The new tree is published under the name the old one had, =software/NAME/VERSION=, so that every path that names the installation stays right: the module file, the RPATH of the packages built against it, and the paths in its own files.
+The new tree is published under the name the old one had, =software/NAME/VERSION=, so that every path referencing the installation stays valid: the module file, the RPATH of the packages built against it, and the paths in its own files.
 The module file the run publishes is the one EasyBuild wrote for the generation, with its =root= set to that stable path.
 That =root= selects the directory the run exchanges, so it has to name a directory under the software tree: a module file whose =root= is the software tree itself, the generation's or the live one, fails the run before anything is exchanged, with =the software root is never a swap target=.
-It also has to be the install path of one of the modules the run set out to replace, the =--module= values and the modules =eb --dry-run= listed for the build, which the journal records as =module_rels=: a module file that names another installed package fails the run with =module file REL names PATH, which is not one of the modules of this run (...)=, and nothing is exchanged.
-When the dry run failed and listed nothing, a dependency that EasyBuild built anyway is refused the same way; a new run that names it with =--module= replaces it.
+It also has to be the install path of one of the modules the run set out to replace, the =--module= values and the modules =eb --dry-run= listed for the build, which the journal records as =module_rels=: a module file referencing another installed package fails the run with =module file REL names PATH, which is not one of the modules of this run (...)=, and nothing is exchanged.
+When the dry run failed and listed nothing, a dependency that EasyBuild built anyway is refused the same way; a new run listing it with =--module= replaces it.
 With the =installpath= and =userns= backends, EasyBuild also wrote the generation's path into RPATH entries, scripts and other files of the tree; before the exchange, the run replaces it with the stable path in each file through the shared =zig-common= relocation and directory-seal primitives (also used by [[site:eb-local:index][eb-local]] for cross-prefix =closure= import and promotion).
 In a binary the stable path has to fit in the room of the generation's: a C string is shortened in place, so the bytes after it stay where they are.
-With =bwrap= nothing needs changing, because EasyBuild saw the stable path inside the sandbox.
+With =bwrap= nothing needs changing: EasyBuild ran against the stable path inside the sandbox.
 
 *** One rename to switch
 
@@ -59,7 +59,7 @@ After that, =gc --check-in-use= still keeps a tree that a process or a mount of 
 Until =gc= removes it, =rollback= exchanges it back, and =gc --keep N= keeps the newest =N= of these trees however old they are.
 =list= prints the trees kept beside each installation and the run that published each; [[file:../reference/generations.org][The generations of an installation]] describes its output.
 
-The run's id in the hidden name, and in the completion stamp =.eb-staged-rebuild-complete= that the run writes into its new tree, is how a resumed run tells the new tree from the old one; [[file:journal.org][What the journal records]] has the rest.
+The run's id in the hidden name, and in the completion marker =.eb-staged-rebuild-complete= that the run writes into its new tree, is how a resumed run tells the new tree from the old one; [[file:journal.org][What the journal records]] has the rest.
 [[zig:eb-staged-rebuild.engine.run]] runs all of this.
 
 ** What was considered and turned down

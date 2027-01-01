@@ -256,7 +256,7 @@ rm -rf ~/rebuild-tutorial ~/eb-staged-rebuild ~/eb-staged-rebuild-venv
 2. With the build finished, it moved the new tree next to the old one and exchanged the two with a single =renameat2(RENAME_EXCHANGE)= call, then replaced the module file in its own directory.
    At every moment =software/demo/1= named a complete installation: the old one until the exchange, the new one after it.
 3. The old tree stayed at =software/demo/.1.first=, and =rollback= exchanged the two again.
-4. Each step was written to the run's journal, which is what =status= read.
+4. Each step was written to the run's journal, where =status= read it.
 
 [[file:../explanation/staging.org][Why a rebuild is staged and swapped in]] gives the reasons for each step.
 

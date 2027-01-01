@@ -158,7 +158,7 @@ Build the easyconfig in a new generation under the state root, and publish it in
 | =--lock-timeout=    | Seconds to wait for the state root's lock; without it the wait has no limit.                                                                                                                           |
 | =--skip-live-check= | Do not record the live directories at the start, and do not refuse one that changed during the build.                                                                                                  |
 | =--prepare=         | The absolute path of a program to run with the path of =prepare-context.json=, after the build and before the exchange; a status other than 0 stops the run with that status.                          |
-| =--ledger-config=   | A JSON file that names an eb-stack ledger to record each publication in.                                                                                                                               |
+| =--ledger-config=   | A JSON file specifying an eb-stack ledger to record each publication in.                                                                                                                               |
 | =--build-dir=       | A scratch build directory passed to EasyBuild as =--buildpath= during the build. Refused when inside the generation root or the live =--software= or =--modules= trees. When omitted, EasyBuild keeps its own default build path. |
 | =--min-free-bytes=   | Refuse before the journal and build unless the generation filesystem has at least this many bytes available to the caller. =EB_STAGED_REBUILD_MIN_FREE_BYTES= supplies the default.                                   |
 | =--require-exchange= | Refuse before the journal and build unless the software filesystem supports =renameat2(RENAME_EXCHANGE)=. A run that records this policy never uses the ordinary-rename fallback, including during rollback.                |
@@ -218,7 +218,7 @@ eb-staged-rebuild resume --state-root DIR [--lock-timeout SECONDS] [--verify] [-
 
 A run that is =created=, =building= or =failed= builds its generation again, and one that is =built= or =publishing= publishes the generation it has.
 The generation of a =built= run that =run --verify= started, or that this or an earlier =resume= gave =--verify=, is checked first; a =publishing= one is not checked again.
-A =complete= run prints that it is complete and delivers any ledger record still pending.
+A =complete= run prints that it is complete and sends any ledger record still pending.
 A =rolled_back= run, and a retire record, are refused.
 
 *** verify
@@ -257,7 +257,7 @@ It changes nothing: no swap, no journal write, no ledger record and no lock file
 The preview holds the existing lock files of the state root.
 A rollback that would be refused is refused with the same message and the same exit status.
 A swap intent that a one-run rollback cannot clear is refused the same way, and the message names the errno that =unlinkat= would return.
-A missing swap intent on a read-only mount is refused with Errno 30, because =unlinkat= checks the mount before it looks the name up.
+A missing swap intent on a read-only mount is refused with Errno 30: =unlinkat= checks the mount before looking up the name.
 A directory that cannot accept a write the rollback would make, such as one of mode 0555, is refused with Errno 13 and exit status 2.
 When that directory is the parent of a pair of directories left at a hold name, the preview exits 2 with the same message as =rollback= and records nothing.
 The real =rollback= records =landed_stopped= in the journal, so a later =rollback= or preview of that run stops for intervention.
@@ -295,9 +295,9 @@ With =--check-in-use=, =gc= also keeps a tree or a generation that a process or 
 A tree that =--keep= or that check keeps is not settled, so its run's generation stays too.
 With =--json=, the document has one =actions= array in the same order.
 Each item has the string fields =action=, =path= and =reason=; no actions produce ={"actions": []}=.
-The metrics file reports generation directories present, the age of the newest generation whose complete journal, current live module and live-tree stamp show that it remains published, and the time captured after this =gc= pass completes.
+The metrics file reports generation directories present, the age of the newest generation whose complete journal, current live module and live-tree marker show that it remains published, and the time captured after this =gc= pass completes.
 Failed and unfinished generations do not become current merely because their generation directories are newer.
-It does not report bytes freed, because the tool does not know how many storage bytes the filesystem released.
+It omits bytes freed: the tool cannot observe how many storage bytes the filesystem released.
 
 *** retire
 
@@ -406,7 +406,7 @@ It refuses when, for a library of the current provider, =TREE= has
 
 - no definition for an exported symbol: a defined, global or weak dynamic symbol of type function, data object, thread-local or indirect function, with default or protected visibility. The message lists up to 10 names and the count;
 - a different =st_size= for a data object or a thread-local symbol. A consumer's copy relocation fixes the size of a data symbol when the consumer is linked, so a consumer built against the old size breaks when the symbol grows or shrinks. The size of a function is not compared;
-- no definition for a symbol version of the library (the =DT_VERDEF= names, without the base entry that names the file).
+- no definition for a symbol version of the library (the =DT_VERDEF= names, without the base entry for the file itself).
 
 A file that is not ELF, or whose headers or tables point outside the file, is skipped with a =note:= line and the =abi_notes= entry of =--json=; the check never fails on it.
 =--allow-abi-change= turns each refusal into a =warning:= line and records =abi_override: true= and the findings in the journal.
@@ -443,7 +443,7 @@ No record of =TREE=, or a give back to a tree the take over did not replace, has
 =generation-libs-changed= and =base-libs-changed= compare the digests of =lib= and =lib64= recorded with the newest record of the path (=new_libs= of the forward or of the take over) with the files the link leads to now; a file that is new is not a finding.
 
 With =--json= the document has =state_root=, =forwarders= (the count) and =findings=, each with =live=, =module=, =finding=, =detail= and =run_id=.
-The check is a mode of =forward=, not a separate command, because it reads the same records and takes the same options for the state root.
+The check is a mode of =forward= rather than a separate command; it reads the same records and takes the same state-root options.
 
 **** forward --list
 
@@ -456,7 +456,7 @@ The columns are:
 | =MODULE=        | =NAME/VERSION=                                                                                                                       |
 | =TARGET-KIND=   | =generation= for a hidden generation beside the stable path, =base= for a tree under a =--base-root= the record names, =other= for any other tree, =none= when the stable path is no link |
 | =SINCE=         | The UTC time the newest record of the path completed, as =YYYY-MM-DDTHH:MM:SSZ=                                                      |
-| =CHECK=         | =ok=, or =findings= when =--check= would report at least one finding; the findings are not printed here                              |
+| =CHECK=         | =ok=, or =findings= when =--check= would report at least one finding (run =--check= for the details)                                 |
 | =LIVE=          | The stable path                                                                                                                      |
 | =TARGET=        | The tree the link leads to now, read from the link; =-= when there is none                                                           |
 | =REASON=        | The =--reason= of the newest record that has one                                                                                     |
@@ -486,7 +486,7 @@ LIVE (MODULE) leads to TARGET
 with up to 10 rows under =stale=, then =and K more; --json lists all=.
 =WHAT= is =executable=, =working directory=, =root directory=, =open file= or =mapped file=, and =PATH= is the first file of that process under the tree.
 A line =unreadable: N process(es) could not be read= follows when the node has processes whose maps or links this user may not read, in general those of other users, or a path too long to read; they are in none of the counts, and a count of 0 stale processes does not cover them.
-Run the command as a user that can read them, for instance the one that owns the jobs, to include them.
+Run the command as a user able to read them, such as the account running the jobs, to include them.
 The last line is =F forwarder(s) checked on this node, S stale process(es)=.
 The exit status is 0 when no forwarder has a stale process, and 1 when one has.
 
@@ -611,9 +611,9 @@ A =complete= journal has an interrupted rollback when a module is =restoring= or
 =gc= keeps the trees of such a run by the same test.
 =--unfinished= passes over a retired path that =gc= would refuse.
 Three stops that a rebuild journal records come before the rows above, and =next:= then gives =intervention:= and a reason instead of a command.
-A rebuild journal with =landed_stopped= is listed in every state, because =resume= and =rollback= both stop for intervention and keep the landed names.
+A rebuild journal with =landed_stopped= is listed in every state; =resume= and =rollback= both stop for intervention and keep the landed names.
 A =rolling_back= journal gets the same line when another journal that rolls back to the same =rollback_to= records =landed_stopped=.
-A =rolling_back= journal also gets that line when a later =complete= journal on one of the target's install paths records =landed_stopped=, because =rollback --to= stops on that journal.
+A =rolling_back= journal also gets that line when a later =complete= journal on one of the target's install paths records =landed_stopped=; =rollback --to= stops on that journal.
 =seal_stopped= blocks =resume= for a =built= or =publishing= journal.
 A recorded =stage_scan_error= blocks it for a =created=, =building= or =failed= one.
 The next step follows from the journal's kind, state and recorded stops.
@@ -697,7 +697,7 @@ When =kind= is not =file=, only =path=, =kind=, =complete= and =root= are printe
 |      1 | =resolve=: the module file is not a regular file, or names no complete installation.                                             |
 |      1 | =verify=: the generation fails a check.                                                                                          |
 |      2 | Refused, or an operating-system error, with the reason on stderr after =eb-staged-rebuild:=; or a usage error.                   |
-|     75 | A ledger did not acknowledge a record; the message ends with the command that delivers it, =run resume= or =run rollback again=. |
+|     75 | A ledger did not acknowledge a record; the message ends with the command to send it, =run resume= or =run rollback again=.      |
 |      N | =run= and =resume=: EasyBuild, or the =--prepare= program, exited with the status N, and nothing live changed.                   |
 
 [[file:exit-status.org][Exit status]] gives the statuses of each command.
