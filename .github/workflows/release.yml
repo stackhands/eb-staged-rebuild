@@ -49,11 +49,12 @@ jobs:
       - name: build
         run: |
           zig build -Drelease=true -Dcommit="${GITHUB_SHA::7}" -Dtarget=${{ matrix.arch }}-linux-musl --prefix out
-          ! grep -aq EB_STAGED_REBUILD_ACL_MODEL out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_FAIL_AT out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_PAUSE_AT out/bin/eb-staged-rebuild
-          ! grep -aq EB_STAGED_REBUILD_NOW out/bin/eb-staged-rebuild
-          ! zig build -Dtest-ops -Drelease=true
+          bash tools/check-release out/bin/eb-staged-rebuild
+          if output=$(zig build -Dtest-ops -Drelease=true 2>&1); then
+            echo 'A release build accepted test operations' >&2
+            exit 1
+          fi
+          printf '%s\n' "$output" | grep -F -- 'it cannot be combined with -Drelease'
           got=$(out/bin/eb-staged-rebuild --version)
           case "${got}" in
             "eb-staged-rebuild ${GITHUB_REF_NAME#v} ("*", ${GITHUB_SHA::7})") ;;
